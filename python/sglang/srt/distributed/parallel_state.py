@@ -1328,6 +1328,7 @@ class GroupCoordinator:
                 and sizes is not None
                 and all(size == sizes[0] for size in sizes)
             ):
+
                 sizes = None
             pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
             return output
