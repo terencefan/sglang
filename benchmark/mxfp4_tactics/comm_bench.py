@@ -21,6 +21,7 @@ def main():
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--with-custom", action="store_true")
     p.add_argument("--custom-runtime", action="store_true")
+    p.add_argument("--diagnostic", action="store_true")
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     rank = int(os.environ["LOCAL_RANK"])
@@ -90,6 +91,8 @@ def main():
                 old()
             with torch.cuda.graph(g2 := torch.cuda.CUDAGraph()):
                 new()
+            baseline.fill_(float("nan"))
+            native.fill_(float("nan"))
             g1.replay()
             g2.replay()
             torch.cuda.synchronize()
@@ -106,10 +109,15 @@ def main():
                 torch.cuda.synchronize()
                 eager_equal = torch.equal(baseline, native)
                 max_abs = (baseline.float() - native.float()).abs().max().item()
+                eager_reference = baseline.clone()
+                baseline.fill_(float("nan"))
+                native.fill_(float("nan"))
                 g1.replay()
                 g2.replay()
                 torch.cuda.synchronize()
-                graph_equal = torch.equal(baseline, native)
+                graph_equal = torch.equal(baseline, native) and torch.equal(
+                    baseline, eager_reference
+                )
             random_checks.append(
                 dict(
                     seed=seed,
@@ -138,43 +146,88 @@ def main():
             "allreduce_bytes": ar_input.numel() * ar_input.element_size(),
         }
         if custom_supported:
-            out = car.custom_all_reduce(ar_input)
+            source = ar_input.clone()
+            custom_input = torch.empty_like(source)
+            nccl_input = torch.empty_like(source)
+            other = torch.empty_like(source)
+
+            def custom_call():
+                custom_input.copy_(source)
+                return car.custom_all_reduce(custom_input)
+
+            def nccl_call():
+                nccl_input.copy_(source)
+                return comm.outplace_all_reduce(nccl_input, other)
+
+            out = custom_call()
             torch.cuda.synchronize()
             assert out is not None and bool((out == 36).all())
-            with comm.change_state(enable=True):
-                other = torch.empty_like(ar_input)
-                row["nccl_allreduce_ms"] = measure(
-                    lambda: comm.outplace_all_reduce(ar_input, other)
-                )
-            row["custom_allreduce_ms"] = measure(
-                lambda: car.custom_all_reduce(ar_input)
+            row["eager_input_alias"] = out.data_ptr() == custom_input.data_ptr()
+            row["current_device"] = torch.cuda.current_device()
+            row["custom_graph_inputs_registered"] = getattr(
+                car, "_supports_graph_inputs", None
             )
+            with comm.change_state(enable=True):
+                row["nccl_allreduce_ms"] = measure(nccl_call)
+            row["custom_allreduce_ms"] = measure(custom_call)
             with car.capture():
                 with torch.cuda.graph(ga := torch.cuda.CUDAGraph()):
-                    custom_out = car.custom_all_reduce(ar_input)
+                    custom_out = custom_call()
             with comm.change_state(enable=True):
                 with torch.cuda.graph(gn := torch.cuda.CUDAGraph()):
-                    comm.outplace_all_reduce(ar_input, other)
+                    nccl_call()
+            custom_out.fill_(float("nan"))
+            other.fill_(float("nan"))
             ga.replay()
             gn.replay()
             torch.cuda.synchronize()
-            assert custom_out is not None and torch.equal(custom_out, other)
+            row["graph_input_alias"] = custom_out.data_ptr() == custom_input.data_ptr()
+            row["custom_graph_equal"] = torch.equal(custom_out, other)
+            row["custom_is_36"] = bool((custom_out == 36).all())
+            row["reference_is_36"] = bool((other == 36).all())
+            assert row["custom_graph_equal"] and row["custom_is_36"]
             row["custom_graph_ms"] = measure(ga.replay)
             row["nccl_ar_graph_ms"] = measure(gn.replay)
-            torch.manual_seed(20261127 + rank)
-            ar_input.normal_()
-            ga.replay()
-            gn.replay()
-            torch.cuda.synchronize()
-            row["custom_random_exact"] = torch.equal(custom_out, other)
-            row["custom_random_max_abs"] = (
-                (custom_out.float() - other.float()).abs().max().item()
+            row["timing_includes_identical_input_restore_copy"] = True
+            quality = []
+            for seed in [20261127, 20261128, 20261129]:
+                torch.manual_seed(seed + rank)
+                source.normal_()
+                oracle = source.float()
+                with comm.change_state(enable=True):
+                    comm.all_reduce(oracle)
+                ga.replay()
+                gn.replay()
+                torch.cuda.synchronize()
+                ref = oracle.to(source.dtype)
+                custom_error = custom_out.float() - oracle
+                nccl_error = other.float() - oracle
+                quality.append(
+                    dict(
+                        seed=seed,
+                        custom_exact_nccl=torch.equal(custom_out, other),
+                        custom_exact_rounded_fp32=torch.equal(custom_out, ref),
+                        nccl_exact_rounded_fp32=torch.equal(other, ref),
+                        custom_max_abs_vs_fp32=float(custom_error.abs().max()),
+                        nccl_max_abs_vs_fp32=float(nccl_error.abs().max()),
+                        custom_rmse_vs_fp32=float(custom_error.square().mean().sqrt()),
+                        nccl_rmse_vs_fp32=float(nccl_error.square().mean().sqrt()),
+                        finite=bool(torch.isfinite(custom_out).all()),
+                    )
+                )
+            row["random_quality"] = quality
+            del (
+                ga,
+                gn,
+                custom_out,
+                source,
+                custom_input,
+                nccl_input,
+                other,
+                out,
+                oracle,
+                ref,
             )
-            row["custom_random_tolerance"] = bool(
-                torch.allclose(custom_out, other, rtol=0.01, atol=0.01)
-            )
-            del ga, gn, custom_out
-
         records.append(row)
         (a.out / f"rank{rank}.json").write_text(json.dumps(records, indent=2))
         print(json.dumps({"rank": rank, **row}), flush=True)
@@ -211,10 +264,14 @@ def main():
         ]
         graphs = []
         outputs = []
+        staging = []
         for data in inputs:
+            scratch = data.clone()
+            staging.append(scratch)
             with car.capture():
                 with torch.cuda.graph(graph := torch.cuda.CUDAGraph()):
-                    result = car.custom_all_reduce(data)
+                    scratch.copy_(data)
+                    result = car.custom_all_reduce(scratch)
             graphs.append(graph)
             outputs.append(result)
         dist.barrier()
