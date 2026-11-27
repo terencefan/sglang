@@ -184,6 +184,14 @@ class UnifiedCacheLinker(ABC):
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
+    def configure_decode_complete_windows(self, pool_names: set[str]) -> None:
+        """Isolate window keys from legacy objects; only Decode may write them.
+
+        Backends must explicitly implement this provenance contract before the
+        wrapper can consume a checkpoint past the local replay holdback.
+        """
+        raise NotImplementedError("Backend has no Decode-complete window namespace")
+
     def record_transfer_ready(self) -> TransferReady:
         """Record what a transfer waits on before it touches device pages.
 
@@ -330,6 +338,24 @@ class UnifiedCacheLinkerWrapper:
             for window in self._windows
             if window.pool_name not in cache_linker.pools
         )
+        self.restore_bounded_replay_checkpoint = getattr(
+            cache_linker, "restore_bounded_replay_checkpoint", False
+        )
+        if self.restore_bounded_replay_checkpoint and (
+            self.load_mode != "layer_wise"
+            or not getattr(cache, "decoder_swa_bounded_replay", False)
+            or not self._windows
+            or self._skipped_windows
+            or not all(w.gates_prefix_match for w in self._windows)
+        ):
+            raise ValueError(
+                "Bounded replay checkpoint restore requires bounded replay, "
+                "layer_wise loading and every native paged window pool."
+            )
+        if self.restore_bounded_replay_checkpoint:
+            cache_linker.configure_decode_complete_windows(
+                {w.pool_name for w in self._windows}
+            )
         self._components = tuple(
             component
             for component in cache._components_tuple
@@ -348,6 +374,7 @@ class UnifiedCacheLinkerWrapper:
         self.pending_offloads: list[_PendingOffload] = []
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
+        self.complete_window_min_prefix_len = 0
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
@@ -364,8 +391,29 @@ class UnifiedCacheLinkerWrapper:
 
     # ---- match: probe the remote store and report host_hit_length ----
 
-    def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
+    def match(
+        self,
+        key: RadixKey,
+        req: Req,
+        result: MatchResult,
+        *,
+        storage_max_prefix_len: int | None = None,
+    ) -> MatchResult:
         cache = self.cache
+        # Local radix rows still obey the replay holdback. Only remote state
+        # validated by every pool and rank can cross it. Do not reconstruct the
+        # caller's logprob/embedding/DLLM cap from the request: use its exact cap.
+        if (
+            self.restore_bounded_replay_checkpoint
+            and storage_max_prefix_len is not None
+            and not key.is_bigram
+        ):
+            key = RadixKey(
+                key.token_ids,
+                extra_key=key.extra_key,
+                cache_salt=key.cache_salt,
+                limit=max(0, min(storage_max_prefix_len, len(key.token_ids) - 1)),
+            )
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
         page = cache.page_size
         device_hit_len = result.device_prefix_len
@@ -795,6 +843,14 @@ class UnifiedCacheLinkerWrapper:
             if self._skipped_windows:
                 skipped = {window.pool_name for window in self._skipped_windows}
                 transfers = [t for t in transfers if t.name not in skipped]
+            if (
+                self.restore_bounded_replay_checkpoint
+                and self.complete_window_min_prefix_len
+            ):
+                end = self.cache.tree_core.collect_path_info([node_id])[0][-1].path_end
+                if end < self.complete_window_min_prefix_len:
+                    windows = {w.pool_name for w in self._windows}
+                    transfers = [t for t in transfers if t.name not in windows]
             if self.offload_skip_prefix_len:
                 transfers = self._drop_offload_skip_prefix(node_id, transfers)
                 if transfers is None:
@@ -802,13 +858,21 @@ class UnifiedCacheLinkerWrapper:
             self._offload_node(node_id, transfers)
 
     @contextmanager
-    def skip_offload_prefix(self, length: int):
-        """Skip offloading the first ``length`` radix-key units during an insert."""
+    def skip_offload_prefix(
+        self, length: int, *, complete_window_min_prefix_len: int = 0
+    ):
+        """Skip delegated pages and reject Decode checkpoints before its prompt.
+
+        The initial P transfer only guarantees the last SWA window. A rounded
+        checkpoint before the prompt end may include unwritten late-layer rows.
+        """
+        previous = self.offload_skip_prefix_len, self.complete_window_min_prefix_len
         self.offload_skip_prefix_len = length
+        self.complete_window_min_prefix_len = complete_window_min_prefix_len
         try:
             yield
         finally:
-            self.offload_skip_prefix_len = 0
+            self.offload_skip_prefix_len, self.complete_window_min_prefix_len = previous
 
     def _drop_offload_skip_prefix(
         self, node_id: NodeId, transfers: list[PoolTransfer]

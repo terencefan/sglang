@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinker,
 )
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_model,
     get_parallel,
 )
@@ -278,6 +279,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         "Failed to register GPU KV buffer with Mooncake, "
                         f"error code: {result}."
                     )
+
+    def configure_decode_complete_windows(self, pool_names: set[str]) -> None:
+        role = get_disagg().disaggregation_mode
+        if role not in ("prefill", "decode"):
+            raise ValueError("Decode-complete windows require a Prefill/Decode role")
+        # New keys cannot alias old P objects whose late-layer rows were trimmed.
+        # Preserve TP-sharing/DCP suffixes and leave token/sidecar keys unchanged.
+        for name in pool_names:
+            suffix = self.storage.pool_suffixes.get(name, self.storage.mla_suffix)
+            self.storage.pool_suffixes[name] = suffix + "_decode_complete_window_v1"
+        if role == "prefill":
+            self.offload_pools.difference_update(pool_names)
 
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         expanded = self.pool_group.resolve_transfers(transfers)
