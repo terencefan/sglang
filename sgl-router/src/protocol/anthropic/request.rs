@@ -3,7 +3,7 @@
 
 //! Messages request → chat request.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::fmt::Display;
 
 #[derive(Debug, Clone)]
@@ -27,19 +27,22 @@ const FORWARDED: &[&str] = &[
     "top_k",
     "chat_template_kwargs",
     "continue_final_message",
+    "clear_thinking",
+    "reasoning_effort",
 ];
 
 /// `count_only`: `count_tokens` shape, no `max_tokens` required.
 /// `inline_system`: the engine's chat template renders a system message after
 /// the first, so a system turn stays in place instead of joining the first.
-pub fn to_chat(req: Value, count_only: bool, inline_system: bool) -> Result<Converted, String> {
+pub fn to_chat(mut req: Value, count_only: bool, inline_system: bool) -> Result<Converted, String> {
+    normalize_deepseek_controls(&mut req)?;
     let Value::Object(req) = req else {
         return Err("request body must be a JSON object".into());
     };
     let model = match req.get("model") {
         Some(Value::String(m)) if !m.is_empty() => m.clone(),
         Some(Value::String(_)) | None | Some(Value::Null) => {
-            return Err("model: field required".into())
+            return Err("model: field required".into());
         }
         Some(_) => return Err("model: must be a string".into()),
     };
@@ -163,7 +166,7 @@ pub fn to_chat(req: Value, count_only: bool, inline_system: bool) -> Result<Conv
                 return Err(format!(
                     "output_config.effort: expected minimal, low, medium, high, xhigh or max, \
                      got {effort}"
-                ))
+                ));
             }
         }
     }
@@ -251,6 +254,85 @@ fn expand_deepseek_references(messages: &mut Value, tools: &mut [Value]) -> Resu
     Ok(())
 }
 
+/// Normalize DeepSeek controls before protocol conversion and prompt rendering.
+pub(crate) fn normalize_deepseek_controls(req: &mut Value) -> Result<(), String> {
+    if req["model"] != "deepseek-flash-1017" {
+        return Ok(());
+    }
+    let Some(body) = req.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(fast) = body.get("fast").filter(|value| !value.is_null()) {
+        if fast != &Value::Bool(false) {
+            return Err("fast: only false (standard mode) is supported".into());
+        }
+    }
+    if let Some(clear) = body.get("clear_thinking").filter(|v| !v.is_null()) {
+        if !clear.is_boolean() {
+            return Err("clear_thinking: must be boolean".into());
+        }
+        if body
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("clear_thinking"))
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| v != clear)
+        {
+            return Err("clear_thinking: conflicting explicit values".into());
+        }
+    }
+    let mut chosen: Option<Value> = None;
+    for effort in [
+        body.get("reasoning_effort"),
+        body.get("output_config").and_then(|v| v.get("effort")),
+        body.get("reasoning").and_then(|v| v.get("effort")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    {
+        let normalized = match effort.as_str() {
+            Some("xhigh") => json!("max"),
+            Some("none" | "minimal" | "low" | "medium" | "high" | "ultra" | "max") => {
+                effort.clone()
+            }
+            _ => return Err("reasoning_effort: expected a named effort tier".into()),
+        };
+        if chosen
+            .as_ref()
+            .is_some_and(|previous| previous != &normalized)
+        {
+            return Err("reasoning_effort: conflicting explicit effort values".into());
+        }
+        chosen = Some(normalized);
+    }
+    if let Some(effort) = chosen {
+        if let Some(existing) = body
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("reasoning_effort"))
+            .filter(|v| !v.is_null())
+        {
+            let existing = if existing == "xhigh" {
+                json!("max")
+            } else {
+                existing.clone()
+            };
+            if existing != effort {
+                return Err("reasoning_effort: conflicting explicit effort values".into());
+            }
+        }
+        body.insert("reasoning_effort".into(), effort.clone());
+        for key in ["output_config", "reasoning"] {
+            if let Some(config) = body.get_mut(key).filter(|value| !value.is_null()) {
+                let config = config
+                    .as_object_mut()
+                    .ok_or_else(|| format!("{key}: must be an object"))?;
+                config.insert("effort".into(), effort.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
     let field = |k: &str| thinking.get(k).filter(|v| !v.is_null());
     let budget = field("budget_tokens");
@@ -306,7 +388,7 @@ fn system_text(system: Option<&Value>, field: impl Display) -> Result<Option<Str
                         return Err(format!(
                             "{field}: block type `{}` is not supported; only text",
                             other.unwrap_or("<missing>")
-                        ))
+                        ));
                     }
                 }
             }
@@ -315,7 +397,7 @@ fn system_text(system: Option<&Value>, field: impl Display) -> Result<Option<Str
         Some(_) => {
             return Err(format!(
                 "{field}: must be a string or an array of text blocks"
-            ))
+            ));
         }
     };
     Ok((!text.trim().is_empty()).then_some(text))
@@ -353,7 +435,7 @@ fn merge_turns(
             Some(other) => {
                 return Err(format!(
                     "messages.{i}.role: expected user, assistant or system, got `{other}`"
-                ))
+                ));
             }
             None => return Err(format!("messages.{i}.role: field required")),
         };
@@ -361,15 +443,15 @@ fn merge_turns(
             Some(Value::String(s)) => vec![json!({"type": "text", "text": s})],
             Some(Value::Array(b)) if !b.is_empty() => b.clone(),
             Some(Value::Array(_)) => {
-                return Err(format!("messages.{i}.content: must not be empty"))
+                return Err(format!("messages.{i}.content: must not be empty"));
             }
             None | Some(Value::Null) => {
-                return Err(format!("messages.{i}.content: field required"))
+                return Err(format!("messages.{i}.content: field required"));
             }
             Some(_) => {
                 return Err(format!(
                     "messages.{i}.content: must be a string or an array of content blocks"
-                ))
+                ));
             }
         };
         let merge = prev_role == Some(role) && role != "system";
@@ -482,7 +564,7 @@ fn convert_assistant(blocks: &[Value], i: usize, messages: &mut Vec<Value>) -> R
             "redacted_thinking" => {
                 return Err(format!(
                     "messages.{i}.content.{j}: redacted_thinking history is not supported"
-                ))
+                ));
             }
             "tool_use" => {
                 let id = block
@@ -503,7 +585,7 @@ fn convert_assistant(blocks: &[Value], i: usize, messages: &mut Vec<Value>) -> R
             other => {
                 return Err(format!(
                     "messages.{i}.content.{j}.type: `{other}` is not supported in an assistant turn"
-                ))
+                ));
             }
         }
     }
@@ -542,7 +624,7 @@ fn convert_block(block: &Value, at: &str) -> Result<Option<Value>, String> {
         other => {
             return Err(format!(
                 "messages.{at}.type: content block type `{other}` is not supported"
-            ))
+            ));
         }
     }))
 }
@@ -661,7 +743,7 @@ fn convert_tools(tools: &Value) -> Result<Vec<Value>, String> {
         let mut schema = match tool.get("input_schema") {
             Some(Value::Object(o)) => o.clone(),
             None | Some(Value::Null) => {
-                return Err(format!("tools.{i}.input_schema: field required"))
+                return Err(format!("tools.{i}.input_schema: field required"));
             }
             Some(_) => return Err(format!("tools.{i}.input_schema: must be an object")),
         };
@@ -705,7 +787,7 @@ fn convert_tool_choice(
         "any" | "tool" if !has_tools => {
             return Err(format!(
                 "tool_choice.type `{typ}` requires at least one custom tool in `tools`"
-            ))
+            ));
         }
         "any" => Some(json!("required")),
         "tool" => {
@@ -726,7 +808,7 @@ fn convert_tool_choice(
         other => {
             return Err(format!(
                 "tool_choice.type: expected auto, any, tool or none, got `{other}`"
-            ))
+            ));
         }
     };
     Ok((choice, parallel))
@@ -932,12 +1014,14 @@ mod tests {
             let err = to_chat(req.clone(), false, false).expect_err(&req.to_string());
             assert!(err.contains(needle), "{req}: {err}");
         }
-        assert!(to_chat(
-            json!({"model": "m", "messages": [{"role": "user", "content": "x"}]}),
-            true,
-            false
-        )
-        .is_ok());
+        assert!(
+            to_chat(
+                json!({"model": "m", "messages": [{"role": "user", "content": "x"}]}),
+                true,
+                false
+            )
+            .is_ok()
+        );
     }
 
     fn req(messages: Value) -> Value {
@@ -972,9 +1056,11 @@ mod tests {
             {"role": "assistant", "content": "{\"answer\":"},
         ])));
         assert_eq!(c["continue_final_message"], true);
-        assert!(chat(req(json!([{"role": "user", "content": "q"}])))
-            .get("continue_final_message")
-            .is_none());
+        assert!(
+            chat(req(json!([{"role": "user", "content": "q"}])))
+                .get("continue_final_message")
+                .is_none()
+        );
         let mut r =
             req(json!([{"role": "user", "content": "q"}, {"role": "assistant", "content": "p"}]));
         r["continue_final_message"] = json!(false);
@@ -1178,10 +1264,12 @@ mod deepseek_reference_tests {
         expand_deepseek_references(&mut messages, &mut tools).unwrap();
         assert_eq!(messages[0]["tool_call_id"], "call1");
         assert_eq!(messages[0]["content"][1]["text"], "keep");
-        assert!(messages[0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("parameters"));
+        assert!(
+            messages[0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("parameters")
+        );
         assert!(tools[0].get("defer_loading").is_none());
     }
 
@@ -1201,20 +1289,22 @@ mod deepseek_reference_tests {
         assert!(!chat.to_string().contains("tool_reference"));
         let mut other = request;
         other["model"] = json!("other-model");
-        assert!(to_chat(other, false, false)
-            .unwrap()
-            .chat
-            .to_string()
-            .contains("tool_reference"));
+        assert!(
+            to_chat(other, false, false)
+                .unwrap()
+                .chat
+                .to_string()
+                .contains("tool_reference")
+        );
     }
 
     #[test]
     fn accepts_cc_thinking_updates_without_disabling_reasoning() {
         assert!(thinking_enabled(&json!({"type":"adaptive","display":"updates"})).unwrap());
-        assert!(thinking_enabled(
-            &json!({"type":"enabled","budget_tokens":2048,"display":"updates"})
-        )
-        .unwrap());
+        assert!(
+            thinking_enabled(&json!({"type":"enabled","budget_tokens":2048,"display":"updates"}))
+                .unwrap()
+        );
         assert!(thinking_enabled(&json!({"type":"disabled","display":"updates"})).is_err());
     }
 
@@ -1223,13 +1313,47 @@ mod deepseek_reference_tests {
         let messages = json!([{"role":"tool","content":[{"type":"tool_reference","name":"Read"}]}]);
         let mut historical = messages.clone();
         expand_deepseek_references(&mut historical, &mut []).unwrap();
-        assert!(historical[0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Read"));
+        assert!(
+            historical[0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Read")
+        );
         let tool = json!({"function":{"name":"Read"}});
         assert!(
             expand_deepseek_references(&mut messages.clone(), &mut [tool.clone(), tool]).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod runtime_control_tests {
+    use super::*;
+
+    fn request() -> Value {
+        json!({"model":"deepseek-flash-1017","max_tokens":8,
+            "messages":[{"role":"user","content":"hello"}]})
+    }
+
+    #[test]
+    fn forwards_explicit_effort_and_accepts_standard_mode() {
+        let mut body = request();
+        body["reasoning_effort"] = json!("max");
+        body["fast"] = json!(false);
+        assert_eq!(
+            to_chat(body, false, false).unwrap().chat["reasoning_effort"],
+            "max"
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_effort_and_unsupported_fast_mode() {
+        let mut body = request();
+        body["reasoning_effort"] = json!("max");
+        body["output_config"] = json!({"effort":"low"});
+        assert!(to_chat(body, false, false).is_err());
+        let mut body = request();
+        body["fast"] = json!(true);
+        assert!(to_chat(body, false, false).is_err());
     }
 }

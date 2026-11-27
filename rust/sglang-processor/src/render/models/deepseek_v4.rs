@@ -100,6 +100,32 @@ pub(crate) fn render(
     request: Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(RenderedPrompt, Vec<String>), String> {
+    if request
+        .get("fast")
+        .filter(|v| !v.is_null())
+        .is_some_and(|v| v != false)
+    {
+        return Err("fast: only false (standard mode) is supported".into());
+    }
+    if let Some(top) = request.get("reasoning_effort").filter(|v| !v.is_null()) {
+        if let Some(nested) = request
+            .get("chat_template_kwargs")
+            .and_then(|v| v.get("reasoning_effort"))
+            .filter(|v| !v.is_null())
+        {
+            let tier = |v: &Value| {
+                if v == "xhigh" {
+                    json!("max")
+                } else {
+                    v.clone()
+                }
+            };
+            if tier(top) != tier(nested) {
+                return Err("reasoning_effort: conflicting explicit effort values".into());
+            }
+        }
+    }
+    let clear = clear_thinking(&request)?;
     let thinking = thinking(&request, defaults);
     let (effort, budget) = effort(v41, &request, defaults)?;
     let task = task(&request)?;
@@ -152,13 +178,19 @@ pub(crate) fn render(
 
     let converted = convert(body)?;
     let rendered = if v41 {
-        DeepseekV41Encoding::new()
-            .with_special_tokens(special_tokens())
-            .render_conversation(&converted.conversation)
+        let encoding = DeepseekV41Encoding::new().with_special_tokens(special_tokens());
+        let encoding = match clear {
+            Some(value) => encoding.with_clear_thinking(value),
+            None => encoding,
+        };
+        encoding.render_conversation(&converted.conversation)
     } else {
-        DeepseekV4Encoding::new()
-            .with_special_tokens(special_tokens())
-            .render_conversation(&converted.conversation)
+        let encoding = DeepseekV4Encoding::new().with_special_tokens(special_tokens());
+        let encoding = match clear {
+            Some(value) => encoding.with_clear_thinking(value),
+            None => encoding,
+        };
+        encoding.render_conversation(&converted.conversation)
     };
     // `deepseek_recipe_renderer.py`: `source.url or source.data_url`.
     let images = (rendered.image_sources.into_iter())
@@ -569,4 +601,21 @@ fn attach_task(
     }
     segments.push(RenderedSegment::new(token, true));
     Ok(())
+}
+
+fn clear_thinking(request: &Value) -> Result<Option<bool>, String> {
+    let top = request.get("clear_thinking").filter(|v| !v.is_null());
+    let nested = request
+        .get("chat_template_kwargs")
+        .and_then(|v| v.get("clear_thinking"))
+        .filter(|v| !v.is_null());
+    if top.zip(nested).is_some_and(|(a, b)| a != b) {
+        return Err("clear_thinking: conflicting explicit values".into());
+    }
+    top.or(nested)
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| "clear_thinking: must be boolean".into())
+        })
+        .transpose()
 }

@@ -103,6 +103,20 @@ class DeepSeekRecipeChatEncodingAdapter:
         return self if self._token_output else None
 
     def validate_request(self, request: ChatCompletionRequest) -> Optional[str]:
+        if request.fast is not None and request.fast is not False:
+            return "fast: only false (standard mode) is supported"
+        kwargs = request.chat_template_kwargs or {}
+        nested_clear = kwargs.get("clear_thinking")
+        if nested_clear is not None and not isinstance(nested_clear, bool):
+            return "clear_thinking: must be boolean"
+        if request.clear_thinking is not None and nested_clear is not None:
+            if request.clear_thinking != nested_clear:
+                return "clear_thinking: conflicting explicit values"
+        nested_effort = kwargs.get("reasoning_effort")
+        if request.reasoning_effort is not None and nested_effort is not None:
+            normalize = lambda value: "max" if value == "xhigh" else value
+            if normalize(request.reasoning_effort) != normalize(nested_effort):
+                return "reasoning_effort: conflicting explicit effort values"
         return None
 
     def encode_messages(
@@ -137,6 +151,11 @@ class DeepSeekRecipeChatEncodingAdapter:
             # Also without request tools: it decides which message-declared tools show.
             "tool_choice": wire.get("tool_choice"),
         }
+        clear = request.clear_thinking
+        if clear is None:
+            clear = (request.chat_template_kwargs or {}).get("clear_thinking")
+        if clear is not None:
+            body["chat_template_kwargs"] = {"clear_thinking": clear}
         if tools is not None:
             # `model_dump` adds None for unset fields, which recipe renders as values.
             body["tools"] = [
@@ -152,7 +171,7 @@ class DeepSeekRecipeChatEncodingAdapter:
         image_urls = []
         prompt_ids = self._encode(
             body,
-            effort=request.reasoning_effort,
+            effort=(request.chat_template_kwargs or {}).get("reasoning_effort", request.reasoning_effort),
             task=request.task,
             image_urls=image_urls,
         )
