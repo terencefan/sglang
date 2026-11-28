@@ -291,6 +291,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.storage.pool_suffixes[name] = suffix + "_decode_complete_window_v1"
         if role == "prefill":
             self.offload_pools.difference_update(pool_names)
+        logger.info(
+            "Decode-complete window namespace enabled: role=%s pools=%s",
+            role,
+            sorted(pool_names),
+        )
 
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         expanded = self.pool_group.resolve_transfers(transfers)
