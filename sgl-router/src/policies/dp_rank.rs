@@ -93,11 +93,13 @@ pub fn prefill_queue_first_rank(
         .map(|i| ((i as usize + start) % ranks as usize) as u32)
         .min_by_key(|&rank| {
             let load = loads.iter().find(|l| l.rank == rank).unwrap();
-            let sent = worker.dp_rank_dispatched_since(rank, load.at) as u64;
+            let (sent, unreported_tokens) =
+                worker.dp_rank_unreported_prefill_work_since(rank, load.at, prompt_tokens as u64);
+            let sent = sent as u64;
             let queued = load
                 .pending_prefill_tokens
                 .unwrap()
-                .saturating_add(sent.saturating_mul(prompt_tokens as u64));
+                .saturating_add(unreported_tokens);
             let depth = prefix_depths
                 .iter()
                 .filter(|&&(r, _)| r == rank)
@@ -662,6 +664,79 @@ mod tests {
             prefill_queue_first_rank(&w, 0, &[(0, 390)], 100_000, &loads),
             1
         );
+    }
+
+    #[test]
+    fn queue_first_prices_the_dispatched_prompt_not_the_next_prompt() {
+        let w = worker(2);
+        let at = Instant::now();
+        let loads = vec![
+            RankLoad {
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 0,
+                pending_prefill_tokens: Some(0),
+                prefill_tokens_per_second: None,
+                at,
+            },
+            RankLoad {
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(20_000),
+                prefill_tokens_per_second: None,
+                at,
+            },
+        ];
+        // A 100k dispatch must still cost 100k when the next prompt is 1k.
+        // Previously it was charged 1k and a second request joined rank 0.
+        let sent = w.dp_rank_prefill_work_guard(0, 100_000);
+        assert_eq!(prefill_queue_first_rank(&w, 0, &[], 1_000, &loads), 1);
+        drop(sent);
+        assert_eq!(prefill_queue_first_rank(&w, 1, &[], 1_000, &loads), 0);
+    }
+
+    #[test]
+    fn queue_first_does_not_inflate_a_short_reservation_for_a_long_arrival() {
+        let w = worker(2);
+        let at = Instant::now();
+        let loads = vec![
+            RankLoad {
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 0,
+                pending_prefill_tokens: Some(0),
+                prefill_tokens_per_second: None,
+                at,
+            },
+            RankLoad {
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(20_000),
+                prefill_tokens_per_second: None,
+                at,
+            },
+        ];
+        let _sent = w.dp_rank_prefill_work_guard(0, 1_000);
+        assert_eq!(prefill_queue_first_rank(&w, 1, &[], 100_000, &loads), 0);
+    }
+
+    #[test]
+    fn queue_first_reservations_expire_with_new_reports_and_saturate() {
+        let w = worker(2);
+        let before = Instant::now();
+        let a = w.dp_rank_prefill_work_guard(0, u64::MAX);
+        let b = w.dp_rank_prefill_work_guard(0, 1);
+        assert_eq!(
+            w.dp_rank_unreported_prefill_work_since(0, before, 0).1,
+            u64::MAX
+        );
+        let after = Instant::now();
+        assert_eq!(w.dp_rank_unreported_prefill_work_since(0, after, 0).1, 0);
+        drop((a, b));
+        assert_eq!(w.dp_rank_inflight(0), 0);
+        assert_eq!(w.dp_rank_unreported_prefill_work_since(0, before, 0).1, 0);
     }
 
     #[test]

@@ -278,7 +278,14 @@ async fn dispatch<T: Transport>(
     let prefill_load_guards = (
         worker_load_guard,
         active_request_guard,
-        prefill_rank.map(|rank| rank_guard(&prefill, rank, ctx.config.model.dp_rank_policy)),
+        prefill_rank.map(|rank| {
+            rank_guard(
+                &prefill,
+                rank,
+                ctx.config.model.dp_rank_policy,
+                request.tokens.as_ref().map(|tokens| tokens.ids.len()),
+            )
+        }),
     );
 
     // In PD mode, prefill runs independently and decode supplies the client response.
@@ -337,7 +344,7 @@ async fn dispatch<T: Transport>(
                     1,
                     request_started_at.elapsed(),
                 ),
-                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
+                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy, None)),
             );
             let decode_leg = Leg::new(
                 dp_aware,
@@ -1023,7 +1030,20 @@ fn rank_tokens(ctx: &AppContext, worker: &Worker, policy: DpRankPolicy) -> Vec<(
 
 /// Holds the rank slot; stamped under load-aware policies so later selections can
 /// count it against the engine's last reading.
-fn rank_guard(worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
+fn rank_guard(
+    worker: &Worker,
+    rank: u32,
+    policy: DpRankPolicy,
+    prompt_tokens: Option<usize>,
+) -> DpRankGuard {
+    if matches!(
+        policy,
+        DpRankPolicy::PrefillQueueFirst | DpRankPolicy::PrefillQueueOnly
+    ) {
+        if let Some(tokens) = prompt_tokens {
+            return worker.dp_rank_prefill_work_guard(rank, tokens as u64);
+        }
+    }
     if matches!(
         policy,
         DpRankPolicy::LeastTokens
