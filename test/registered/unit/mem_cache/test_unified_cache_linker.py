@@ -2787,7 +2787,7 @@ class TestBoundedReplayStorageCheckpoint(CustomTestCase):
         result, _ = self._match(cache)
         self.assertEqual(result.host_hit_length, 0)
 
-    def test_decode_complete_namespace_excludes_legacy_and_prefill_writes(self):
+    def test_decode_complete_namespace_preserves_legacy_prefill_writes(self):
         for role in ("prefill", "decode"):
             with self.subTest(role=role):
                 store = MooncakeStore.__new__(MooncakeStore)
@@ -2812,11 +2812,11 @@ class TestBoundedReplayStorageCheckpoint(CustomTestCase):
                 new, _ = store._get_hybrid_page_component_keys(
                     ["hash"], PoolTransfer(name=PoolName.SWA)
                 )
-                self.assertNotEqual(old, new)
-                self.assertIn("decode_complete_window_v1", new[0])
+                self.assertEqual(old == new, role == "prefill")
                 self.assertEqual(
-                    PoolName.SWA in backend.offload_pools, role == "decode"
+                    "decode_complete_window_v1" in new[0], role == "decode"
                 )
+                self.assertIn(PoolName.SWA, backend.offload_pools)
                 self.assertIn(PoolName.KV, backend.offload_pools)
                 self.assertEqual(
                     store._get_hybrid_page_component_keys(

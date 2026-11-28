@@ -242,6 +242,9 @@ class UnifiedCacheLinker(ABC):
         """Wait until the batch started as ``counter_index`` stops writing to
         device memory; True when every layer landed."""
 
+    def discard_lookup(self, rid: str) -> None:
+        """Release request-local lookup metadata when no load is ever queued."""
+
     @abstractmethod
     def cancel_queued_load(self, rid: str) -> bool:
         """Cancel a load that has not started yet."""
@@ -400,6 +403,7 @@ class UnifiedCacheLinkerWrapper:
         storage_max_prefix_len: int | None = None,
     ) -> MatchResult:
         cache = self.cache
+        legacy_key_len = len(key)
         # Local radix rows still obey the replay holdback. Only remote state
         # validated by every pool and rank can cross it. Do not reconstruct the
         # caller's logprob/embedding/DLLM cap from the request: use its exact cap.
@@ -436,6 +440,10 @@ class UnifiedCacheLinkerWrapper:
                 return result
             lookup_transfers.append(transfer)
         by_pool = {transfer.name: transfer for transfer in lookup_transfers}
+        if self.restore_bounded_replay_checkpoint:
+            by_pool[PoolName.KV].legacy_lookup_max_pages = max(
+                0, (legacy_key_len - device_hit_len) // page
+            )
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         hit_pages = self._sync_restorable_prefix(
@@ -1046,6 +1054,8 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        if self.restore_bounded_replay_checkpoint:
+            self.cache_linker.discard_lookup(rid)
         self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.

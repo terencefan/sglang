@@ -7,6 +7,7 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
+from dataclasses import replace
 from queue import Empty, Queue
 
 import numpy as np
@@ -284,13 +285,28 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         role = get_disagg().disaggregation_mode
         if role not in ("prefill", "decode"):
             raise ValueError("Decode-complete windows require a Prefill/Decode role")
-        # New keys cannot alias old P objects whose late-layer rows were trimmed.
-        # Preserve TP-sharing/DCP suffixes and leave token/sidecar keys unchanged.
-        for name in pool_names:
-            suffix = self.storage.pool_suffixes.get(name, self.storage.mla_suffix)
-            self.storage.pool_suffixes[name] = suffix + "_decode_complete_window_v1"
-        if role == "prefill":
-            self.offload_pools.difference_update(pool_names)
+        pools = getattr(self, "pools", None)
+        if pools is not None and not any(
+            name not in pool_names
+            and any(buffer.numel() > 0 for buffer in entry.get_hybrid_pool_buffer())
+            for name, entry in pools.items()
+        ):
+            # With only logical KV plus window objects, a miss in the new
+            # namespace cannot distinguish cold input from legacy-only state.
+            raise ValueError("Checkpoint fallback requires a physical non-window pool")
+        self.legacy_window_suffixes = {
+            name: self.storage.pool_suffixes.get(name, self.storage.mla_suffix)
+            for name in pool_names
+        }
+        self.complete_window_suffixes = {
+            name: suffix + "_decode_complete_window_v1"
+            for name, suffix in self.legacy_window_suffixes.items()
+        }
+        self.lookup_window_namespaces = {}
+        # P keeps writing the legacy prompt checkpoints. D alone writes the
+        # certified complete checkpoints, with the existing prompt-end guard.
+        if role == "decode":
+            self.storage.pool_suffixes.update(self.complete_window_suffixes)
         logger.info(
             "Decode-complete window namespace enabled: role=%s pools=%s",
             role,
@@ -305,8 +321,40 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         page_keys = list(kv.keys)
         if not page_keys:
             return []
-        result = self.storage.batch_exists_v2(page_keys, expanded)
-        restorable = result.restorable_prefix_pages or []
+        complete = getattr(self, "complete_window_suffixes", None)
+        if not complete:
+            result = self.storage.batch_exists_v2(page_keys, expanded)
+            restorable = result.restorable_prefix_pages or []
+        else:
+            self.lookup_window_namespaces.pop(rid, None)
+            certified = [
+                replace(t, storage_suffix_override=complete.get(t.name))
+                for t in expanded
+            ]
+            result = self.storage.batch_exists_v2(
+                page_keys, certified, report_physical_hits=True
+            )
+            choices = {p: True for p in result.restorable_prefix_pages or []}
+            legacy_cap = min(len(page_keys), kv.legacy_lookup_max_pages or 0)
+            # No extra RPC on a fully cold lookup. Logical KV anchors cannot
+            # trigger this: the hint comes from actual physical objects only.
+            if legacy_cap and result.physical_object_hit:
+                legacy = [
+                    replace(
+                        t,
+                        storage_suffix_override=self.legacy_window_suffixes.get(t.name),
+                    )
+                    for t in expanded
+                ]
+                old = self.storage.batch_exists_v2(page_keys[:legacy_cap], legacy)
+                for page in old.restorable_prefix_pages or []:
+                    if 0 < page <= legacy_cap:
+                        choices.setdefault(page, False)
+            restorable = sorted(choices)
+            if choices:
+                # Retain every stop point: rank intersection may choose an
+                # earlier boundary rather than this rank's local maximum.
+                self.lookup_window_namespaces[rid] = choices
         self.stats["lookup"] += 1
         if restorable:
             logger.info(
@@ -328,6 +376,20 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return False
         if rid in self.pending_loads:
             raise RuntimeError(f"Mooncake load for rid={rid} is already queued.")
+        if getattr(self, "complete_window_suffixes", None):
+            kv = next((t for t in transfers if t.name == PoolName.KV), None)
+            pages = len(kv.keys) if kv is not None and kv.keys else 0
+            choices = self.lookup_window_namespaces.pop(rid, {})
+            if pages not in choices:
+                return False
+            suffixes = (
+                self.complete_window_suffixes
+                if choices[pages]
+                else self.legacy_window_suffixes
+            )
+            for transfer in expanded:
+                if transfer.name in suffixes:
+                    transfer.storage_suffix_override = suffixes[transfer.name]
         self.pending_loads[rid] = expanded
         return True
 
@@ -364,7 +426,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 return False
         return True
 
+    def discard_lookup(self, rid: str) -> None:
+        if getattr(self, "complete_window_suffixes", None):
+            self.lookup_window_namespaces.pop(rid, None)
+
     def cancel_queued_load(self, rid: str) -> bool:
+        self.discard_lookup(rid)
         return self.pending_loads.pop(rid, None) is not None
 
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
@@ -684,6 +751,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return self.offload_results.get_nowait()
 
     def reset(self) -> None:
+        if getattr(self, "complete_window_suffixes", None):
+            self.lookup_window_namespaces.clear()
         self.pending_loads.clear()
         # Both load modes must stop writing before any destination is recycled.
         self.load_queue.join()
