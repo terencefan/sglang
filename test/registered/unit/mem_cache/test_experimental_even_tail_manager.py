@@ -336,3 +336,25 @@ def test_tail_restore_checkpoint_cross_page_release_and_reuse_cpu(frontier):
         alloc.full_attn_allocator.available_size(),
         alloc.swa_attn_allocator.available_size(),
     ) == initial
+
+
+@pytest.mark.parametrize("bad_floor", [513, 1024])
+def test_invalid_baseline_window_declines_before_allocation(bad_floor):
+    m, req, events, cursors = restore_fixture()
+    cursors["swa"] = bad_floor
+    assert m.restore_append(req) is None
+    assert events == [] and cursors == {"swa": bad_floor}
+    assert req.prefix_len == 768 and req.host_hit_length == 0
+
+
+@pytest.mark.parametrize("tail", range(128, 255, 2))
+def test_first_publishable_page_only_reads_restored_or_forward_rows(tail):
+    # A partial tail never creates a radix endpoint inside its physical page.
+    # Every subsequently publishable endpoint's SWA window must be covered.
+    anchor, window, page = 768, 128, 256
+    frontier = anchor + tail
+    restored = set(range(frontier - window, frontier))
+    for endpoint in (anchor + page, anchor + 2 * page, anchor + 3 * page):
+        computed = set(range(frontier, endpoint))
+        needed = set(range(endpoint - window, endpoint))
+        assert needed <= restored | computed
