@@ -8,6 +8,6 @@ exec > >(tee "$OUT/run.log") 2>&1
 nvidia-smi --query-gpu=name,uuid,driver_version,memory.total --format=csv
 python3 -c 'import torch; print({"torch":torch.__version__, "cuda":torch.version.cuda, "device":torch.cuda.get_device_name(0)}); assert torch.cuda.is_available(); assert torch.cuda.device_count()==1'
 export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
-python3 -m pytest -q test/registered/unit/mem_cache/test_experimental_tail_state.py --junitxml="$OUT/state-contract.xml"
+python3 -m pytest -q test/registered/unit/mem_cache/test_experimental_tail_state.py test/registered/unit/mem_cache/test_experimental_tail_bundle.py test/registered/unit/mem_cache/test_experimental_tail_rows.py --junitxml="$OUT/state-contract.xml"
 
-python3 -m pytest -q test/registered/attention/unittests/dsv4/test_dsv41_tail_state.py --junitxml="$OUT/tail-continuation.xml"
+python3 -m pytest -q test/registered/attention/unittests/dsv4/test_dsv41_even_tail_model_pools.py --junitxml="$OUT/even-model-pools.xml"

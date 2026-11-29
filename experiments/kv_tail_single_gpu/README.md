@@ -43,3 +43,38 @@ Succeeded with active=0; results-r3/_SUCCESS and exit-code=0 verified locally.
 Coverage is ratio-2 single-step continuation, ring allocated under non-spec config;
 production DSpark target-verify acceptance and complete L3/SWA transaction remain
 unverified. No serving callsite added, no end-to-end throughput claim.
+
+Extended validation on 2026-11-29:
+- Round 4 kv-tail4-dppub1129-75851119: 15 GPU continuation cases passed,
+  including target verify width 6 / accepted 1..6 at both pair parities.
+- Round 5 real Mooncake put/get passed, but deletion was refused by a read lease;
+  test was corrected to respect the lease instead of bypassing it.
+- Round 6 kv-tail6-dppub1129-90099436: actual Mooncake TCP put/get, lease-aware
+  deletion and GPU continuation passed. Synthetic 55-component geometry staging
+  measured 8.50 ms capture / 8.74 ms restore; this overcounted independent index
+  storage (8 query sources, but only 4 stored K sources).
+- Round 7 all actual-pool transport checks passed, continuation byte comparison
+  exposed different uninitialized V4 padding. No defined data bytes are excluded.
+- Round 8 kv-tail8-dppub1129-22552712: 40 SWA + 4 KV + 4 index actual pools,
+  valid tails 2/126/128/254, restored continuation passed for every defined byte.
+- Round 9 kv-tail9-dppub1129-27275391: aggregate D2H/H2D paths match reference
+  exactly for all 48 transported pools. Warm medians: capture 10.94 -> 2.89 ms,
+  restore 10.53 -> 2.90 ms, target payload 3,404,100 bytes. Four samples only;
+  this is not full-model serving performance or cross-host network latency.
+
+Serving integration is opt-in via SGLANG_EXPERIMENTAL_EVEN_TAIL_MODE:
+- off (default): old path.
+- canary_shadow: explicit even-tail-canary- salts capture/probe but credit zero.
+- canary_restore: same explicit salts may restore tails >=128 into one new private
+  FULL and SWA page; even-tail-canary-shadow- salts stay observation-only.
+- ordinary requests never take the experimental path. No general production
+  mode is enabled. Text-only, no session or embedding/position override.
+The even computed frontier omits unfinished pair state. Physical pages remain256.
+Local/peer failure frees only new pages before retaining the aligned baseline.
+Request lifetime, admission accounting, and actual forward inputs still require
+online canary acceptance. Prefill and Decode have NOT been restarted yet.
+
+Conditional first-slice budget on12610 historical pairs: 1,093,985 additional
+D tokens, average86.76/pair, equal9.60% of previous output and10.62% of a
+hypothetical perfectly aligned incremental-prefill baseline. Exact token identity,
+ready objects and all preceding aligned hits are assumptions, not observations.

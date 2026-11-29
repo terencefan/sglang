@@ -733,6 +733,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 result,
                 storage_max_prefix_len=params.storage_max_prefix_len,
             )
+        if (
+            params.req is not None
+            and self.linker is not None
+            and getattr(self.linker, "even_tail_shadow", None) is not None
+        ):
+            result = self.linker.observe_even_tail(
+                params.req,
+                result,
+                params.storage_max_prefix_len
+                if params.storage_max_prefix_len is not None
+                else len(params.key),
+            )
         return result
 
     def _linker_offload_skip_prefix(self, req: Req, token_ids):
@@ -1681,6 +1693,14 @@ class UnifiedRadixCache(BasePrefixCache):
         kv_indices_orig = self.req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, : len(token_ids)
         ]
+
+        if (
+            self.linker is not None
+            and getattr(self.linker, "even_tail_shadow", None) is not None
+        ):
+            self.linker.even_tail_shadow.capture_on_finish(
+                req, token_ids, kv_indices_orig, up_to
+            )
 
         # components prepare insert data + return effective cache_len
         insert_params = InsertParams(
