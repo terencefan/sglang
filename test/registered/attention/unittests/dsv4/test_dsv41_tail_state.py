@@ -4,12 +4,21 @@ This does not publish an L3 hit: full KV/SWA checkpoint integration remains sepa
 """
 
 import io
+import importlib.util
+from pathlib import Path
 from dataclasses import replace
 
 import pytest
 import torch
 
-from test_dsv41_fused_compress import POOL_PAGE_SIZE, _build
+# pytest uses importlib mode in this repository; sibling modules are not on sys.path.
+_spec = importlib.util.spec_from_file_location(
+    "tail_compressor_fixture", Path(__file__).with_name("test_dsv41_fused_compress.py")
+)
+_fixture = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_fixture)
+POOL_PAGE_SIZE = _fixture.POOL_PAGE_SIZE
+_build = _fixture._build
 
 from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
 from sglang.srt.mem_cache.experimental_tail_state import (

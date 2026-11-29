@@ -28,3 +28,10 @@ Adds real ratio-2 fused compressor continuation after request-slot relocation:
 GPU snapshot, CPU serialized snapshot, cross-stream restore; each compares packed
 KV and index bytes with uninterrupted execution and checks missing-state control.
 Not yet full L3 key identity / KV/SWA atomic checkpoint / DSpark engine acceptance.
+
+Round 2 repeated the baseline successfully but new-test collection failed because
+pytest importlib mode does not expose sibling modules on sys.path. No GPU
+continuation result was produced. Corrected fixture loading with explicit local
+importlib file loading. Round 3 kv-tail3-dppub1129-6511102 reruns CPU contracts and
+only new GPU continuation tests (no unnecessary unchanged baseline repetition).
+Results stored separately in results-r3/; public priority remains 9.
