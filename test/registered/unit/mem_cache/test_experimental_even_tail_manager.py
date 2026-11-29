@@ -368,6 +368,11 @@ def test_production_mode_accepts_text_without_changing_namespace(salt):
     m.mode = "production_restore"
     assert m.accepts(req)
     identity = m._identity(req, 994, "d" * 64)
+    identity.validate()
+    from sglang.srt.mem_cache.experimental_tail_bundle import decode_bundle
+
+    blob = encode_bundle(identity, {"kv": b"native text bytes"}, required={"kv"})
+    assert decode_bundle(blob, identity, required={"kv"})["kv"] == b"native text bytes"
     m.mode = "canary_restore"
     assert not m.accepts(req)
     assert m._identity(req, 994, "d" * 64) == identity
@@ -408,3 +413,30 @@ def test_production_restore_with_no_salt_preserves_baseline_page_cursor():
     assert len(m.restore_append(req)) == 226
     assert req._even_tail_restored_frontier == 994
     assert cursors == {}
+
+
+def test_production_unsalted_capture_writes_a_valid_self_contained_bundle():
+    from sglang.srt.mem_cache.experimental_tail_bundle import decode_bundle
+
+    m = manager("decode")
+    m.mode = "production_restore"
+    req = request()
+    req.cache_salt = None
+    m.adapter.capture = lambda indices, frontier: SimpleNamespace(
+        frontier=frontier, anchor=768, components={"kv": b"ordinary request bytes"}
+    )
+    m.capture_on_finish(req, req.full_untruncated_fill_ids, torch.arange(999), 999)
+    assert m.store.calls == ["put"] and len(m.store.data) == 1
+    ident = m._identity(
+        req,
+        994,
+        hashlib.sha256(
+            array("q", req.full_untruncated_fill_ids[:994]).tobytes()
+        ).hexdigest(),
+    )
+    assert (
+        decode_bundle(m.store.data[ident.storage_key()], ident, required=m.required)[
+            "kv"
+        ]
+        == b"ordinary request bytes"
+    )

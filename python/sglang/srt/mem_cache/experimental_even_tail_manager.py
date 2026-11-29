@@ -77,6 +77,11 @@ class EvenTailShadowManager:
 
     def _identity(self, req, frontier, prefix_hash):
         namespace = storage_namespace_seed(req.extra_key, req.cache_salt)
+        if namespace is None:
+            # Native aligned storage uses None for the unnamespaced chain;
+            # standalone tail bundles require a SHA256 field. This sentinel
+            # identifies only that chain and does not alter native page keys.
+            namespace = hashlib.sha256(b"sglang-even-tail-unnamespaced-v1").hexdigest()
         return TailIdentity(
             self.model_hash, self.adapter.layout_hash, namespace, prefix_hash, frontier
         )
