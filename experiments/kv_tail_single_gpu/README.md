@@ -35,3 +35,11 @@ continuation result was produced. Corrected fixture loading with explicit local
 importlib file loading. Round 3 kv-tail3-dppub1129-6511102 reruns CPU contracts and
 only new GPU continuation tests (no unnecessary unchanged baseline repetition).
 Results stored separately in results-r3/; public priority remains 9.
+
+Round 3 PASS on NVIDIA H200, torch 2.14.1+cu130. CPU contracts 11 passed in
+1.75s; real GPU continuation 3 passed in 38.17s. All three transports matched
+uninterrupted packed KV/index bytes exactly; missing-state controls differed.
+Succeeded with active=0; results-r3/_SUCCESS and exit-code=0 verified locally.
+Coverage is ratio-2 single-step continuation, ring allocated under non-spec config;
+production DSpark target-verify acceptance and complete L3/SWA transaction remain
+unverified. No serving callsite added, no end-to-end throughput claim.
