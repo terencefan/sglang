@@ -1,0 +1,30 @@
+# Single GPU tail-state experiment
+
+2026-11-29 submission to H ailab-dataprojects, project-private dataprojects_gpu,
+private-machine=project, 1 GPU / 8 CPU / 32768 MiB. Existing online 1P2D untouched.
+Image pinned to deployed serving runtime for comparison; no runtime upgrade.
+
+GPFS root: /mnt/shared-storage-gpfs2/xyz-data-share/xyz-model-service/benchmark/experiments/kv-tail-single-gpu-20261129-r1
+Source snapshot: git 01e07bd445 plus experimental_tail_state.py and its tests.
+Suite: CPU state contracts, real GPU fused compressor baseline, packed SWA copy.
+This initial suite does NOT constitute partial-tail end-to-end reuse acceptance.
+Runtime limited to 3600s, exits automatically; results/ contains logs, JUnit,
+exit-code and _SUCCESS/_FAILED. GPU allocation released on process exit.
+
+First request kv-tail1-dp1129-8527961 stopped to correct private-machine selector.
+Current request: kv-tail1-dp1129b-48722219. Created 2026-11-29 09:35:48 CST.
+Initial attempt rejected by quota admission (requested 9 GPUs vs private limit 8).
+Keep only current request pending; do not release production resources.
+
+User correction at 09:36 CST: use data projects PUBLIC pool and highest priority.
+Stopped private request kv-tail1-dp1129b-48722219.
+Current request kv-tail1-dppub1129-98298107, charged-group=dataprojects_gpu_pool,
+private-machine=no, priority=9 (CLI maximum), unchanged 1 GPU / 8 CPU / 32 GiB.
+
+Round 1 completed successfully on H200: CPU 11 passed; compressor 4 passed + 4
+subtests; window-copy 4 passed + 90 subtests. Output results/_SUCCESS, exit 0.
+Round 2: kv-tail2-dppub1129-36634584, public pool priority 9, results-r2/.
+Adds real ratio-2 fused compressor continuation after request-slot relocation:
+GPU snapshot, CPU serialized snapshot, cross-stream restore; each compares packed
+KV and index bytes with uninterrupted execution and checks missing-state control.
+Not yet full L3 key identity / KV/SWA atomic checkpoint / DSpark engine acceptance.
