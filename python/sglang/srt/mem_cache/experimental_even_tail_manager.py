@@ -304,6 +304,24 @@ class EvenTailShadowManager:
                 "first tail restore requires one native target SWA component"
             )
         window = windows[0]
+        # The restored 128-token live window is wholly inside this private
+        # page (the first slice requires count >= 128). Tree checkpoints and
+        # window reclamation operate on physical pages, not the logical first
+        # live token. In particular F=996 has live_start=868 but page_floor=768.
+        # An insertion ending at 768 publishes no SWA for the private tail;
+        # the first possible endpoint at 1024 only needs [896, 1024), covered
+        # by restored rows followed by the new forward. Never round *up* and
+        # reclaim the page that still contains live restored rows.
+        page = self.cache.page_size
+        window_floor = (payload.frontier - 128) // page * page
+        previous_floor = req.kv.get_evicted_seqlen(window.window_sub_pool)
+        if (
+            page != 256
+            or payload.anchor != window_floor
+            or previous_floor % page
+            or previous_floor > payload.anchor
+        ):
+            return None
         full = win = None
         ready = None
         success = False
@@ -355,15 +373,12 @@ class EvenTailShadowManager:
                     ExternalLinkerLoadPhase.ABORT, req, full, full, payload.frontier
                 )
             return None
-        # Only now commit bookkeeping. No tree insert or prefix counter is
-        # performed here: admission owns the returned validated length.
-        req.kv.set_evicted_seqlen(
-            window.window_sub_pool,
-            max(
-                req.kv.get_evicted_seqlen(window.window_sub_pool),
-                payload.frontier - 128,
-            ),
-        )
+        # Keep the aligned baseline's eviction cursor. Its old SWA page is
+        # still owned by the baseline load/tree, and normal checkpoint/release
+        # must retire it. Advancing the cursor here would skip that ownership
+        # accounting (and F-128 is not even page-aligned). The private tail has
+        # no radix endpoint until the next full-page boundary, whose complete
+        # read window is covered by restored rows plus the subsequent forward.
         appended = full.device_indices[:count]
         indices = (
             torch.cat([existing_indices, appended])

@@ -4,6 +4,7 @@ from array import array
 from types import SimpleNamespace
 
 import torch
+import pytest
 
 from sglang.srt.mem_cache.experimental_even_tail_manager import EvenTailShadowManager
 from sglang.srt.mem_cache.experimental_tail_bundle import encode_bundle
@@ -190,6 +191,7 @@ def restore_fixture(*, fail_restore=False, fail_rank=False):
             value.zero_()
 
     m.cache = SimpleNamespace(
+        page_size=256,
         components={ComponentType.FULL: full, "window": window},
         window_slots=lambda: ["window"],
         path_device_indices=lambda node: torch.arange(768),
@@ -215,7 +217,7 @@ def test_private_restore_commits_only_after_all_ranks_succeed():
     tail = m.restore_append(req)
     assert len(tail) == 226 and req.prefix_len == 768
     assert req.host_hit_length == 226 and req.host_hit_is_storage
-    assert cursors == {"swa": 866}
+    assert cursors == {}
     assert events == [("bind", 256, 256), ("restore", 994)]
     assert req.rid not in m.pending
 
@@ -228,3 +230,109 @@ def test_failed_local_or_peer_restore_returns_only_new_pages():
         assert m.restore_append(req) is None
         assert req.prefix_len == 768 and req.host_hit_length == 0 and cursors == {}
         assert events[-2:] == ["free_swa", "free_full"]
+
+
+@pytest.mark.parametrize("frontier", [896, 994, 996, 1022])
+def test_tail_restore_checkpoint_cross_page_release_and_reuse_cpu(frontier):
+    """Exercise the real tree/SWA allocator contract that the online run hit."""
+    from unittest.mock import patch
+    from sglang.test.kits.unified_radix_cache.config import CacheConfig
+    from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+    from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
+    from sglang.srt.mem_cache.unified_cache.components import ComponentType
+    from sglang.srt.mem_cache.experimental_even_tail import EvenTailPayload
+    from sglang.srt.mem_cache.experimental_even_tail_manager import EvenTailCandidate
+    from sglang.srt.mem_cache.common import release_kv_cache
+    from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams, EvictParams
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+
+    first_end = min(frontier + 16, 1024)
+    cfg = CacheConfig(
+        page_size=256,
+        components=(ComponentType.FULL, ComponentType.SWA),
+        sliding_window_size=128,
+        kv_size=4096,
+        max_context_len=2048,
+        num_layers=2,
+        full_attention_layer_ids=(0,),
+        head_num=1,
+        head_dim=8,
+    )
+    with patch(
+        "sglang.test.kits.unified_radix_cache.fixtures.get_device", return_value="cpu"
+    ):
+        cache, alloc, pool = build_fixture(cfg, tree_core_backend="python")
+    helper = UnifiedRadixCacheFixtures()
+    helper.cfg = cfg
+    initial = (
+        alloc.full_attn_allocator.available_size(),
+        alloc.swa_attn_allocator.available_size(),
+    )
+    req = helper._make_req(pool)
+    req.last_node = cache.root_node_handle()
+    req.prefix_len = 0
+    req.host_hit_length = 0
+    req.extra_key = None
+    req.cache_salt = "even-tail-canary-checkpoint"
+    req.origin_input_ids = array("q", range(first_end))
+    req.full_untruncated_fill_ids = array("q", range(first_end))
+    req.extend_end = first_end
+    req.lock = cache.lock(req.last_node)
+    existing = helper._alloc(alloc, 768)
+    # As the aligned external load does: only its trailing SWA page is live.
+    alloc.free_swa_segment(existing[:512], start_pos=0)
+    req.kv.set_evicted_seqlen("swa", 512)
+    m = manager("prefill")
+    m.cache = cache
+    m.cache._all_reduce_attn_groups = lambda value, op: None
+    m.mode = "canary_restore"
+    payload = EvenTailPayload(frontier, 768, {"kv": b"synthetic bytes"})
+    m.pending = {req.rid: EvenTailCandidate(None, payload, {})}
+    m.adapter.restore_private = lambda payload, joined: None
+    restored = m.restore_append(req, existing)
+    assert len(restored) == frontier
+    assert req.kv.get_evicted_seqlen("swa") == 512
+    req.prefix_len = frontier
+    # The next 16 forward destinations share the already-owned private page.
+    indices = torch.cat(
+        [
+            restored,
+            torch.arange(
+                int(restored[-1]) + 1, int(restored[-1]) + 1 + first_end - frontier
+            ),
+        ]
+    )
+    pool.write((req.kv.req_pool_idx, slice(0, first_end)), indices)
+    req.kv.kv_committed_len = req.kv.kv_allocated_len = first_end
+    cache.checkpoint(req, up_to=first_end)  # Previously failed with window_start=868.
+    assert req.kv.cache_protected_len == first_end // 256 * 256
+    cache.sanity_check()
+
+    # Finish that physical page, then cross it with 16 newly computed tokens.
+    remaining = torch.arange(
+        int(indices[-1]) + 1, int(indices[-1]) + 1 + 1024 - first_end
+    )
+    new_page = helper._alloc(alloc, 16)
+    pool.write(
+        (req.kv.req_pool_idx, slice(first_end, 1040)), torch.cat([remaining, new_page])
+    )
+    req.origin_input_ids = array("q", range(1040))
+    req.full_untruncated_fill_ids = array("q", range(1040))
+    req.extend_end = 1040
+    req.kv.kv_committed_len = req.kv.kv_allocated_len = 1040
+    cache.checkpoint(req, up_to=1040)
+    assert req.kv.cache_protected_len == 1024
+    cache.sanity_check()
+    release_kv_cache(req, cache, checkpoint=False)
+    matched = cache.match_prefix(
+        MatchPrefixParams(
+            key=RadixKey(array("q", range(1040)), cache_salt=req.cache_salt)
+        )
+    )
+    assert matched.device_prefix_len == 1024
+    cache.evict(EvictParams(num_tokens=4096))
+    cache.sanity_check()
+    assert (
+        alloc.full_attn_allocator.available_size(),
+        alloc.swa_attn_allocator.available_size(),
+    ) == initial
