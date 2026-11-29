@@ -1,8 +1,7 @@
-"""Canary-only even-tail shadow capture and lookup; never credits a cache hit.
+"""Even-tail KV capture/restore with explicit canary and production opt-in modes.
 
-Use SGLANG_EXPERIMENTAL_EVEN_TAIL_MODE=canary_shadow and an explicit
-cache_salt starting with even-tail-canary-. All ordinary traffic stays on the
-existing path. Real prefix allocation/commit integration is a separate gate.
+Ordinary text-only traffic is enabled only with production_restore. Existing
+aligned cache ownership is preserved; unsupported requests keep baseline behavior.
 """
 
 from __future__ import annotations
@@ -72,7 +71,9 @@ class EvenTailShadowManager:
             )
         ):
             return False
-        return isinstance(salt, str) and salt.startswith(CANARY_PREFIX)
+        return getattr(self, "mode", "canary_shadow") == "production_restore" or (
+            isinstance(salt, str) and salt.startswith(CANARY_PREFIX)
+        )
 
     def _identity(self, req, frontier, prefix_hash):
         namespace = storage_namespace_seed(req.extra_key, req.cache_salt)
@@ -82,6 +83,14 @@ class EvenTailShadowManager:
 
     def capture_on_finish(self, req, token_ids, full_indices, computed_frontier):
         if self.accepts(req) and self.role == "prefill":
+            if (
+                getattr(self, "mode", "canary_shadow") == "production_restore"
+                and not getattr(req, "_even_tail_restored_frontier", None)
+                and not (getattr(req, "cache_salt", None) or "").startswith(
+                    CANARY_PREFIX
+                )
+            ):
+                return
             batch = getattr(req, "extend_batch_idx", -1)
             if getattr(req, "_even_tail_logged_batch", None) != batch:
                 req._even_tail_logged_batch = batch
@@ -115,6 +124,13 @@ class EvenTailShadowManager:
             or frontier % 256 == 0
             or frontier <= 256
         ):
+            return
+        if (
+            getattr(self, "mode", "canary_shadow") == "production_restore"
+            and frontier % 256 < 128
+        ):
+            # This first slice cannot consume a shorter tail. Avoid staging
+            # and uploading bytes that no production request can restore.
             return
         start = time.perf_counter()
         try:
@@ -284,7 +300,10 @@ class EvenTailShadowManager:
         rows are touched. A failed transaction frees only its new private pages.
         """
         candidate = self.pending.pop(req.rid, None)
-        if candidate is None or self.mode != "canary_restore":
+        if candidate is None or self.mode not in {
+            "canary_restore",
+            "production_restore",
+        }:
             return None
         payload = candidate.payload
         count = payload.frontier - payload.anchor
@@ -385,6 +404,7 @@ class EvenTailShadowManager:
             if existing_indices is not None
             else appended
         )
+        req._even_tail_restored_frontier = payload.frontier
         req.host_hit_is_storage = True
         req.host_hit_length = max(req.host_hit_length, len(indices))
         logger.info(

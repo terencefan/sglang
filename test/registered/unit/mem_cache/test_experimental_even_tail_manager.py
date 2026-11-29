@@ -358,3 +358,53 @@ def test_first_publishable_page_only_reads_restored_or_forward_rows(tail):
         computed = set(range(frontier, endpoint))
         needed = set(range(endpoint - window, endpoint))
         assert needed <= restored | computed
+
+
+@pytest.mark.parametrize("salt", [None, "", "ordinary-tenant-salt"])
+def test_production_mode_accepts_text_without_changing_namespace(salt):
+    m = manager("prefill")
+    req = request()
+    req.cache_salt = salt
+    m.mode = "production_restore"
+    assert m.accepts(req)
+    identity = m._identity(req, 994, "d" * 64)
+    m.mode = "canary_restore"
+    assert not m.accepts(req)
+    assert m._identity(req, 994, "d" * 64) == identity
+
+
+def test_production_cold_request_and_short_decode_tail_do_not_touch_storage():
+    req = request()
+    req.cache_salt = None
+    m = manager("prefill")
+    m.mode = "production_restore"
+    m.observe_match(req, SimpleNamespace(device_prefix_len=0, host_hit_length=0), 1003)
+    m.capture_on_finish(req, req.full_untruncated_fill_ids, torch.arange(999), 999)
+    assert m.store.calls == [] and m.reductions == []
+    m.role = "decode"
+    req.origin_input_ids = list(range(740))
+    req.owned_kv_len = lambda: 880
+    m.capture_on_finish(req, req.full_untruncated_fill_ids, torch.arange(999), 880)
+    assert m.store.calls == []
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["multimodal_inputs", "input_embeds", "positional_embed_overrides", "session"],
+)
+def test_production_unsupported_requests_keep_baseline(field):
+    m = manager("prefill")
+    m.mode = "production_restore"
+    req = request()
+    req.cache_salt = None
+    setattr(req, field, object())
+    assert not m.accepts(req)
+
+
+def test_production_restore_with_no_salt_preserves_baseline_page_cursor():
+    m, req, events, cursors = restore_fixture()
+    m.mode = "production_restore"
+    req.cache_salt = None
+    assert len(m.restore_append(req)) == 226
+    assert req._even_tail_restored_frontier == 994
+    assert cursors == {}

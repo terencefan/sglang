@@ -382,10 +382,12 @@ class UnifiedCacheLinkerWrapper:
         self.even_tail_shadow = None
         tail_mode = os.environ.get("SGLANG_EXPERIMENTAL_EVEN_TAIL_MODE", "off")
         if tail_mode != "off":
-            if tail_mode not in {"canary_shadow", "canary_restore"}:
-                raise ValueError(
-                    "only canary shadow/restore even-tail modes are currently accepted"
-                )
+            if tail_mode not in {
+                "canary_shadow",
+                "canary_restore",
+                "production_restore",
+            }:
+                raise ValueError("unsupported experimental even-tail mode")
             from sglang.srt.mem_cache.experimental_even_tail_manager import (
                 EvenTailShadowManager,
             )
@@ -418,9 +420,11 @@ class UnifiedCacheLinkerWrapper:
         manager.pending.pop(req.rid, None)
         candidate = manager.observe_match(req, result, max_prefix_len)
         if (
-            manager.mode != "canary_restore"
+            manager.mode not in {"canary_restore", "production_restore"}
             or candidate is None
-            or req.cache_salt.startswith("even-tail-canary-shadow-")
+            or (getattr(req, "cache_salt", None) or "").startswith(
+                "even-tail-canary-shadow-"
+            )
         ):
             return result
         count = candidate.payload.frontier - candidate.payload.anchor
