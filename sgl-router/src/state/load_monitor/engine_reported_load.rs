@@ -71,7 +71,7 @@ pub struct EngineReportedWorkerLoad {
     pub captured_at: Instant,
 }
 
-/// One DP rank's fresh engine reading, for `--dp-rank-policy least_tokens`.
+/// One DP rank's fresh engine reading for load-aware rank selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RankLoad {
     pub rank: u32,
@@ -81,6 +81,11 @@ pub struct RankLoad {
     pub num_tokens: u64,
     /// Requests running or waiting on the rank.
     pub num_reqs: u64,
+    /// Uncached tokens waiting for prefill, absent on older publishers.
+    pub pending_prefill_tokens: Option<u64>,
+    /// Smoothed measured uncached tokens per busy second; absent until two
+    /// monotonic counter samples. Retained across idle samples, reset on restart.
+    pub prefill_tokens_per_second: Option<u64>,
     /// When the router received the reading.
     pub at: Instant,
 }
@@ -314,6 +319,7 @@ const DEFAULT_FRESHNESS: Duration = Duration::from_secs(5);
 struct LoadEntry {
     load: LoadStat,
     previous_native_cache: Option<NativeCacheRankLoad>,
+    prefill_tokens_per_second: Option<u64>,
     at: Instant,
 }
 
@@ -360,11 +366,38 @@ impl EngineReportedLoadTable {
             .by_rank
             .get(&key)
             .and_then(|entry| entry.load.native_cache.clone());
+        let previous_rate = self
+            .by_rank
+            .get(&key)
+            .and_then(|entry| entry.prefill_tokens_per_second);
+        let prefill_tokens_per_second =
+            match (load.native_cache.as_ref(), previous_native_cache.as_ref()) {
+                (Some(n), Some(p))
+                    if n.total_prefill_uncached_tokens >= p.total_prefill_uncached_tokens
+                        && n.total_prefill_busy_us >= p.total_prefill_busy_us =>
+                {
+                    let tokens = n.total_prefill_uncached_tokens - p.total_prefill_uncached_tokens;
+                    let busy = n.total_prefill_busy_us - p.total_prefill_busy_us;
+                    if tokens > 0 && busy > 0 {
+                        let rate = (u128::from(tokens) * 1_000_000 / u128::from(busy))
+                            .min(u128::from(u64::MAX)) as u64;
+                        (rate > 0).then(|| {
+                            previous_rate.map_or(rate, |old| {
+                                ((u128::from(old) * 7 + u128::from(rate)) / 8) as u64
+                            })
+                        })
+                    } else {
+                        previous_rate
+                    }
+                }
+                _ => None,
+            };
         self.by_rank.insert(
             key,
             LoadEntry {
                 load,
                 previous_native_cache,
+                prefill_tokens_per_second,
                 at,
             },
         );
@@ -604,6 +637,11 @@ impl EngineReportedLoadTable {
                     .as_ref()
                     .map_or(load.num_tokens, |native| native.num_total_tokens),
                 num_reqs: load.num_running_reqs.saturating_add(load.num_waiting_reqs),
+                pending_prefill_tokens: load
+                    .native_cache
+                    .as_ref()
+                    .map(|n| n.num_waiting_uncached_tokens),
+                prefill_tokens_per_second: entry.value().prefill_tokens_per_second,
                 at: *at,
             };
             observed.insert(reading.rank, (reading, fresh));
@@ -667,6 +705,59 @@ mod tests {
             max_total_num_tokens: 0,
             native_cache: None,
         }
+    }
+
+    #[test]
+    fn rank_prefill_rate_survives_idle_samples_but_not_counter_resets() {
+        let t = EngineReportedLoadTable::new();
+        let at = Instant::now();
+        let native = NativeCacheRankLoad {
+            num_waiting_uncached_tokens: 100_000,
+            num_total_tokens: 200_000,
+            max_running_requests: 32,
+            total_prefill_uncached_tokens: 100_000,
+            total_prefill_busy_us: 5_000_000,
+        };
+        let mut load = LoadStat {
+            num_running_reqs: 1,
+            num_waiting_reqs: 10,
+            num_tokens: 100_000,
+            max_total_num_tokens: 1_000_000,
+            native_cache: Some(native),
+        };
+        t.set("w", 0, load.clone(), at);
+        assert_eq!(
+            t.fresh_rank_loads("w", at).unwrap()[0].prefill_tokens_per_second,
+            None
+        );
+        load.native_cache
+            .as_mut()
+            .unwrap()
+            .total_prefill_uncached_tokens += 20_000;
+        load.native_cache.as_mut().unwrap().total_prefill_busy_us += 1_000_000;
+        t.set("w", 0, load.clone(), at);
+        assert_eq!(
+            t.fresh_rank_loads("w", at).unwrap()[0].prefill_tokens_per_second,
+            Some(20_000)
+        );
+        t.set("w", 0, load.clone(), at);
+        assert_eq!(
+            t.fresh_rank_loads("w", at).unwrap()[0].prefill_tokens_per_second,
+            Some(20_000)
+        );
+        load.native_cache
+            .as_mut()
+            .unwrap()
+            .total_prefill_uncached_tokens = 0;
+        load.native_cache.as_mut().unwrap().total_prefill_busy_us = 0;
+        t.set("w", 0, load, at);
+        assert_eq!(
+            t.fresh_rank_loads("w", at).unwrap()[0].prefill_tokens_per_second,
+            None
+        );
+        assert!(t
+            .fresh_rank_loads("w", at + Duration::from_secs(6))
+            .is_none());
     }
 
     #[test]
@@ -767,9 +858,10 @@ mod tests {
         t.set("http://w:30000", 2, load(3, 2), later);
         let rank_2 = t.fresh_rank_loads("http://w:30000", later).unwrap()[2];
         assert_eq!((rank_2.num_reqs, rank_2.at), (5, later));
+        assert_eq!(rank_2.pending_prefill_tokens, None);
         // A V4 publisher's total (in use plus queued prompts) replaces in use.
         let native = NativeCacheRankLoad {
-            num_waiting_uncached_tokens: 0,
+            num_waiting_uncached_tokens: 1234,
             num_total_tokens: 900,
             max_running_requests: 8,
             total_prefill_uncached_tokens: 0,
@@ -781,6 +873,10 @@ mod tests {
         };
         t.set("http://w:30000", 0, total, later);
         assert_eq!(tokens(later).unwrap()[0], (0, 900));
+        assert_eq!(
+            t.fresh_rank_loads("http://w:30000", later).unwrap()[0].pending_prefill_tokens,
+            Some(1234)
+        );
     }
 
     #[test]

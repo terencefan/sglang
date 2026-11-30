@@ -38,6 +38,33 @@ DEFAULT_TENANT_ID = "default"
 logger = logging.getLogger(__name__)
 
 
+def _trailing_restorable_prefixes(
+    page_exists: Sequence[bool], trailing: int
+) -> list[int]:
+    """Descending restore stops whose trailing window has no missing page.
+
+    Keep short leading windows and sparse stop points exactly as the linker
+    contract requires, but visit each page once instead of rescanning windows.
+    """
+    trailing = max(1, trailing)
+    if trailing == 1:
+        return [
+            index + 1
+            for index in range(len(page_exists) - 1, -1, -1)
+            if page_exists[index]
+        ]
+    missing = 0
+    stops = []
+    for index, present in enumerate(page_exists):
+        missing += not present
+        if index >= trailing:
+            missing -= not page_exists[index - trailing]
+        if missing == 0:
+            stops.append(index + 1)
+    stops.reverse()
+    return stops
+
+
 class MooncakeHostTensorAllocator(HostTensorAllocator):
     def __init__(self):
         super().__init__()
@@ -1078,9 +1105,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
             object_name = "k" if transfer.name == PoolName.KV else transfer.name
-            pool_suffix = getattr(self, "pool_suffixes", {}).get(
-                transfer.name, self.mla_suffix
-            )
+            pool_suffix = transfer.storage_suffix_override
+            if pool_suffix is None:
+                pool_suffix = getattr(self, "pool_suffixes", {}).get(
+                    transfer.name, self.mla_suffix
+                )
             suffix = f"_{pool_suffix}_{object_name}"
             return [f"{page_key}{suffix}" for page_key in page_keys], 1
 
@@ -1213,6 +1242,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         keys: List[str],
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
+        *,
+        report_physical_hits: bool = False,
     ) -> PoolTransferResult:
         if self.mem_pool_host.kv_buffer is None:
             # Logical anchor: no physical KV object exists in Mooncake, so the
@@ -1284,14 +1315,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 # A stop point works when the window ending there is complete,
                 # so scan every one instead of stopping at the longest.
                 trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.append(prefix_len)
-                        if boundary == 0:
-                            boundary = prefix_len
+                pool_restorable = _trailing_restorable_prefixes(page_exists, trailing)
+                boundary = pool_restorable[0] if pool_restorable else 0
             else:
                 raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
             if boundary:
@@ -1300,7 +1325,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             restorable = [p for p in restorable if p in pool_restorable_set]
 
         final_pages = restorable[-1] if restorable else 0
-        return PoolTransferResult(final_pages, hit_count, restorable)
+        physical_hit = report_physical_hits and (
+            (self.mem_pool_host.kv_buffer is not None and kv_pages > 0)
+            or any(value == 1 for value in all_exists)
+        )
+        return PoolTransferResult(final_pages, hit_count, restorable, physical_hit)
 
     def _batch_io_v2(
         self,
