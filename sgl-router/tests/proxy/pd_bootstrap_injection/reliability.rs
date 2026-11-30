@@ -264,7 +264,11 @@ async fn decode_failure_cancels_orphaned_prefill() {
         let prefill = ctx.registry.get(&WorkerId("p".into())).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         wait_until(|| prefill.router_inflight_load() == 0).await;
-        assert_eq!(outcomes(&ctx, &prefill_url, "prefill"), ["cancelled"]);
+        // Decode can reject before the spawned Prefill is ever polled. In that
+        // case no worker attempt is recorded; an attempted leg is cancelled.
+        assert!(outcomes(&ctx, &prefill_url, "prefill")
+            .iter()
+            .all(|outcome| outcome == "cancelled"));
         release.notify_one();
     }
 }
