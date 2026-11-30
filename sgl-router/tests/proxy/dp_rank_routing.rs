@@ -568,10 +568,7 @@ async fn embedding_like_endpoints_leave_the_rank_to_the_engine() {
 async fn queue_first_generate_preserves_pd_pairing_after_spilling_hot_rank() {
     use sgl_router::state::load_monitor::engine_reported_load::NativeCacheRankLoad;
     for (policy, pending, expected) in [
-        (DpRankPolicy::PrefillWork, 100_000, 0),
-        (DpRankPolicy::PrefillQueueFirst, 100_000, 1),
         (DpRankPolicy::PrefillQueueOnly, 100_000, 1),
-        (DpRankPolicy::PrefillQueueFirst, 0, 0),
         (DpRankPolicy::PrefillQueueOnly, 0, 1),
     ] {
         let (prefill, decode) = (
