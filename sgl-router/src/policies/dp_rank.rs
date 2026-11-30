@@ -501,6 +501,7 @@ mod tests {
         let at = Instant::now();
         let mut loads = vec![
             RankLoad {
+                prefill_cost: None,
                 rank: 0,
                 num_tokens: 0,
                 num_reqs: 20,
@@ -509,6 +510,7 @@ mod tests {
                 at,
             },
             RankLoad {
+                prefill_cost: None,
                 rank: 1,
                 num_tokens: 0,
                 num_reqs: 1,
@@ -530,6 +532,7 @@ mod tests {
         let at = Instant::now();
         let mut loads = vec![
             RankLoad {
+                prefill_cost: None,
                 rank: 0,
                 num_tokens: 0,
                 num_reqs: 20,
@@ -538,6 +541,7 @@ mod tests {
                 at,
             },
             RankLoad {
+                prefill_cost: None,
                 rank: 1,
                 num_tokens: 0,
                 num_reqs: 1,
@@ -576,6 +580,7 @@ mod tests {
             let loads: Vec<RankLoad> = sample
                 .iter()
                 .map(|v| RankLoad {
+                    prefill_cost: None,
                     rank: v["rank"].as_u64().unwrap() as u32,
                     num_tokens: 0,
                     num_reqs: v["reqs"].as_u64().unwrap(),
@@ -634,6 +639,7 @@ mod tests {
         let at = Instant::now();
         let mut loads = vec![
             RankLoad {
+                prefill_cost: None,
                 rank: 0,
                 num_tokens: 0,
                 num_reqs: 8,
@@ -642,6 +648,7 @@ mod tests {
                 at,
             },
             RankLoad {
+                prefill_cost: None,
                 rank: 1,
                 num_tokens: 0,
                 num_reqs: 0,
@@ -672,6 +679,7 @@ mod tests {
         let at = Instant::now();
         let loads = vec![
             RankLoad {
+                prefill_cost: None,
                 rank: 0,
                 num_tokens: 0,
                 num_reqs: 0,
@@ -680,6 +688,7 @@ mod tests {
                 at,
             },
             RankLoad {
+                prefill_cost: None,
                 rank: 1,
                 num_tokens: 0,
                 num_reqs: 1,
@@ -702,6 +711,7 @@ mod tests {
         let at = Instant::now();
         let loads = vec![
             RankLoad {
+                prefill_cost: None,
                 rank: 0,
                 num_tokens: 0,
                 num_reqs: 0,
@@ -710,6 +720,7 @@ mod tests {
                 at,
             },
             RankLoad {
+                prefill_cost: None,
                 rank: 1,
                 num_tokens: 0,
                 num_reqs: 1,
@@ -743,6 +754,7 @@ mod tests {
     fn queue_first_incomplete_or_legacy_loads_fail_closed() {
         let w = worker(2);
         let load = RankLoad {
+            prefill_cost: None,
             rank: 0,
             num_tokens: 0,
             num_reqs: 8,

@@ -169,23 +169,30 @@ mod tests {
             "queue_us":0,"remaining_us":0});
         let quote: PrefillCostSummary = serde_json::from_value(value.clone()).unwrap();
         assert!(quote.valid());
-        assert_eq!(quote.compute_us(20000,4096),618238);
-        for (key,bad) in [("dp_degree",serde_json::json!(0)),
-            ("dp_degree",serde_json::json!(65)),
-            ("schema",serde_json::json!(1)),
-            ("feature_contract",serde_json::json!("future-unknown")),
-            ("coefficients_ps",serde_json::json!([0,1000000,0,0,0]))] {
-            let mut changed=value.clone();changed[key]=bad;
-            let parsed: PrefillCostSummary=serde_json::from_value(changed).unwrap();
+        assert_eq!(quote.compute_us(20000, 4096), 618238);
+        for (key, bad) in [
+            ("dp_degree", serde_json::json!(0)),
+            ("dp_degree", serde_json::json!(65)),
+            ("schema", serde_json::json!(1)),
+            ("feature_contract", serde_json::json!("future-unknown")),
+            ("coefficients_ps", serde_json::json!([0, 1000000, 0, 0, 0])),
+        ] {
+            let mut changed = value.clone();
+            changed[key] = bad;
+            let parsed: PrefillCostSummary = serde_json::from_value(changed).unwrap();
             assert!(!parsed.valid());
         }
     }
 
     #[test]
     fn shared_pathological_work_saturates() {
-        let mut s=sample();s.schema=2;s.feature_contract=FeatureContract::Shared;
-        s.dp_degree=8;s.coefficients_ps=[u64::MAX;7].into();
-        assert!(s.valid());assert_eq!(s.compute_us(u64::MAX,u64::MAX),u64::MAX);
+        let mut s = sample();
+        s.schema = 2;
+        s.feature_contract = FeatureContract::Shared;
+        s.dp_degree = 8;
+        s.coefficients_ps = [u64::MAX; 7].into();
+        assert!(s.valid());
+        assert_eq!(s.compute_us(u64::MAX, u64::MAX), u64::MAX);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 //! Messages request → chat request.
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::fmt::Display;
 
 #[derive(Debug, Clone)]
@@ -1023,14 +1023,12 @@ mod tests {
             let err = to_chat(req.clone(), false, false).expect_err(&req.to_string());
             assert!(err.contains(needle), "{req}: {err}");
         }
-        assert!(
-            to_chat(
-                json!({"model": "m", "messages": [{"role": "user", "content": "x"}]}),
-                true,
-                false
-            )
-            .is_ok()
-        );
+        assert!(to_chat(
+            json!({"model": "m", "messages": [{"role": "user", "content": "x"}]}),
+            true,
+            false
+        )
+        .is_ok());
     }
 
     fn req(messages: Value) -> Value {
@@ -1065,11 +1063,9 @@ mod tests {
             {"role": "assistant", "content": "{\"answer\":"},
         ])));
         assert_eq!(c["continue_final_message"], true);
-        assert!(
-            chat(req(json!([{"role": "user", "content": "q"}])))
-                .get("continue_final_message")
-                .is_none()
-        );
+        assert!(chat(req(json!([{"role": "user", "content": "q"}])))
+            .get("continue_final_message")
+            .is_none());
         let mut r =
             req(json!([{"role": "user", "content": "q"}, {"role": "assistant", "content": "p"}]));
         r["continue_final_message"] = json!(false);
@@ -1273,12 +1269,10 @@ mod deepseek_reference_tests {
         expand_deepseek_references(&mut messages, &mut tools).unwrap();
         assert_eq!(messages[0]["tool_call_id"], "call1");
         assert_eq!(messages[0]["content"][1]["text"], "keep");
-        assert!(
-            messages[0]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("parameters")
-        );
+        assert!(messages[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("parameters"));
         assert!(tools[0].get("defer_loading").is_none());
     }
 
@@ -1298,22 +1292,20 @@ mod deepseek_reference_tests {
         assert!(!chat.to_string().contains("tool_reference"));
         let mut other = request;
         other["model"] = json!("other-model");
-        assert!(
-            to_chat(other, false, false)
-                .unwrap()
-                .chat
-                .to_string()
-                .contains("tool_reference")
-        );
+        assert!(to_chat(other, false, false)
+            .unwrap()
+            .chat
+            .to_string()
+            .contains("tool_reference"));
     }
 
     #[test]
     fn accepts_cc_thinking_updates_without_disabling_reasoning() {
         assert!(thinking_enabled(&json!({"type":"adaptive","display":"updates"})).unwrap());
-        assert!(
-            thinking_enabled(&json!({"type":"enabled","budget_tokens":2048,"display":"updates"}))
-                .unwrap()
-        );
+        assert!(thinking_enabled(
+            &json!({"type":"enabled","budget_tokens":2048,"display":"updates"})
+        )
+        .unwrap());
         assert!(thinking_enabled(&json!({"type":"disabled","display":"updates"})).is_err());
     }
 
@@ -1322,12 +1314,10 @@ mod deepseek_reference_tests {
         let messages = json!([{"role":"tool","content":[{"type":"tool_reference","name":"Read"}]}]);
         let mut historical = messages.clone();
         expand_deepseek_references(&mut historical, &mut []).unwrap();
-        assert!(
-            historical[0]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Read")
-        );
+        assert!(historical[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Read"));
         let tool = json!({"function":{"name":"Read"}});
         assert!(
             expand_deepseek_references(&mut messages.clone(), &mut [tool.clone(), tool]).is_err()

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 /// Request fields echoed on every Response object, and what the reply's
 /// reasoning items carry.
@@ -1249,12 +1249,10 @@ mod tests {
         assert_eq!(names, ["shell", "apply_patch", "mcp__fs__read"]);
         let patch = &c.chat["tools"][1]["function"];
         assert_eq!(patch["parameters"]["required"], json!(["input"]));
-        assert!(
-            patch["description"]
-                .as_str()
-                .unwrap()
-                .contains("start: patch")
-        );
+        assert!(patch["description"]
+            .as_str()
+            .unwrap()
+            .contains("start: patch"));
         assert!(c.echo.tools["apply_patch"].custom);
         assert_eq!(
             c.echo.tools["mcp__fs__read"].namespace.as_deref(),
