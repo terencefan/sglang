@@ -1,6 +1,6 @@
 {
-  "purpose": "Draft review snapshot; no deployment authorization or GPU acceptance implied",
-  "target": "terencefan/sglang:main",
+  "purpose": "Experimental and not-yet-deployed follow-ups only; stacked after production PR #14",
+  "target": "terencefan/sglang:review/deepseek-h200-production-20261130",
   "target_commit": "563813c0d60282fa848382fec600b40d28ddec98",
   "kv_baseline_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
   "runtime_reference_commit": "e96e96757018ce842d570781ec8312f8c470493b",
@@ -172,5 +172,8 @@
     "Merged-branch GPU workspace and CUDA Graph validation",
     "Real P/D transfer and cold-input throughput",
     "Model quality validation"
-  ]
+  ],
+  "production_base_commit": "29016df6c9fa62f054565c7421a32facd92f8191",
+  "production_pr": "https://github.com/terencefan/sglang/pull/14",
+  "note": "selected_source_commits preserve original consolidation provenance; production overlap is now in the base and is not part of this review diff"
 }
