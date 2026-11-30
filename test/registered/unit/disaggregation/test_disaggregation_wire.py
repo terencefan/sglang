@@ -3905,7 +3905,13 @@ class TestDSV4DraftStateRegistration(unittest.TestCase):
                         ctypes.memmove(dst, src, length)
                     return 0
 
-                manager._transfer_data = copy_state
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(copy_state),
+                    state=[[a.ctypes.data] for a in source],
+                    peer_state=[[a.ctypes.data] for a in destination],
+                    sessions=("decode",),
+                )
                 req = SimpleNamespace(
                     room=42,
                     mooncake_session_id="decode",

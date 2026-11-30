@@ -1,0 +1,324 @@
+{
+  "purpose": "Review snapshot of enabled production features; not a deployment",
+  "observed_at_utc": "2026-11-30T11:47:18.887293+00:00",
+  "target_commit": "563813c0d60282fa848382fec600b40d28ddec98",
+  "runtime_reference": "e96e96757018ce842d570781ec8312f8c470493b",
+  "router": {
+    "source": "c42773c8107dcab8535256c834acc1dfa1355ecc",
+    "observed_binary_sha256": "0ce01bfedc57ed280211b71a042b7b47431e51beda3d07ad32aef704ac545285",
+    "replicas_verified": 3,
+    "active_policy": "power_of_two",
+    "active_prefill_rank_policy": "prefill_queue_only",
+    "active_decode_rank_policy": "least_in_flight",
+    "excluded_trial_policies": [
+      "prefill_work",
+      "prefill_queue_first"
+    ]
+  },
+  "roles": {
+    "prefill": {
+      "even_tail_mode": "production_restore",
+      "mxfp4_preallocated_workspace": true,
+      "mxfp4_tactic_replay": true,
+      "l3_wait_metrics": true
+    },
+    "decode": {
+      "replicas_verified": 2,
+      "even_tail_mode": "production_restore",
+      "equal_size_reduce_scatter_fastpath": true,
+      "speculative_acceptance_counters": true
+    }
+  },
+  "engine_sources": [
+    {
+      "path": "python/sglang/srt/disaggregation/mooncake/conn.py",
+      "source_commit": "29b12b1a92021ee96152977051bb5b4fafe74cc1",
+      "observed_hashes": {
+        "prefill": "b3130249966533ee14f7eb10e1cbe8a42018e2f582236e5e396d9c25b35b354f",
+        "decode01": "775601b6aa91566d7b378a2e744e52087cf74aae21bf5f99f5bce58d7524400f",
+        "decode02": "775601b6aa91566d7b378a2e744e52087cf74aae21bf5f99f5bce58d7524400f"
+      }
+    },
+    {
+      "path": "python/sglang/srt/distributed/parallel_state.py",
+      "source_commit": "991a77618af0baaa4b4e6c7781aa3d999311042d",
+      "observed_hashes": {
+        "prefill": "e00a217cd7617748390e65a7fdce45a2c05435c9b15a50081d638a1995fa45c9",
+        "decode01": "e00a217cd7617748390e65a7fdce45a2c05435c9b15a50081d638a1995fa45c9",
+        "decode02": "e00a217cd7617748390e65a7fdce45a2c05435c9b15a50081d638a1995fa45c9"
+      }
+    },
+    {
+      "path": "python/sglang/srt/entrypoints/openai/protocol.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "e4e5b7b4088ec7d0bd5df981ac9513c4cf6c7541d6235c1a0a41c550ca2372b7",
+        "decode01": "e4e5b7b4088ec7d0bd5df981ac9513c4cf6c7541d6235c1a0a41c550ca2372b7",
+        "decode02": "e4e5b7b4088ec7d0bd5df981ac9513c4cf6c7541d6235c1a0a41c550ca2372b7"
+      }
+    },
+    {
+      "path": "python/sglang/srt/entrypoints/openai/serving_deepseek_recipe.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "834635b91cf349f4bc8c0187369896a0f80b9b4b2369b1c20ca23e2296499ded",
+        "decode01": "834635b91cf349f4bc8c0187369896a0f80b9b4b2369b1c20ca23e2296499ded",
+        "decode02": "834635b91cf349f4bc8c0187369896a0f80b9b4b2369b1c20ca23e2296499ded"
+      }
+    },
+    {
+      "path": "python/sglang/srt/environ.py",
+      "source_commit": "991a77618af0baaa4b4e6c7781aa3d999311042d",
+      "observed_hashes": {
+        "prefill": "f008c6299f505d47e8b29e77814a8492ed1019434196908a2273b6a6b9ad0cef",
+        "decode01": "f008c6299f505d47e8b29e77814a8492ed1019434196908a2273b6a6b9ad0cef",
+        "decode02": "f008c6299f505d47e8b29e77814a8492ed1019434196908a2273b6a6b9ad0cef"
+      }
+    },
+    {
+      "path": "python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py",
+      "source_commit": "991a77618af0baaa4b4e6c7781aa3d999311042d",
+      "observed_hashes": {
+        "prefill": "fe261144147bff509de044fbeb035755d9132fb6ef36e253bd2932fab4b0f713",
+        "decode01": "9acfeb358751ba0b6066247be27cb3186f8dcc265482dfa20cbeb445913da76e",
+        "decode02": "9acfeb358751ba0b6066247be27cb3186f8dcc265482dfa20cbeb445913da76e"
+      }
+    },
+    {
+      "path": "python/sglang/srt/layers/moe/moe_runner/mxfp4_tactics.py",
+      "source_commit": "991a77618af0baaa4b4e6c7781aa3d999311042d",
+      "observed_hashes": {
+        "prefill": "f32ac3d4b8c05baff2e226bf102cc14f0e093a9a0d7dc86987c87233e7d70a0f"
+      }
+    },
+    {
+      "path": "python/sglang/srt/layers/moe/moe_runner/mxfp4_workspace.py",
+      "source_commit": "991a77618af0baaa4b4e6c7781aa3d999311042d",
+      "observed_hashes": {
+        "prefill": "5cebce025c8ed779d51f970283838928bfc8e7b05f1619df97dc16dcd6699ff4"
+      }
+    },
+    {
+      "path": "python/sglang/srt/layers/quantization/mxfp4_flashinfer_cutlass_moe.py",
+      "source_commit": "991a77618af0baaa4b4e6c7781aa3d999311042d",
+      "observed_hashes": {
+        "prefill": "10ccec2f3ab2f5ed40eacd44cd8699fd6ef0194ed28d1a09f190bce8d536e31e",
+        "decode01": "af9efa2ac9fb1b0ba301b14d229561ca6bdd4bad4e24ec5a50180b474da9e387",
+        "decode02": "af9efa2ac9fb1b0ba301b14d229561ca6bdd4bad4e24ec5a50180b474da9e387"
+      }
+    },
+    {
+      "path": "python/sglang/srt/managers/scheduler_components/batch_result_processor.py",
+      "source_commit": "f2386827018903ebccb290653a5d4423da542803",
+      "observed_hashes": {
+        "prefill": "0b1b1531273fb9def9b6489ef8e06fcf2a6228cecb1ff5b2170474d166d518ff",
+        "decode01": "d8448e003e11dda730a3b6c112da1b11b370cd1652589eb9b123660f0e246dbb",
+        "decode02": "d8448e003e11dda730a3b6c112da1b11b370cd1652589eb9b123660f0e246dbb"
+      }
+    },
+    {
+      "path": "python/sglang/srt/managers/scheduler_components/metrics_reporter.py",
+      "source_commit": "6cc5e64c04ad13364e5ca316c3963a1b9ada18d2",
+      "observed_hashes": {
+        "prefill": "b3f31f587615f0719a68baba3635cbcca74aa1eca5243d77dceccf70654d0a88",
+        "decode01": "6df64280235c21d9f359a12ba902bae35c18446123fc47790d8f35dee39f9320",
+        "decode02": "6df64280235c21d9f359a12ba902bae35c18446123fc47790d8f35dee39f9320"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/base_prefix_cache.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "bffd9d6f4d3aa2694a019be17c3440762bbecc71831dd16e65ef29813dcb3dcf",
+        "decode01": "bffd9d6f4d3aa2694a019be17c3440762bbecc71831dd16e65ef29813dcb3dcf",
+        "decode02": "bffd9d6f4d3aa2694a019be17c3440762bbecc71831dd16e65ef29813dcb3dcf"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/common.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "c534effd0ca314f6340cfa4e340e0801a2a75edff1a7a4839e7f345683b4a14e",
+        "decode01": "c534effd0ca314f6340cfa4e340e0801a2a75edff1a7a4839e7f345683b4a14e",
+        "decode02": "c534effd0ca314f6340cfa4e340e0801a2a75edff1a7a4839e7f345683b4a14e"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/experimental_even_tail.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "061cf62851272fd437f19f4ed385f6d0ef422ea90686a9638135e5588bf5e42c",
+        "decode01": "061cf62851272fd437f19f4ed385f6d0ef422ea90686a9638135e5588bf5e42c",
+        "decode02": "061cf62851272fd437f19f4ed385f6d0ef422ea90686a9638135e5588bf5e42c"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/experimental_even_tail_manager.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "fe57fb4018829cf5dbf61fe7f3d6ef9f5d306bb1d671032d209ecd825583af45",
+        "decode01": "fe57fb4018829cf5dbf61fe7f3d6ef9f5d306bb1d671032d209ecd825583af45",
+        "decode02": "fe57fb4018829cf5dbf61fe7f3d6ef9f5d306bb1d671032d209ecd825583af45"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/experimental_tail_bundle.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "2a9530b64b83663795c06621ef1e92dca9ee30c87a20471bb480e7fd32c2161c",
+        "decode01": "2a9530b64b83663795c06621ef1e92dca9ee30c87a20471bb480e7fd32c2161c",
+        "decode02": "2a9530b64b83663795c06621ef1e92dca9ee30c87a20471bb480e7fd32c2161c"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/experimental_tail_rows.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "2a1cf91d286da628ccad90e34bb13cfcbd8dfbb37cc6169d58d6a38ef1b66d26",
+        "decode01": "2a1cf91d286da628ccad90e34bb13cfcbd8dfbb37cc6169d58d6a38ef1b66d26",
+        "decode02": "2a1cf91d286da628ccad90e34bb13cfcbd8dfbb37cc6169d58d6a38ef1b66d26"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/hicache_storage.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "f55c9f5ffb6c4af457d8c4ae8e946de7df58bd91dc805a7cbf045e83dac19b0b",
+        "decode01": "f55c9f5ffb6c4af457d8c4ae8e946de7df58bd91dc805a7cbf045e83dac19b0b",
+        "decode02": "f55c9f5ffb6c4af457d8c4ae8e946de7df58bd91dc805a7cbf045e83dac19b0b"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/kv_cache_builder.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "16e7909d2a94b0cd713e3753d061742c6207efc5bd32564cdb1df6dbfc2dace8",
+        "decode01": "16e7909d2a94b0cd713e3753d061742c6207efc5bd32564cdb1df6dbfc2dace8",
+        "decode02": "16e7909d2a94b0cd713e3753d061742c6207efc5bd32564cdb1df6dbfc2dace8"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_direct_linker.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "1031a742301656acc4ffcae93d650654ddfc2a20d7c70a6ed4ba98457f183a77",
+        "decode01": "1031a742301656acc4ffcae93d650654ddfc2a20d7c70a6ed4ba98457f183a77",
+        "decode02": "1031a742301656acc4ffcae93d650654ddfc2a20d7c70a6ed4ba98457f183a77"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py",
+      "source_commit": "cf79740c24d9f24818dd9aad19c73e2ed296c49b",
+      "observed_hashes": {
+        "prefill": "69450408cf522d9b11293c2d56c2a37ab28eca7b993d49cc356705d6d21a955d",
+        "decode01": "69450408cf522d9b11293c2d56c2a37ab28eca7b993d49cc356705d6d21a955d",
+        "decode02": "69450408cf522d9b11293c2d56c2a37ab28eca7b993d49cc356705d6d21a955d"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/unified_cache/linker_config.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "8f3b11013de0c4c716229eff877c822c7e9adcab040b0a7cb243f5bcff856488",
+        "decode01": "8f3b11013de0c4c716229eff877c822c7e9adcab040b0a7cb243f5bcff856488",
+        "decode02": "8f3b11013de0c4c716229eff877c822c7e9adcab040b0a7cb243f5bcff856488"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/unified_cache/linker_factory.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "acc3012e7c13ffe2f8ba5f799fb53441912a2eed9e1b29dec9452c5a57800147",
+        "decode01": "acc3012e7c13ffe2f8ba5f799fb53441912a2eed9e1b29dec9452c5a57800147",
+        "decode02": "acc3012e7c13ffe2f8ba5f799fb53441912a2eed9e1b29dec9452c5a57800147"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/unified_cache/unified_cache_linker.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "58cc3ea2d6e84cfc0da851e1e1c618d1d04bdbe702b67fe948bbc8ca37f0d46b",
+        "decode01": "58cc3ea2d6e84cfc0da851e1e1c618d1d04bdbe702b67fe948bbc8ca37f0d46b",
+        "decode02": "58cc3ea2d6e84cfc0da851e1e1c618d1d04bdbe702b67fe948bbc8ca37f0d46b"
+      }
+    },
+    {
+      "path": "python/sglang/srt/mem_cache/unified_radix_cache.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "aeb9a221d892ae665b23dcb045d107d4573aead40458890a257ab5ae8e0370f7",
+        "decode01": "aeb9a221d892ae665b23dcb045d107d4573aead40458890a257ab5ae8e0370f7",
+        "decode02": "aeb9a221d892ae665b23dcb045d107d4573aead40458890a257ab5ae8e0370f7"
+      }
+    },
+    {
+      "path": "python/sglang/srt/model_executor/model_runner.py",
+      "source_commit": "991a77618af0baaa4b4e6c7781aa3d999311042d",
+      "observed_hashes": {
+        "prefill": "47e132ac150b7a912a5999358b427cceb5d17e13373c5a7d5fd098f2a3d8b8dd",
+        "decode01": "f42ab68c0288081a9ccb1d979576b97c7e6083c11d13f61a983384fb65b71307",
+        "decode02": "f42ab68c0288081a9ccb1d979576b97c7e6083c11d13f61a983384fb65b71307"
+      }
+    },
+    {
+      "path": "python/sglang/srt/model_executor/runner/row_bucket_graph_runner.py",
+      "source_commit": "991a77618af0baaa4b4e6c7781aa3d999311042d",
+      "observed_hashes": {
+        "prefill": "e86b650eeda2af02096ef497abfea49d0f323c1b2792c41b06578ebbe90f0a9e",
+        "decode01": "c583b3f56dbd9394f222798f7144a65c81bac3ddc8151393b9478971d6e9d73f",
+        "decode02": "c583b3f56dbd9394f222798f7144a65c81bac3ddc8151393b9478971d6e9d73f"
+      }
+    },
+    {
+      "path": "python/sglang/srt/observability/metrics_collector.py",
+      "source_commit": "f2386827018903ebccb290653a5d4423da542803",
+      "observed_hashes": {
+        "prefill": "b835ea38ccaa2013a9db67c153a616fe11abc6bec551a3d5c1aeaee396f485ac",
+        "decode01": "52b41da1086f19ab26bac8429057320ad97f6bc1ebd2320e765f66e5fa2ff3a3",
+        "decode02": "52b41da1086f19ab26bac8429057320ad97f6bc1ebd2320e765f66e5fa2ff3a3"
+      }
+    },
+    {
+      "path": "python/sglang/srt/observability/req_time_stats.py",
+      "source_commit": "6cc5e64c04ad13364e5ca316c3963a1b9ada18d2",
+      "observed_hashes": {
+        "prefill": "91157d21ca341fed2a869d62ce20544d9647e7ca4967fb2933acfb2d365571d9",
+        "decode01": "21e17d68d3f18ffdb1a1203fe814f2ddcea9869021a3fa9f43210222d114a1e6",
+        "decode02": "21e17d68d3f18ffdb1a1203fe814f2ddcea9869021a3fa9f43210222d114a1e6"
+      }
+    },
+    {
+      "path": "python/sglang/srt/parser/deepseek_recipe_renderer.py",
+      "source_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+      "observed_hashes": {
+        "prefill": "b8ee94983c47e22566b0bcd53358b32f2a7cb605d43e498fa924bfe353cb512a",
+        "decode01": "b8ee94983c47e22566b0bcd53358b32f2a7cb605d43e498fa924bfe353cb512a",
+        "decode02": "b8ee94983c47e22566b0bcd53358b32f2a7cb605d43e498fa924bfe353cb512a"
+      }
+    }
+  ],
+  "combined_metric_sources": [
+    "f2386827018903ebccb290653a5d4423da542803",
+    "6cc5e64c04ad13364e5ca316c3963a1b9ada18d2"
+  ],
+  "integration_adjustments": [
+    "Apply verified runtime deltas over fork main without reverting intervening upstream fixes",
+    "Preserve typed gRPC bootstrap while retaining HTTP body validation",
+    "Adapt DSpark planner regression to main MooncakeTransport buffer keys",
+    "Remove unselected trial rank policies, guard budgets and their metrics",
+    "Expose only off/production_restore even-tail modes"
+  ],
+  "excluded": [
+    "Prefill cost prediction, CPU preprocess pool and time-budget admission",
+    "Unpublished Decode fail-fast change and rank-dispatch accounting update",
+    "Offline tuning, GEMM comparison, deployment scripts and maintenance tools",
+    "Pending-pair snapshots, trailing lookup optimization and tail-state experiment",
+    "Canary even-tail entry modes",
+    "Original uncommitted edits and runtime credentials"
+  ],
+  "limitations": [
+    "Snapshot proves configuration and on-disk source identities, not line-level execution coverage",
+    "P and D use different overlays; this PR combines their active features into one source tree",
+    "Combined branch GPU/PD/quality/performance acceptance remains outstanding"
+  ]
+}
