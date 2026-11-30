@@ -133,7 +133,7 @@ fn parse_bootstrap_host(url: &str) -> String {
 /// explicitly opt into timestamp tracking.
 #[derive(Debug, Default)]
 pub struct SlotRegistry {
-    slots: Mutex<HashMap<u64, Instant>>,
+    slots: Mutex<HashMap<u64, (Instant, Option<u64>)>>,
     next_id: AtomicU64,
 }
 
@@ -147,8 +147,15 @@ impl SlotRegistry {
 
     /// Records one timestamped slot and returns its identity.
     fn claim(&self) -> u64 {
+        self.claim_with_prefill_work(None)
+    }
+
+    fn claim_with_prefill_work(&self, tokens: Option<u64>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.slots.lock().unwrap().insert(id, Instant::now());
+        self.slots
+            .lock()
+            .unwrap()
+            .insert(id, (Instant::now(), tokens));
         id
     }
 
@@ -169,8 +176,24 @@ impl SlotRegistry {
             .lock()
             .unwrap()
             .values()
-            .filter(|&&t| t >= since)
+            .filter(|&&(at, _)| at >= since)
             .count()
+    }
+
+    /// Sum the actual prompt work reserved since the engine reading. Legacy
+    /// count-only guards retain their previous conservative estimate.
+    fn prefill_work_since(&self, since: Instant, fallback_tokens: u64) -> (usize, u64) {
+        self.slots
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|&&(at, _)| at >= since)
+            .fold((0usize, 0u64), |(count, sum), &(_, tokens)| {
+                (
+                    count.saturating_add(1),
+                    sum.saturating_add(tokens.unwrap_or(fallback_tokens)),
+                )
+            })
     }
 }
 
@@ -422,20 +445,26 @@ impl Worker {
     }
 
     pub fn dp_rank_guard(&self, rank: u32) -> DpRankGuard {
-        self.guard_rank(rank, false)
+        self.guard_rank(rank, false, None)
     }
 
     /// [`Self::dp_rank_guard`] that also stamps the dispatch, so
     /// [`Self::dp_rank_dispatched_since`] can correct an engine reading.
     pub fn dp_rank_timestamped_guard(&self, rank: u32) -> DpRankGuard {
-        self.guard_rank(rank, true)
+        self.guard_rank(rank, true, None)
     }
 
-    fn guard_rank(&self, rank: u32, stamped: bool) -> DpRankGuard {
+    /// Reserve this request's actual full prompt length until an engine load
+    /// reading supersedes it. This is conservative work, not a cache-hit claim.
+    pub fn dp_rank_prefill_work_guard(&self, rank: u32, prompt_tokens: u64) -> DpRankGuard {
+        self.guard_rank(rank, true, Some(prompt_tokens))
+    }
+
+    fn guard_rank(&self, rank: u32, stamped: bool, prompt_tokens: Option<u64>) -> DpRankGuard {
         let rank = rank as usize;
         self.dp_rank_inflight[rank].fetch_add(1, Ordering::Relaxed);
         let stamp = stamped.then(|| {
-            let id = self.dp_rank_slots[rank].claim();
+            let id = self.dp_rank_slots[rank].claim_with_prefill_work(prompt_tokens);
             (Arc::clone(&self.dp_rank_slots), id)
         });
         DpRankGuard {
@@ -449,6 +478,15 @@ impl Worker {
     /// after `since`.
     pub fn dp_rank_dispatched_since(&self, rank: u32, since: Instant) -> usize {
         self.dp_rank_slots[rank as usize].count_acquired_since(since)
+    }
+
+    pub fn dp_rank_unreported_prefill_work_since(
+        &self,
+        rank: u32,
+        since: Instant,
+        legacy_fallback_tokens: u64,
+    ) -> (usize, u64) {
+        self.dp_rank_slots[rank as usize].prefill_work_since(since, legacy_fallback_tokens)
     }
 
     pub fn router_inflight_load(&self) -> usize {

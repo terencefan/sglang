@@ -2918,16 +2918,3 @@ class TestBoundedReplayStorageCheckpoint(CustomTestCase):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
-
-
-@pytest.mark.parametrize("mode", ["off", "production_restore"])
-def test_production_even_tail_modes(mode):
-    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import production_even_tail_mode
-    assert production_even_tail_mode(mode) == mode
-
-
-@pytest.mark.parametrize("mode", ["canary_shadow", "canary_restore", "unknown"])
-def test_nonproduction_even_tail_modes_are_not_exposed(mode):
-    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import production_even_tail_mode
-    with pytest.raises(ValueError):
-        production_even_tail_mode(mode)

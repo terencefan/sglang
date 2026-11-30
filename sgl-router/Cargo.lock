@@ -967,8 +967,6 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-encoding"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "136e9554e91dc94beeb9dfa60e9955db1d1b0a4661429c626a2c6ff2c0f74d45"
 dependencies = [
  "aho-corasick",
  "deepseek-recipe-core",
@@ -3773,6 +3771,7 @@ dependencies = [
  "parking_lot",
  "prost",
  "rand 0.8.8",
+ "rayon",
  "reqwest",
  "rmp",
  "rmp-serde",

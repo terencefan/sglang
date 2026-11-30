@@ -9,7 +9,10 @@ use super::preparation::{
 };
 use crate::config::DpRankPolicy;
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::{expected_rank_tokens, prefill_queue_first_rank, select_dp_rank};
+use crate::policies::dp_rank::{
+    budgeted_prefill_work_rank, expected_rank_tokens, legacy_prefill_work_rank,
+    prefill_overflow_rank, prefill_queue_first_rank, prefill_work_rank, select_dp_rank,
+};
 use crate::proxy::grpc::{Additions, EngineRpc, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::Proxy;
@@ -275,7 +278,14 @@ async fn dispatch<T: Transport>(
     let prefill_load_guards = (
         worker_load_guard,
         active_request_guard,
-        prefill_rank.map(|rank| rank_guard(&prefill, rank, ctx.config.model.dp_rank_policy)),
+        prefill_rank.map(|rank| {
+            rank_guard(
+                &prefill,
+                rank,
+                ctx.config.model.dp_rank_policy,
+                request.tokens.as_ref().map(|tokens| tokens.ids.len()),
+            )
+        }),
     );
 
     // In PD mode, prefill runs independently and decode supplies the client response.
@@ -334,7 +344,7 @@ async fn dispatch<T: Transport>(
                     1,
                     request_started_at.elapsed(),
                 ),
-                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
+                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy, None)),
             );
             let decode_leg = Leg::new(
                 dp_aware,
@@ -373,7 +383,9 @@ async fn dispatch<T: Transport>(
     let wait_for_prefill = ctx.config.proxy.stream_after_prefill || request.merges_input_logprobs;
     let dispatch = async {
         match prefill_task {
-            Some((task, prefill)) => forward_pd(task, prefill, response, wait_for_prefill).await,
+            Some((task, prefill)) => {
+                forward_pd(task, prefill, response, wait_for_prefill, T::status).await
+            }
             None => (response.await, None, None),
         }
     };
@@ -789,7 +801,12 @@ fn prompt_dp_rank(
         &rank_tokens,
         model.dp_rank_policy,
     );
-    if key.is_none() && model.dp_rank_policy == DpRankPolicy::PrefillQueueOnly {
+    if key.is_none()
+        && matches!(
+            model.dp_rank_policy,
+            DpRankPolicy::PrefillQueueFirst | DpRankPolicy::PrefillQueueOnly
+        )
+    {
         if let (Some(fallback), Some(tokens), Some(loads)) = (
             rank,
             &request.tokens,
@@ -804,11 +821,205 @@ fn prompt_dp_rank(
                 &loads,
             );
             tracing::debug!(worker = %worker.url, from_rank = fallback, to_rank = selected,
-                prompt_tokens = tokens.ids.len(), "cache-blind prefill queue rank");
+                prompt_tokens = tokens.ids.len(), "experimental queue-first prefill rank");
             rank = Some(selected);
         }
     }
-
+    if key.is_none() && model.dp_rank_policy == DpRankPolicy::PrefillWork {
+        if let (Some(cached_rank), Some(tokens), Some(block_size), Some(loads)) = (
+            rank,
+            &request.tokens,
+            ctx.block_size_oracle.get(),
+            ctx.engine_reported_load
+                .fresh_rank_loads(&worker.url, Instant::now()),
+        ) {
+            let cached_tokens = |rank| {
+                placement
+                    .depths
+                    .iter()
+                    .filter(|&&(r, _)| r == rank)
+                    .map(|&(_, d)| d)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_mul(block_size as usize)
+                    .min(tokens.ids.len())
+            };
+            let baseline_uncached = (tokens.ids.len() - cached_tokens(cached_rank)) as u64;
+            let now = Instant::now();
+            let identity = request.prefill_residence_key();
+            let mut states = ctx.metrics.prefill_guard_states.lock();
+            let guard = states
+                .entry((request.model.0.clone(), worker.url.clone()))
+                .or_insert_with(|| crate::policies::prefill_guard::PrefillGuard::new(now));
+            let allowance = guard.allowance(now, baseline_uncached);
+            let resident = guard.resident(now, identity);
+            let legacy = legacy_prefill_work_rank(
+                worker,
+                cached_rank,
+                &placement.depths,
+                tokens.ids.len(),
+                block_size as usize,
+                &loads,
+            );
+            let local = prefill_work_rank(
+                worker,
+                cached_rank,
+                &placement.depths,
+                tokens.ids.len(),
+                block_size as usize,
+                &loads,
+            );
+            let window = budgeted_prefill_work_rank(
+                worker,
+                cached_rank,
+                &placement.depths,
+                tokens.ids.len(),
+                block_size as usize,
+                &loads,
+                allowance,
+                None,
+            );
+            let mut selected = budgeted_prefill_work_rank(
+                worker,
+                cached_rank,
+                &placement.depths,
+                tokens.ids.len(),
+                block_size as usize,
+                &loads,
+                allowance,
+                resident,
+            );
+            let residence_selected = selected;
+            let congested = guard.congested_ranks(&loads, now);
+            let overflow = prefill_overflow_rank(
+                worker,
+                cached_rank,
+                selected,
+                &placement.depths,
+                tokens.ids.len(),
+                block_size as usize,
+                &loads,
+                allowance,
+                &congested,
+                |rank| guard.overflow_target_ready(rank, now),
+            );
+            ctx.metrics
+                .record_prefill_overflow(congested.contains(&cached_rank), overflow.as_ref());
+            if let Some(o) = overflow {
+                guard.book_overflow(o.rank, now);
+                selected = o.rank;
+                tracing::info!(worker = %worker.url, from_rank = cached_rank, to_rank = o.rank,
+                    source_queue_ms = o.source_queue_ms, predicted_finish_ms = o.predicted_finish_ms,
+                    extra_tokens = o.extra_tokens, "prefill sustained queue overflow");
+            }
+            // Price only the candidates already admitted by the existing
+            // cache/overflow guards. Unknown warm-prefix reloads fail closed.
+            let cost_mode = std::env::var("SGLANG_ROUTER_PREFILL_COST_MODE")
+                .unwrap_or_else(|_| "off".to_owned());
+            if cost_mode == "shadow" || cost_mode == "enforce" {
+                let quote = |rank: u32| -> Option<(
+                    (
+                        u64,
+                        u64,
+                        u64,
+                        crate::policies::prefill_cost::FeatureContract,
+                    ),
+                    u64,
+                )> {
+                    if cached_tokens(rank) != 0 {
+                        return None;
+                    }
+                    let load = loads.iter().find(|l| l.rank == rank)?;
+                    let cost = load.prefill_cost?;
+                    if cost.schema == 2 && cost.dp_degree != u64::from(worker.dp_ranks()) {
+                        return None;
+                    }
+                    let unseen = worker.dp_rank_dispatched_since(rank, load.at) as u64;
+                    Some((
+                        (
+                            cost.model,
+                            cost.schema,
+                            cost.dp_degree,
+                            cost.feature_contract,
+                        ),
+                        cost.finish_us(tokens.ids.len() as u64, unseen)?,
+                    ))
+                };
+                if let Some((model, base)) = quote(selected) {
+                    let quotes: Option<Vec<_>> = loads
+                        .iter()
+                        .map(|l| {
+                            let (other_model, finish) = quote(l.rank)?;
+                            (other_model == model).then_some((l.rank, finish))
+                        })
+                        .collect();
+                    if let Some(quotes) = quotes {
+                        if let Some(&(candidate_rank, candidate)) = quotes
+                            .iter()
+                            .filter(|&&(r, _)| !congested.contains(&r))
+                            .min_by_key(|&&(r, c)| (c, r))
+                        {
+                            let better =
+                                crate::policies::prefill_cost::materially_better(candidate, base);
+                            tracing::debug!(
+                                from_rank = selected,
+                                candidate_rank,
+                                base_us = base,
+                                candidate_us = candidate,
+                                better,
+                                cost_mode,
+                                "prefill cost quote"
+                            );
+                            if cost_mode == "enforce" && better {
+                                selected = candidate_rank;
+                            }
+                        }
+                    }
+                }
+            }
+            let selected_uncached = (tokens.ids.len() - cached_tokens(selected)) as u64;
+            let extra = selected_uncached.saturating_sub(baseline_uncached);
+            guard.book(
+                now,
+                baseline_uncached,
+                extra,
+                identity,
+                cached_rank,
+                selected,
+            );
+            drop(states);
+            let legacy_extra = ((tokens.ids.len() - cached_tokens(legacy)) as u64)
+                .saturating_sub(baseline_uncached);
+            ctx.metrics.record_prefill_guard([
+                1,
+                u64::from(legacy != cached_rank),
+                u64::from(legacy != local),
+                u64::from(local != window),
+                u64::from(window != residence_selected),
+                u64::from(identity.is_some()),
+                legacy_extra,
+                extra,
+            ]);
+            let target_requests = loads
+                .iter()
+                .find(|l| l.rank == selected)
+                .map_or(0, |l| l.num_reqs);
+            ctx.metrics.record_prefill_rank_work(
+                baseline_uncached,
+                selected_uncached,
+                u64::from(block_size) * 4,
+                selected != cached_rank,
+                target_requests,
+            );
+            if selected != cached_rank {
+                tracing::info!(worker = %worker.url, from_rank = cached_rank,
+                    to_rank = selected, prompt_tokens = tokens.ids.len(),
+                    baseline_uncached, selected_uncached, target_requests,
+                    "prefill work rank spill");
+            }
+            rank = Some(selected);
+        }
+    }
     if model.dp_rank_policy != DpRankPolicy::PrefillQueueOnly {
         if let (Some(rank), Some(provider), Some(tokens)) =
             (rank, &ctx.dp_rank_prefix_provider, &request.tokens)
@@ -835,10 +1046,26 @@ fn rank_tokens(ctx: &AppContext, worker: &Worker, policy: DpRankPolicy) -> Vec<(
 
 /// Holds the rank slot; stamped under load-aware policies so later selections can
 /// count it against the engine's last reading.
-fn rank_guard(worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
+fn rank_guard(
+    worker: &Worker,
+    rank: u32,
+    policy: DpRankPolicy,
+    prompt_tokens: Option<usize>,
+) -> DpRankGuard {
     if matches!(
         policy,
-        DpRankPolicy::LeastTokens | DpRankPolicy::PrefillQueueOnly
+        DpRankPolicy::PrefillQueueFirst | DpRankPolicy::PrefillQueueOnly
+    ) {
+        if let Some(tokens) = prompt_tokens {
+            return worker.dp_rank_prefill_work_guard(rank, tokens as u64);
+        }
+    }
+    if matches!(
+        policy,
+        DpRankPolicy::LeastTokens
+            | DpRankPolicy::PrefillWork
+            | DpRankPolicy::PrefillQueueFirst
+            | DpRankPolicy::PrefillQueueOnly
     ) {
         worker.dp_rank_timestamped_guard(rank)
     } else {
@@ -999,6 +1226,7 @@ async fn forward_pd<R>(
     prefill: Arc<Worker>,
     decode: impl Future<Output = Result<R, ApiError>>,
     wait_for_prefill: bool,
+    response_status: impl Fn(&R) -> u16,
 ) -> (Result<R, ApiError>, Option<Blame>, Option<Bytes>) {
     // Set on decode's first poll, which is where `forward_to_response_worker`
     // begins and the request reaches the worker. Read from the same task, so
@@ -1029,6 +1257,17 @@ async fn forward_pd<R>(
             },
             // Dropping the handle leaves prefill running.
             response = &mut decode, if held.is_none() => {
+                let decode_failed = match &response {
+                    Err(_) => true,
+                    Ok(response) => !(200..300).contains(&response_status(response)),
+                };
+                if decode_failed {
+                    // No decode consumer can register KV indices. Waiting for prefill
+                    // here only turns a transport/HTTP failure into a bootstrap timeout.
+                    // Aborting drops its proxy guard, which cancels the orphaned rid.
+                    task.abort();
+                    return (response, None, None);
+                }
                 if !wait_for_prefill {
                     return (response, None, None);
                 }
@@ -1263,10 +1502,64 @@ mod tests {
             });
             let decode = async { Ok(Response::new(Body::empty())) };
             let (response, blame, body) =
-                forward_pd(task, Arc::clone(&prefill), decode, wait).await;
+                forward_pd(task, Arc::clone(&prefill), decode, wait, |r| {
+                    r.status().as_u16()
+                })
+                .await;
             assert!(response.is_ok() && blame.is_none());
             assert_eq!(done.load(Ordering::SeqCst), wait);
             assert_eq!(body, wait.then(|| Bytes::from_static(b"p")));
+        }
+    }
+
+    #[tokio::test]
+    async fn decode_failure_does_not_wait_for_prefill_and_drops_its_task() {
+        struct Dropped(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                drop(self.0.take());
+            }
+        }
+        for status in [0, 400, 429, 500, 503] {
+            let prefill = Arc::new(Worker::new(crate::discovery::WorkerSpec {
+                mode: WorkerMode::Prefill,
+                ..Default::default()
+            }));
+            let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                let _guard = Dropped(Some(sender));
+                std::future::pending::<PrefillOutcome<Response<Body>>>().await
+            });
+            let decode = async move {
+                if status == 0 {
+                    Err(ApiError::UpstreamTimeout {
+                        worker: "http://decode".parse().unwrap(),
+                    })
+                } else {
+                    Ok(Response::builder()
+                        .status(status)
+                        .body(Body::empty())
+                        .unwrap())
+                }
+            };
+            let (response, blame, body) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                forward_pd(task, prefill, decode, true, |r| r.status().as_u16()),
+            )
+            .await
+            .expect("decode failure must not wait for prefill bootstrap");
+            assert!(blame.is_none() && body.is_none());
+            if status == 0 {
+                assert!(response.is_err());
+            } else {
+                assert_eq!(response.unwrap().status().as_u16(), status);
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), receiver)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
         }
     }
 

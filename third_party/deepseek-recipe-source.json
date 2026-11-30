@@ -1,0 +1,5 @@
+{
+  "repository": "https://github.com/deepseek-ai/deepseek-recipe",
+  "commit": "935817c66f5d6e64838f419692545f06787e485f",
+  "python_patch": "deepseek-recipe-python.patch"
+}

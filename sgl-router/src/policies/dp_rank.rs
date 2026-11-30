@@ -63,7 +63,7 @@ pub fn expected_rank_tokens(worker: &Worker, loads: &[RankLoad]) -> Vec<(u32, u6
         .collect()
 }
 
-/// Cache-blind Prefill queue selection. The caller supplies fresh reports.
+/// Experimental P-only queue-first selection. The caller supplies fresh reports.
 /// A complete native snapshot is mandatory; otherwise retain the old choice.
 /// Dispatch stamps reserve full prompt work until the next report, preventing
 /// a burst from herding onto a rank whose idle reading has not caught up.
@@ -93,11 +93,13 @@ pub fn prefill_queue_first_rank(
         .map(|i| ((i as usize + start) % ranks as usize) as u32)
         .min_by_key(|&rank| {
             let load = loads.iter().find(|l| l.rank == rank).unwrap();
-            let sent = worker.dp_rank_dispatched_since(rank, load.at) as u64;
+            let (sent, unreported_tokens) =
+                worker.dp_rank_unreported_prefill_work_since(rank, load.at, prompt_tokens as u64);
+            let sent = sent as u64;
             let queued = load
                 .pending_prefill_tokens
                 .unwrap()
-                .saturating_add(sent.saturating_mul(prompt_tokens as u64));
+                .saturating_add(unreported_tokens);
             let depth = prefix_depths
                 .iter()
                 .filter(|&&(r, _)| r == rank)
@@ -112,6 +114,284 @@ pub fn prefill_queue_first_rank(
             )
         })
         .unwrap_or(fallback)
+}
+
+/// Allow a cached request to spill only when saved queued work exceeds its
+/// recomputation cost plus four cache pages of hysteresis. Cache depths include
+/// host-backed entries: a GPU miss alone must not be charged as full prefill.
+/// Call with fresh reports; incomplete/native-field-missing reports fail closed.
+/// Dispatch stamps bridge load-publisher updates conservatively at this prompt's
+/// full size, so a burst cannot repeatedly choose the same apparently idle rank.
+pub fn prefill_work_rank(
+    worker: &Worker,
+    cached_rank: u32,
+    prefix_depths: &[(u32, usize)],
+    prompt_tokens: usize,
+    block_size: usize,
+    loads: &[RankLoad],
+) -> u32 {
+    prefill_work_rank_impl(
+        worker,
+        cached_rank,
+        prefix_depths,
+        prompt_tokens,
+        block_size,
+        loads,
+        u64::MAX,
+        None,
+        false,
+    )
+}
+
+/// Old rule is evaluated only as a counterfactual; never used to serve traffic.
+pub(crate) fn legacy_prefill_work_rank(
+    worker: &Worker,
+    cached_rank: u32,
+    prefix_depths: &[(u32, usize)],
+    prompt_tokens: usize,
+    block_size: usize,
+    loads: &[RankLoad],
+) -> u32 {
+    prefill_work_rank_impl(
+        worker,
+        cached_rank,
+        prefix_depths,
+        prompt_tokens,
+        block_size,
+        loads,
+        u64::MAX,
+        None,
+        true,
+    )
+}
+
+pub(crate) fn budgeted_prefill_work_rank(
+    worker: &Worker,
+    cached_rank: u32,
+    prefix_depths: &[(u32, usize)],
+    prompt_tokens: usize,
+    block_size: usize,
+    loads: &[RankLoad],
+    allowance: u64,
+    resident: Option<u32>,
+) -> u32 {
+    prefill_work_rank_impl(
+        worker,
+        cached_rank,
+        prefix_depths,
+        prompt_tokens,
+        block_size,
+        loads,
+        allowance,
+        resident,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_work_rank_impl(
+    worker: &Worker,
+    cached_rank: u32,
+    prefix_depths: &[(u32, usize)],
+    prompt_tokens: usize,
+    block_size: usize,
+    loads: &[RankLoad],
+    allowance: u64,
+    resident: Option<u32>,
+    legacy: bool,
+) -> u32 {
+    let ranks = worker.dp_ranks();
+    if cached_rank >= ranks || block_size == 0 || prompt_tokens == 0 {
+        return cached_rank;
+    }
+    let cached_tokens = |rank: u32| {
+        prefix_depths
+            .iter()
+            .filter(|&&(r, _)| r == rank)
+            .map(|&(_, depth)| depth)
+            .max()
+            .unwrap_or(0)
+            .saturating_mul(block_size)
+            .min(prompt_tokens)
+    };
+    let baseline_uncached = prompt_tokens - cached_tokens(cached_rank);
+    // Every destination, including an idle one, pays the same 25% + four
+    // pages cap. Attention-DP idle does not mean the EP group has spare compute.
+    let extra_budget = (if legacy {
+        baseline_uncached
+    } else {
+        baseline_uncached / 4
+    })
+    .saturating_add(block_size.saturating_mul(4));
+    let eligible = |rank: u32| {
+        if rank == cached_rank {
+            return true;
+        }
+        let extra = cached_tokens(cached_rank).saturating_sub(cached_tokens(rank));
+        if extra <= extra_budget && (extra as u64) <= allowance {
+            return true;
+        }
+        legacy
+            && loads.iter().find(|l| l.rank == rank).is_some_and(|l| {
+                l.num_reqs == 0
+                    && l.pending_prefill_tokens == Some(0)
+                    && worker.dp_rank_inflight(rank) == 0
+                    && worker.dp_rank_dispatched_since(rank, l.at) == 0
+            })
+    };
+    let cost = |rank: u32| -> Option<u64> {
+        let load = loads.iter().find(|load| load.rank == rank)?;
+        let pending = load.pending_prefill_tokens?;
+        let depth = prefix_depths
+            .iter()
+            .filter(|&&(r, _)| r == rank)
+            .map(|&(_, depth)| depth)
+            .max()
+            .unwrap_or(0);
+        let cached = depth.saturating_mul(block_size).min(prompt_tokens);
+        let dispatched = worker.dp_rank_dispatched_since(rank, load.at) as u64;
+        Some(
+            pending
+                .saturating_add(dispatched.saturating_mul(prompt_tokens as u64))
+                .saturating_add((prompt_tokens - cached) as u64),
+        )
+    };
+    let Some(costs) = (0..ranks)
+        .map(|rank| cost(rank).map(|c| (rank, c)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return cached_rank;
+    };
+    let current = costs[cached_rank as usize].1;
+    let (best, best_cost) = costs
+        .into_iter()
+        .filter(|&(rank, _)| eligible(rank))
+        .min_by_key(|&(rank, c)| (c, worker.dp_rank_inflight(rank), rank != cached_rank))
+        .unwrap();
+    let selected = if best_cost.saturating_add((block_size as u64).saturating_mul(4)) < current {
+        best
+    } else {
+        cached_rank
+    };
+    // Residence is a preference within the existing four-page hysteresis, not
+    // a hard session route: a clearly better queue/cache choice still wins.
+    if !legacy {
+        if let Some(r) = resident.filter(|&r| r < ranks && eligible(r)) {
+            if let (Some(rc), Some(sc)) = (cost(r), cost(selected)) {
+                if rc <= sc.saturating_add((block_size as u64).saturating_mul(4)) {
+                    return r;
+                }
+            }
+        }
+    }
+    selected
+}
+
+/// Escape the per-request cache cap only for sustained queue pressure. The
+/// caller still serializes and charges the same worker-wide 10% rolling budget.
+/// Times are scheduling estimates, not GPU timings: extra/min(rate) also prices
+/// the additional work shared by the EP group rather than treating idle attention
+/// ranks as free GPUs. Explicit sticky routes never enter this path.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PrefillOverflow {
+    pub rank: u32,
+    pub source_queue_ms: u64,
+    pub predicted_finish_ms: u64,
+    pub extra_tokens: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_overflow_rank(
+    worker: &Worker,
+    cached_rank: u32,
+    normal_rank: u32,
+    prefix_depths: &[(u32, usize)],
+    prompt_tokens: usize,
+    block_size: usize,
+    loads: &[RankLoad],
+    allowance: u64,
+    congested: &[u32],
+    target_ready: impl Fn(u32) -> bool,
+) -> Option<PrefillOverflow> {
+    if !congested.contains(&cached_rank)
+        || block_size == 0
+        || loads.len() != worker.dp_ranks() as usize
+    {
+        return None;
+    }
+    let cached = |rank| {
+        prefix_depths
+            .iter()
+            .filter(|&&(r, _)| r == rank)
+            .map(|&(_, d)| d.saturating_mul(block_size).min(prompt_tokens))
+            .max()
+            .unwrap_or(0) as u64
+    };
+    let reading = |rank| loads.iter().find(|l| l.rank == rank);
+    // Incomplete rates fail closed; idle ranks retain their most recent measured rate.
+    let slowest = loads
+        .iter()
+        .map(|l| l.prefill_tokens_per_second.filter(|&r| r > 0))
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min()?;
+    let millis = |tokens: u64, rate: u64| -> u64 {
+        (u128::from(tokens) * 1000 / u128::from(rate)).min(u128::from(u64::MAX)) as u64
+    };
+    let queue = |l: &RankLoad| -> Option<u64> {
+        let dispatched = worker.dp_rank_dispatched_since(l.rank, l.at) as u64;
+        Some(
+            l.pending_prefill_tokens?
+                .saturating_add(dispatched.saturating_mul(prompt_tokens as u64)),
+        )
+    };
+    let finish = |l: &RankLoad| -> Option<u64> {
+        Some(millis(
+            queue(l)?.saturating_add((prompt_tokens as u64).saturating_sub(cached(l.rank))),
+            l.prefill_tokens_per_second?,
+        ))
+    };
+    let source = reading(cached_rank)?;
+    let source_queue_ms = millis(queue(source)?, source.prefill_tokens_per_second?);
+    if source_queue_ms < 10_000 {
+        return None;
+    }
+    let source_finish = finish(source)?;
+    let normal_finish = finish(reading(normal_rank)?)?;
+    let mut best = None;
+    for l in loads {
+        if l.rank == cached_rank
+            || l.rank >= worker.dp_ranks()
+            || l.num_reqs > 4
+            || worker.dp_rank_dispatched_since(l.rank, l.at) > 0
+            || !target_ready(l.rank)
+        {
+            continue;
+        }
+        let extra = cached(cached_rank).saturating_sub(cached(l.rank));
+        if extra == 0 || extra > allowance || extra > 131_072 {
+            continue;
+        }
+        let predicted_finish_ms = finish(l)?.saturating_add(millis(extra, slowest));
+        // Require both 2x improvement over staying, and >=5s over the normal rule.
+        if predicted_finish_ms.saturating_mul(2) >= source_finish
+            || predicted_finish_ms.saturating_add(5000) >= normal_finish
+        {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|b: &PrefillOverflow| predicted_finish_ms < b.predicted_finish_ms)
+        {
+            best = Some(PrefillOverflow {
+                rank: l.rank,
+                source_queue_ms,
+                predicted_finish_ms,
+                extra_tokens: extra,
+            });
+        }
+    }
+    best
 }
 
 /// `None` for a single-rank worker. `prefix_depths` is `(rank, cached blocks)`;
@@ -216,11 +496,150 @@ mod tests {
     }
 
     #[test]
+    fn queue_only_bootstrap_pressure_is_secondary_to_even_one_pending_token() {
+        let w = worker(2);
+        let at = Instant::now();
+        let mut loads = vec![
+            RankLoad {
+                prefill_cost: None,
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 20,
+                pending_prefill_tokens: Some(0),
+                prefill_tokens_per_second: None,
+                at,
+            },
+            RankLoad {
+                prefill_cost: None,
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(1),
+                prefill_tokens_per_second: None,
+                at,
+            },
+        ];
+        // Twenty bootstrap waiters are visible in num_reqs, but lose to the
+        // primary pending-token score before request count is considered.
+        assert_eq!(prefill_queue_first_rank(&w, 0, &[], 8192, &loads), 0);
+        loads[0].pending_prefill_tokens = Some(20 * 8192);
+        assert_eq!(prefill_queue_first_rank(&w, 0, &[], 8192, &loads), 1);
+    }
+
+    #[test]
+    fn queue_only_bootstrap_native_refresh_retires_local_dispatch_reservation() {
+        let w = worker(2);
+        let at = Instant::now();
+        let mut loads = vec![
+            RankLoad {
+                prefill_cost: None,
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 20,
+                pending_prefill_tokens: Some(0),
+                prefill_tokens_per_second: None,
+                at,
+            },
+            RankLoad {
+                prefill_cost: None,
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(4096),
+                prefill_tokens_per_second: None,
+                at,
+            },
+        ];
+        let _reservation = w.dp_rank_timestamped_guard(0);
+        assert_eq!(prefill_queue_first_rank(&w, 0, &[], 8192, &loads), 1);
+        // Once a new native report covers the dispatch timestamp, the Router
+        // trusts the zero-token report even though that request awaits bootstrap.
+        let refreshed = Instant::now();
+        for load in &mut loads {
+            load.at = refreshed;
+        }
+        loads[0].num_reqs += 1;
+        assert_eq!(prefill_queue_first_rank(&w, 0, &[], 8192, &loads), 0);
+    }
+
+    #[test]
+    #[ignore = "requires private native snapshot fixture; no production trace in the public fork"]
+    fn queue_only_bootstrap_private_trace_replay() {
+        use std::collections::BTreeSet;
+        let path = std::env::var("PREFILL_BOOTSTRAP_REPLAY_FIXTURE").unwrap();
+        let samples: Vec<Vec<serde_json::Value>> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(!samples.is_empty());
+        let mut forced_bootstrap = 0usize;
+        let weights = [256u64, 1024, 8192];
+        let mut changed_sets = [0usize; 3];
+        for sample in &samples {
+            assert_eq!(sample.len(), 8);
+            let w = worker(8);
+            let at = Instant::now();
+            let loads: Vec<RankLoad> = sample
+                .iter()
+                .map(|v| RankLoad {
+                    prefill_cost: None,
+                    rank: v["rank"].as_u64().unwrap() as u32,
+                    num_tokens: 0,
+                    num_reqs: v["reqs"].as_u64().unwrap(),
+                    pending_prefill_tokens: Some(v["pending"].as_u64().unwrap()),
+                    prefill_tokens_per_second: None,
+                    at,
+                })
+                .collect();
+            let minima = |values: &[RankLoad]| -> BTreeSet<u32> {
+                let score = |v: &RankLoad| (v.pending_prefill_tokens.unwrap(), v.num_reqs);
+                let best = values.iter().map(score).min().unwrap();
+                values
+                    .iter()
+                    .filter(|v| score(v) == best)
+                    .map(|v| v.rank)
+                    .collect()
+            };
+            let baseline = minima(&loads);
+            let actual = prefill_queue_first_rank(&w, 0, &[], 8192, &loads);
+            assert!(baseline.contains(&actual));
+            if baseline.iter().all(|rank| {
+                sample
+                    .iter()
+                    .find(|v| v["rank"].as_u64() == Some(u64::from(*rank)))
+                    .unwrap()["bootstrap"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            }) {
+                forced_bootstrap += 1;
+            }
+            for (i, weight) in weights.iter().enumerate() {
+                let mut alternative = loads.clone();
+                for value in &mut alternative {
+                    let boots = sample
+                        .iter()
+                        .find(|v| v["rank"].as_u64() == Some(u64::from(value.rank)))
+                        .unwrap()["bootstrap"]
+                        .as_u64()
+                        .unwrap();
+                    value.pending_prefill_tokens =
+                        Some(value.pending_prefill_tokens.unwrap() + boots * weight);
+                }
+                let proposed = minima(&alternative);
+                let actual = prefill_queue_first_rank(&w, 0, &[], 8192, &alternative);
+                assert!(proposed.contains(&actual));
+                changed_sets[i] += usize::from(proposed != baseline);
+            }
+        }
+        println!("bootstrap snapshot replay: samples={}, forced_bootstrap={}, weights={weights:?}, changed_best_sets={changed_sets:?}; no dispatch ledger, no GPU performance claim", samples.len(), forced_bootstrap);
+    }
+
+    #[test]
     fn queue_first_spills_despite_deep_local_cache() {
         let w = worker(2);
         let at = Instant::now();
         let mut loads = vec![
             RankLoad {
+                prefill_cost: None,
                 rank: 0,
                 num_tokens: 0,
                 num_reqs: 8,
@@ -229,6 +648,7 @@ mod tests {
                 at,
             },
             RankLoad {
+                prefill_cost: None,
                 rank: 1,
                 num_tokens: 0,
                 num_reqs: 0,
@@ -254,9 +674,87 @@ mod tests {
     }
 
     #[test]
+    fn queue_first_prices_the_dispatched_prompt_not_the_next_prompt() {
+        let w = worker(2);
+        let at = Instant::now();
+        let loads = vec![
+            RankLoad {
+                prefill_cost: None,
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 0,
+                pending_prefill_tokens: Some(0),
+                prefill_tokens_per_second: None,
+                at,
+            },
+            RankLoad {
+                prefill_cost: None,
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(20_000),
+                prefill_tokens_per_second: None,
+                at,
+            },
+        ];
+        // A 100k dispatch must still cost 100k when the next prompt is 1k.
+        // Previously it was charged 1k and a second request joined rank 0.
+        let sent = w.dp_rank_prefill_work_guard(0, 100_000);
+        assert_eq!(prefill_queue_first_rank(&w, 0, &[], 1_000, &loads), 1);
+        drop(sent);
+        assert_eq!(prefill_queue_first_rank(&w, 1, &[], 1_000, &loads), 0);
+    }
+
+    #[test]
+    fn queue_first_does_not_inflate_a_short_reservation_for_a_long_arrival() {
+        let w = worker(2);
+        let at = Instant::now();
+        let loads = vec![
+            RankLoad {
+                prefill_cost: None,
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 0,
+                pending_prefill_tokens: Some(0),
+                prefill_tokens_per_second: None,
+                at,
+            },
+            RankLoad {
+                prefill_cost: None,
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(20_000),
+                prefill_tokens_per_second: None,
+                at,
+            },
+        ];
+        let _sent = w.dp_rank_prefill_work_guard(0, 1_000);
+        assert_eq!(prefill_queue_first_rank(&w, 1, &[], 100_000, &loads), 0);
+    }
+
+    #[test]
+    fn queue_first_reservations_expire_with_new_reports_and_saturate() {
+        let w = worker(2);
+        let before = Instant::now();
+        let a = w.dp_rank_prefill_work_guard(0, u64::MAX);
+        let b = w.dp_rank_prefill_work_guard(0, 1);
+        assert_eq!(
+            w.dp_rank_unreported_prefill_work_since(0, before, 0).1,
+            u64::MAX
+        );
+        let after = Instant::now();
+        assert_eq!(w.dp_rank_unreported_prefill_work_since(0, after, 0).1, 0);
+        drop((a, b));
+        assert_eq!(w.dp_rank_inflight(0), 0);
+        assert_eq!(w.dp_rank_unreported_prefill_work_since(0, before, 0).1, 0);
+    }
+
+    #[test]
     fn queue_first_incomplete_or_legacy_loads_fail_closed() {
         let w = worker(2);
         let load = RankLoad {
+            prefill_cost: None,
             rank: 0,
             num_tokens: 0,
             num_reqs: 8,
@@ -275,8 +773,318 @@ mod tests {
         assert_eq!(prefill_queue_first_rank(&w, 0, &[], 8192, &[load, load]), 0);
     }
 
+    #[test]
+    fn prefill_budget_caps_extra_work_even_for_idle_targets() {
+        let w = worker(2);
+        let at = Instant::now();
+        let loads = [
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(100_000),
+                at,
+            },
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 0,
+                pending_prefill_tokens: Some(0),
+                at,
+            },
+        ];
+        let expensive = [(0, 351), (1, 320)]; // baseline 10144, extra 7936
+        assert_eq!(
+            legacy_prefill_work_rank(&w, 0, &expensive, 100_000, 256, &loads),
+            1
+        );
+        assert_eq!(
+            prefill_work_rank(&w, 0, &expensive, 100_000, 256, &loads),
+            0
+        );
+        let cheap = [(0, 351), (1, 338)]; // extra 3328 <= 25% * 10144 + 1024
+        assert_eq!(prefill_work_rank(&w, 0, &cheap, 100_000, 256, &loads), 1);
+        assert_eq!(
+            budgeted_prefill_work_rank(&w, 0, &cheap, 100_000, 256, &loads, 1000, None),
+            0
+        );
+        assert_eq!(
+            budgeted_prefill_work_rank(&w, 0, &cheap, 100_000, 256, &loads, 1000, Some(1)),
+            0
+        );
+        let warm = [(0, 351), (1, 351)];
+        assert_eq!(
+            budgeted_prefill_work_rank(&w, 0, &warm, 100_000, 256, &loads, 0, None),
+            1
+        );
+    }
+
+    #[test]
+    fn prefill_residence_yields_to_material_queue_improvement() {
+        let w = worker(2);
+        let at = Instant::now();
+        let mut loads = [
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(0),
+                at,
+            },
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(500),
+                at,
+            },
+        ];
+        let warm = [(0, 351), (1, 351)];
+        assert_eq!(
+            budgeted_prefill_work_rank(&w, 0, &warm, 100_000, 256, &loads, 0, Some(1)),
+            1
+        );
+        loads[1].pending_prefill_tokens = Some(2000);
+        assert_eq!(
+            budgeted_prefill_work_rank(&w, 0, &warm, 100_000, 256, &loads, 0, Some(1)),
+            0
+        );
+    }
+
+    #[test]
+    fn sustained_overflow_prices_time_shared_work_and_preserves_total_budget() {
+        let w = worker(3);
+        let at = Instant::now();
+        let cache = [(0, 390)]; // 99,840 cached; cold copy exceeds old per-request cap.
+        let mut loads: Vec<_> = (0..3)
+            .map(|rank| RankLoad {
+                prefill_cost: None,
+                rank,
+                num_tokens: 0,
+                num_reqs: if rank == 0 { 64 } else { 1 },
+                pending_prefill_tokens: Some(if rank == 0 { 1_300_000 } else { 0 }),
+                prefill_tokens_per_second: Some(20_000),
+                at,
+            })
+            .collect();
+        let choose = |loads: &[RankLoad], budget, congested: &[u32]| {
+            prefill_overflow_rank(
+                &w,
+                0,
+                0,
+                &cache,
+                100_000,
+                256,
+                loads,
+                budget,
+                congested,
+                |_| true,
+            )
+        };
+        assert!(choose(&loads, 200_000, &[]).is_none());
+        assert!(choose(&loads, 99_000, &[0]).is_none());
+        let decision = choose(&loads, 100_000, &[0]).unwrap();
+        assert_eq!(decision.rank, 1);
+        assert_eq!(decision.extra_tokens, 99_840);
+        assert_eq!(decision.source_queue_ms, 65_000);
+        assert!(decision.predicted_finish_ms < 10_000);
+        // Missing/reset throughput cannot make a destination appear infinitely fast.
+        loads[2].prefill_tokens_per_second = None;
+        assert!(choose(&loads, 200_000, &[0]).is_none());
+        loads[2].prefill_tokens_per_second = Some(20_000);
+        loads[1].prefill_tokens_per_second = Some(1000);
+        loads[2].prefill_tokens_per_second = Some(1000);
+        assert!(choose(&loads, 200_000, &[0]).is_none());
+        for l in &mut loads {
+            l.prefill_tokens_per_second = Some(20_000);
+        }
+        // A stamped dispatch closes the destination until the next engine reading.
+        let a = w.dp_rank_timestamped_guard(1);
+        let b = w.dp_rank_timestamped_guard(2);
+        assert!(choose(&loads, 200_000, &[0]).is_none());
+        drop((a, b));
+        // Cooldown and the absolute copy bound remain admission constraints.
+        assert!(prefill_overflow_rank(
+            &w,
+            0,
+            0,
+            &cache,
+            100_000,
+            256,
+            &loads,
+            200_000,
+            &[0],
+            |_| false
+        )
+        .is_none());
+        assert!(prefill_overflow_rank(
+            &w,
+            0,
+            0,
+            &[(0, 600)],
+            160_000,
+            256,
+            &loads,
+            200_000,
+            &[0],
+            |_| true
+        )
+        .is_none());
+    }
+
     const LEAST: DpRankPolicy = DpRankPolicy::LeastInFlight;
     const TOKENS: DpRankPolicy = DpRankPolicy::LeastTokens;
+
+    #[test]
+    fn prefill_work_balances_queue_against_cache_and_unreported_dispatches() {
+        let w = worker(2);
+        let at = Instant::now() - Duration::from_millis(1);
+        let reading = |rank, pending| RankLoad {
+            prefill_cost: None,
+            prefill_tokens_per_second: None,
+            rank,
+            num_tokens: 0,
+            num_reqs: 0,
+            pending_prefill_tokens: pending,
+            at,
+        };
+        let cache = [(0, 39), (1, 36)]; // A slightly less warm replica can take work.
+        let mut loads = [reading(0, Some(500)), reading(1, Some(0))];
+        // A shorter queue is not worth recomputing the prompt.
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 256, &loads), 0);
+        loads[0].pending_prefill_tokens = Some(30000);
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 256, &loads), 1);
+        // A burst must be counted before its next load-publisher update.
+        let _sent: Vec<_> = (0..3).map(|_| w.dp_rank_timestamped_guard(1)).collect();
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 256, &loads), 0);
+        // Complete the prefill leg before considering a cold target idle again.
+        drop(_sent);
+        for load in &mut loads {
+            load.at = Instant::now() + Duration::from_secs(1);
+        }
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 256, &loads), 1);
+    }
+
+    #[test]
+    fn prefill_work_fails_closed_and_preserves_cache_on_small_gains() {
+        let w = worker(2);
+        let at = Instant::now();
+        let mut loads = [
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 0,
+                pending_prefill_tokens: Some(10500),
+                at,
+            },
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 0,
+                pending_prefill_tokens: Some(0),
+                at,
+            },
+        ];
+        let cache = [(0, usize::MAX), (99, usize::MAX)];
+        // Overflowing depths clamp to the prompt; 500 tokens is below hysteresis.
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 256, &loads), 0);
+        loads[0].pending_prefill_tokens = Some(u64::MAX);
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 256, &loads), 0);
+        let cache = [(0, usize::MAX), (1, usize::MAX)];
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 256, &loads), 1);
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 256, &loads[..1]), 0);
+        loads[1].pending_prefill_tokens = None;
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 256, &loads), 0);
+        assert_eq!(prefill_work_rank(&w, 0, &cache, 10000, 0, &loads), 0);
+    }
+
+    #[test]
+    fn saturated_ranks_preserve_hot_prefix_but_balance_warm_replicas() {
+        let w = worker(2);
+        let at = Instant::now();
+        let mut loads = [
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 10,
+                pending_prefill_tokens: Some(1_000_000),
+                at,
+            },
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 1,
+                pending_prefill_tokens: Some(1),
+                at,
+            },
+        ];
+        // An attractive short queue must not repeatedly recompute a 100k prefix.
+        assert_eq!(
+            prefill_work_rank(&w, 0, &[(0, 390)], 100_000, 256, &loads),
+            0
+        );
+        // A similarly warm replica can still take load while busy.
+        assert_eq!(
+            prefill_work_rank(&w, 0, &[(0, 390), (1, 388)], 100_000, 256, &loads),
+            1
+        );
+        // Idle cannot bypass the extra-compute budget in an EP group.
+        loads[1].num_reqs = 0;
+        loads[1].pending_prefill_tokens = Some(0);
+        assert_eq!(
+            prefill_work_rank(&w, 0, &[(0, 390)], 100_000, 256, &loads),
+            0
+        );
+        // A dispatch not yet published consumes that idle expansion slot.
+        let _sent = w.dp_rank_timestamped_guard(1);
+        assert_eq!(
+            prefill_work_rank(&w, 0, &[(0, 390)], 100_000, 256, &loads),
+            0
+        );
+    }
+
+    #[test]
+    fn cold_requests_balance_without_extra_recomputation() {
+        let w = worker(2);
+        let at = Instant::now();
+        let loads = [
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 0,
+                num_tokens: 0,
+                num_reqs: 20,
+                pending_prefill_tokens: Some(1_000_000),
+                at,
+            },
+            RankLoad {
+                prefill_cost: None,
+                prefill_tokens_per_second: None,
+                rank: 1,
+                num_tokens: 0,
+                num_reqs: 2,
+                pending_prefill_tokens: Some(10_000),
+                at,
+            },
+        ];
+        assert_eq!(prefill_work_rank(&w, 0, &[], 100_000, 256, &loads), 1);
+    }
 
     #[test]
     fn affinity_then_prefix_then_load() {
@@ -363,6 +1171,7 @@ mod tests {
     fn expected_tokens_charge_every_request_at_the_median_request() {
         let w = worker(2);
         let reading = |rank, num_tokens, num_reqs, at| RankLoad {
+            prefill_cost: None,
             prefill_tokens_per_second: None,
             rank,
             num_tokens,

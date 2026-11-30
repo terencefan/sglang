@@ -63,13 +63,6 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
-def production_even_tail_mode(value: str) -> str:
-    """Only the disabled and deployed restore paths belong to this snapshot."""
-    if value not in {"off", "production_restore"}:
-        raise ValueError("even-tail mode must be off or production_restore")
-    return value
-
-
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
 
@@ -397,10 +390,14 @@ class UnifiedCacheLinkerWrapper:
         self.offload_skip_prefix_len = 0
         self.complete_window_min_prefix_len = 0
         self.even_tail_shadow = None
-        tail_mode = production_even_tail_mode(
-            os.environ.get("SGLANG_EXPERIMENTAL_EVEN_TAIL_MODE", "off")
-        )
+        tail_mode = os.environ.get("SGLANG_EXPERIMENTAL_EVEN_TAIL_MODE", "off")
         if tail_mode != "off":
+            if tail_mode not in {
+                "canary_shadow",
+                "canary_restore",
+                "production_restore",
+            }:
+                raise ValueError("unsupported experimental even-tail mode")
             from sglang.srt.mem_cache.experimental_even_tail_manager import (
                 EvenTailShadowManager,
             )

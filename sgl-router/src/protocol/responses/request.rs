@@ -91,7 +91,8 @@ const INCLUDE_VALUES: &[&str] = &[
 /// `inline_system`: every worker renders a system message after the first,
 /// so `developer` items stay where they are. Otherwise every system message
 /// joins the leading one, where the engine's own `/v1/responses` puts it.
-pub fn to_chat(req: Value, inline_system: bool) -> Result<Converted, String> {
+pub fn to_chat(mut req: Value, inline_system: bool) -> Result<Converted, String> {
+    crate::protocol::anthropic::request::normalize_deepseek_controls(&mut req)?;
     let Value::Object(mut req) = req else {
         return Err("request body must be a JSON object".into());
     };
@@ -526,7 +527,7 @@ fn content_text(content: &Value, i: usize) -> Result<String, String> {
                     other => {
                         return Err(format!(
                             "input[{i}]: content part type `{other}` is not supported here"
-                        ))
+                        ));
                     }
                 }
             }
@@ -546,7 +547,7 @@ fn convert_content(content: Value, i: usize) -> Result<Value, String> {
         _ => {
             return Err(format!(
                 "input[{i}]: `content` must be a string or an array"
-            ))
+            ));
         }
     };
     let mut out = Vec::with_capacity(parts.len());
@@ -579,7 +580,7 @@ fn convert_content(content: Value, i: usize) -> Result<Value, String> {
             other => {
                 return Err(format!(
                     "input[{i}]: content part type `{other}` is not supported"
-                ))
+                ));
             }
         };
         out.push(converted);

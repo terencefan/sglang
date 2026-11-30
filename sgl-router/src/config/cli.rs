@@ -269,9 +269,9 @@ pub struct RoutingArgs {
     #[arg(long)]
     pub dp_aware: bool,
 
-    /// How --dp-aware picks a rank. prefill_queue_only selects by queued work
+    /// How --dp-aware picks a rank. prefill_work may override prefix affinity
     /// when queued uncached work outweighs recomputation on another rank.
-    /// Defaults to least_in_flight; least_tokens and prefill_queue_only need the engine's
+    /// Defaults to least_in_flight; least_tokens and prefill_work need the engine's
     /// --load-publish-endpoint feed. In PD mode this is the prefill rank; the
     /// decode rank follows --decode-dp-rank-policy.
     #[arg(long, value_enum, requires = "dp_aware")]
@@ -3268,7 +3268,35 @@ mod tests {
     }
 
     #[test]
+    fn queue_first_is_explicit_and_decode_can_remain_least_in_flight() {
+        let cache_blind = cfg_of("--policy power_of_two --dp-aware --dp-rank-policy prefill_queue_only --decode-dp-rank-policy least_in_flight").unwrap();
+        assert_eq!(
+            cache_blind.model.dp_rank_policy,
+            DpRankPolicy::PrefillQueueOnly
+        );
+        let config = cfg_of("--policy cache_aware --dp-aware --dp-rank-policy prefill_queue_first --decode-dp-rank-policy least_in_flight").unwrap();
+        assert_eq!(config.model.dp_rank_policy, DpRankPolicy::PrefillQueueFirst);
+        assert_eq!(
+            config.model.decode_dp_rank_policy(),
+            DpRankPolicy::LeastInFlight
+        );
+        assert_eq!(
+            cfg_of("--policy cache_aware --dp-aware")
+                .unwrap()
+                .model
+                .dp_rank_policy,
+            DpRankPolicy::LeastInFlight
+        );
+        assert!(cfg_of("--policy cache_aware --dp-rank-policy prefill_queue_first").is_err());
+    }
+
+    #[test]
     fn dp_rank_policy_requires_dp_aware_and_accepts_least_tokens() {
+        assert_eq!(
+            cfg_of("--policy cache_aware --dp-aware --dp-rank-policy prefill_work --decode-dp-rank-policy least_in_flight")
+                .unwrap().model.dp_rank_policy,
+            DpRankPolicy::PrefillWork
+        );
         assert_eq!(
             cfg_of("--policy power_of_two --dp-aware")
                 .unwrap()

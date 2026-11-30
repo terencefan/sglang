@@ -176,7 +176,18 @@ pub enum DpRankPolicy {
     /// `least_in_flight`.
     #[value(name = "least_tokens")]
     LeastTokens,
-    /// Cache-blind DP selection: queue/load only, no prefix
+    /// Prefer cached prefixes unless another rank has materially less queued
+    /// uncached prefill work, including the cost of this request's cache miss.
+    /// Requires fresh native load reports for every rank; otherwise retains
+    /// prefix-first selection. Explicit sticky/session keys remain pinned.
+    #[value(name = "prefill_work")]
+    PrefillWork,
+    /// Experimental shared-L3 policy: queued uncached work wins; local cache
+    /// depth breaks queue ties. Requires a complete fresh native rank report.
+    /// Explicit session/sticky routing remains pinned. Opt-in only.
+    #[value(name = "prefill_queue_first")]
+    PrefillQueueFirst,
+    /// Experimental cache-blind DP selection: queue/load only, no prefix
     /// lookup or cache-depth tie break. Pair with a cache-blind worker policy.
     #[value(name = "prefill_queue_only")]
     PrefillQueueOnly,

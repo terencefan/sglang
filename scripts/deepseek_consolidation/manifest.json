@@ -1,0 +1,179 @@
+{
+  "purpose": "Experimental and not-yet-deployed follow-ups only; stacked after production PR #14",
+  "target": "terencefan/sglang:review/deepseek-h200-production-20261130",
+  "target_commit": "563813c0d60282fa848382fec600b40d28ddec98",
+  "kv_baseline_commit": "a9177bf2e45e30da5593d645a194dedd83f6a1fa",
+  "runtime_reference_commit": "e96e96757018ce842d570781ec8312f8c470493b",
+  "selected_source_commits": [
+    {
+      "sha": "38d3749fca3be1919503f9c852239b965aa77601",
+      "subject": "fix: tolerate concurrently retired Mooncake transfer rooms"
+    },
+    {
+      "sha": "29b12b1a92021ee96152977051bb5b4fafe74cc1",
+      "subject": "test: register deterministic Mooncake cleanup races in CPU CI"
+    },
+    {
+      "sha": "3e2ca59c0b648a92eace55e948eb1e204f858fe4",
+      "subject": "fix(router): stop waiting for prefill after decode failure"
+    },
+    {
+      "sha": "3f12a78ce0a49d821ebc4b2f06e2c01dc04d1a6d",
+      "subject": "Preallocate bounded shared scratch for eager MXFP4 Prefill before KV sizing"
+    },
+    {
+      "sha": "2dc33ba5336a8db674a3f9cb80f00da5900c09a0",
+      "subject": "Allow a small CPU pool for isolated workspace validation"
+    },
+    {
+      "sha": "99e302bae9c637ab9579af9cdf4def034977c32e",
+      "subject": "Add hash-guarded online Prefill overlay and exact rollback"
+    },
+    {
+      "sha": "4af7949a212d516a5f3a5b6765feb6d0acde5029",
+      "subject": "Guard MXFP4 workspace through decoder-tail graph capture and replay"
+    },
+    {
+      "sha": "d0e8014c59096fdfc92550e97bf364348131dbde",
+      "subject": "Verify tail graph binding and aggregate workspace capacity"
+    },
+    {
+      "sha": "8e72f25b531918106847f298b13895242ea07436",
+      "subject": "Add opt-in Prefill MXFP4 tuning range without changing serving defaults"
+    },
+    {
+      "sha": "ed4e1ab620c56889e6cf8056c8fc7148d7173a7e",
+      "subject": "Add bounded eight-GPU maintenance tactic experiment with original boot recovery"
+    },
+    {
+      "sha": "c06d9d825c936c9977063c205e2f6fab556bd28b",
+      "subject": "Serialize maintenance and serving launches with close-on-exec GPU lease lock"
+    },
+    {
+      "sha": "4c5a5fc37693bf461408462451260f6bb03881d1",
+      "subject": "perf: add opt-in collective and prefill tactic replay experiments"
+    },
+    {
+      "sha": "ee286a553684f8a367658e6ef722727faea9d2cb",
+      "subject": "test: separate finalize modes and cover runtime custom AR graphs"
+    },
+    {
+      "sha": "354a386ac5aa8f0223cf683d0a37fb5a8e130c8c",
+      "subject": "test: cover empty reduce-scatter shard vectors on GPU"
+    },
+    {
+      "sha": "a672396eb9aa4fdac594ab4b8422b479938bd52e",
+      "subject": "test: validate independently selected custom AR graph buffers"
+    },
+    {
+      "sha": "45fab69622a7b784a35f1b7081f2a788d74791b2",
+      "subject": "test: compare empty native and variable reduce-scatter outputs"
+    },
+    {
+      "sha": "991a77618af0baaa4b4e6c7781aa3d999311042d",
+      "subject": "test: account for inplace custom AR graph results and FP32 reference"
+    },
+    {
+      "sha": "c42773c8107dcab8535256c834acc1dfa1355ecc",
+      "subject": "Forward explicit standard mode in Anthropic requests and verify max effort"
+    },
+    {
+      "sha": "f2386827018903ebccb290653a5d4423da542803",
+      "subject": "Export live request-weighted speculative acceptance counters and exact length bins"
+    },
+    {
+      "sha": "9c451effe545cec29050f878fb9c132e61c679d7",
+      "subject": "feat(router): add opt-in queue-first Prefill DP experiment"
+    },
+    {
+      "sha": "0f13cb8604270a757c3f972de7298fedfd76536f",
+      "subject": "test(router): verify queue-first native PD rank pairing"
+    },
+    {
+      "sha": "bb910225efa7deb10ecade6600b99ed3db07d79e",
+      "subject": "fix(router): decorrelate queue-first tie breaks across replicas"
+    },
+    {
+      "sha": "ad76e294c949bacae47d09e39b13983bc2d682c9",
+      "subject": "Add explicit cache-blind Prefill queue policy for isolated comparison"
+    },
+    {
+      "sha": "2580229fbc642a43a5bd5ae14646b8f9894e4f1c",
+      "subject": "Remove cache index and affinity runtime dependencies from queue-only routing"
+    },
+    {
+      "sha": "1eebaab459f2de994bf735c4e8a6ef7f77aa4a5e",
+      "subject": "Reproduce bootstrap load underpricing and replay private native snapshots"
+    },
+    {
+      "sha": "45af802f80bfa4c678eeb4eae0c74b08dc82bb2b",
+      "subject": "Export poll-observed L3 wait episodes and per-rank waiting gauges"
+    },
+    {
+      "sha": "6cc5e64c04ad13364e5ca316c3963a1b9ada18d2",
+      "subject": "Skip wait gauges when engine metrics are disabled"
+    },
+    {
+      "sha": "d338ff2e811cea2fd7fb3f910911130b1f21f64d",
+      "subject": "feat: add opt-in Prefill shadow cost sampling and CPU calibration"
+    },
+    {
+      "sha": "780761a852dd7ae298fd0b3db0333f439788c87f",
+      "subject": "feat: integrate opt-in Prefill time budgets and cold cost routing"
+    },
+    {
+      "sha": "d8e91d7dae5d991f46e0cd754f0e76efdb3ebd84",
+      "subject": "Preserve rejected replay summaries when safety abort interrupts retry backoff"
+    },
+    {
+      "sha": "287e96d769dc742cafb1d15b1ebb29802612b7d2",
+      "subject": "Add opt-in bounded CPU pool for Router request preprocessing"
+    },
+    {
+      "sha": "473b335d23ef5bfebf97e8cdc742f4b1e5797b45",
+      "subject": "Model shared attention-DP work in prefill cost predictions"
+    },
+    {
+      "sha": "decd9cb83d1049d0cb205b7da605ea13f3707dd7",
+      "subject": "Reject unverified temporal and partial-rank calibration holdouts"
+    },
+    {
+      "sha": "70b4b7a863ac873619b59313df8f236356404480",
+      "subject": "Price unreported prefill dispatches at their own prompt lengths"
+    },
+    {
+      "sha": "d5d89714901256aa0831488c5b32b32df91bcc38",
+      "subject": "perf: prepare equal-shard reduce scatter and isolated H200 GEMM comparison"
+    },
+    {
+      "sha": "2820932e530f42bc18b6be5f0add322bda39e683",
+      "subject": "test: cover DSpark PD state symmetry across independent role pools"
+    },
+    {
+      "sha": "ca99bdaa3b9c2c747e562d9290061b0dbdc79b25",
+      "subject": "test: exercise DSpark PD state row transfer through Mooncake planner"
+    },
+    {
+      "sha": "46fb0b651bfbcf6bead75c91399e06a146518054",
+      "subject": "style: format DSpark PD transfer regression coverage"
+    },
+    {
+      "sha": "f405b2845a82f9435c07e1d1137347aa5e01d0ff",
+      "subject": "test: cover DeepSeek V4 explicit HiCache sizing gate"
+    }
+  ],
+  "excluded": [
+    "Uncommitted fail-fast worktree edits; committed 3e2ca59c0b is selected instead",
+    "Untracked rank-balance experiment artifacts",
+    "Grafana dashboard definitions and deployment credentials"
+  ],
+  "pending_acceptance": [
+    "Full live overlay hash reconciliation",
+    "Merged-branch GPU workspace and CUDA Graph validation",
+    "Real P/D transfer and cold-input throughput",
+    "Model quality validation"
+  ],
+  "production_base_commit": "29016df6c9fa62f054565c7421a32facd92f8191",
+  "production_pr": "https://github.com/terencefan/sglang/pull/14",
+  "note": "selected_source_commits preserve original consolidation provenance; production overlap is now in the base and is not part of this review diff"
+}
