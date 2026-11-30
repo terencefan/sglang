@@ -2730,5 +2730,191 @@ class TestTransferReadyEvents(CustomTestCase):
         self.assertEqual(linker.broadcast_loads, {})
 
 
+class TestBoundedReplayStorageCheckpoint(CustomTestCase):
+    """Exercise short-follow-up lookup without relaxing device radix safety."""
+
+    def _fixture(self, *, enabled=True, swa_present=True):
+        cfg = CacheConfig(
+            page_size=256,
+            components=(ComponentType.FULL, ComponentType.SWA),
+            sliding_window_size=128,
+            decoder_swa_bounded_replay=True,
+            kv_size=8192,
+            max_context_len=8192,
+            num_layers=2,
+            full_attention_layer_ids=(0,),
+        )
+        with patch.object(shared_cache_suite, "get_device", return_value="cpu"):
+            cache, allocator, _ = build_fixture(cfg, tree_core_backend="python")
+        backend = _InMemoryUnifiedCacheLinker()
+        backend.restore_bounded_replay_checkpoint = enabled
+        backend.configure_decode_complete_windows = MagicMock()
+        if not swa_present:
+            backend.pools.pop(PoolName.SWA)
+        cache.init_cache_linker(backend)
+        self.addCleanup(cache.linker.close)
+        return cache, backend
+
+    def _match(self, cache, n=4908, cap=None):
+        from sglang.srt.mem_cache.common import match_kv_cache
+
+        req = Req(
+            rid="checkpoint",
+            origin_input_text=None,
+            origin_input_ids=array("q", range(n)),
+            sampling_params=SamplingParams(max_new_tokens=1),
+        )
+        return match_kv_cache(
+            req,
+            cache,
+            req.origin_input_ids,
+            max_prefix_len=n - 1 if cap is None else cap,
+        ), req
+
+    def _store(self, backend, *, swa=True):
+        from sglang.srt.mem_cache.utils import get_storage_hash_str
+
+        hashes = get_storage_hash_str(
+            RadixKey(array("q", range(4864))), None, page_size=256
+        )
+        backend.stored_keys[PoolName.KV].update(hashes)
+        # Only the latest SWA checkpoint exists, as in sparse Decode writeback.
+        if swa:
+            backend.stored_keys[PoolName.SWA].add(hashes[-1])
+
+    def test_short_suffix_restores_sparse_checkpoint_with_bounded_replay_on(self):
+        for enabled, hit in ((False, 0), (True, 4864)):
+            with self.subTest(enabled=enabled):
+                cache, backend = self._fixture(enabled=enabled)
+                self._store(backend)
+                result, req = self._match(cache)
+                self.assertTrue(cache.decoder_swa_bounded_replay)
+                self.assertEqual(cache.window_reprefill_tail_tokens(req), 128)
+                self.assertEqual(result.device_prefix_len, 0)
+                self.assertEqual(result.host_hit_length, hit)
+                self.assertEqual(len(backend.lookup_calls), 1)
+                if hit:
+                    loaded, _ = cache.linker.load_back(req)
+                    self.assertEqual(loaded, 4864)
+                    self.assertEqual(
+                        {t.name for t in backend.queued_loads[req.rid]},
+                        {PoolName.KV, PoolName.SWA},
+                    )
+
+    def test_missing_window_never_reports_full_checkpoint(self):
+        cache, backend = self._fixture()
+        self._store(backend, swa=False)
+        result, _ = self._match(cache)
+        self.assertEqual(result.host_hit_length, 0)
+        self.assertFalse(cache.linker.hit_markers)
+
+    def test_logprob_cap_is_not_bypassed(self):
+        cache, backend = self._fixture()
+        self._store(backend)
+        result, _ = self._match(cache, cap=4700)
+        self.assertEqual(result.host_hit_length, 0)
+        self.assertLessEqual(len(backend.lookup_calls[0][1][0].keys) * 256, 4700)
+
+    def test_cold_input_uses_one_probe_and_no_load(self):
+        cache, backend = self._fixture()
+        result, _ = self._match(cache)
+        self.assertEqual(result.device_prefix_len + result.host_hit_length, 0)
+        self.assertEqual(len(backend.lookup_calls), 1)
+        self.assertFalse(backend.queued_loads)
+        self.assertTrue(cache.decoder_swa_bounded_replay)
+
+    def test_peer_without_checkpoint_forces_miss(self):
+        cache, backend = self._fixture()
+        self._store(backend)
+
+        def remote_has_no_checkpoint(mask, op):
+            mask.zero_()
+
+        cache._all_reduce_attn_groups = remote_has_no_checkpoint
+        result, _ = self._match(cache)
+        self.assertEqual(result.host_hit_length, 0)
+
+    def test_decode_complete_namespace_preserves_legacy_prefill_writes(self):
+        for role in ("prefill", "decode"):
+            with self.subTest(role=role):
+                store = MooncakeStore.__new__(MooncakeStore)
+                store.unified_suffixes = None
+                store.mla_suffix = "cp0_pp0"
+                store.pool_suffixes = {PoolName.SWA: "tp0_cp0_pp0"}
+                store.registered_pools = {
+                    name: DevicePoolEntry.__new__(DevicePoolEntry)
+                    for name in (PoolName.KV, PoolName.SWA)
+                }
+                backend = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+                backend.storage = store
+                backend.offload_pools = {PoolName.KV, PoolName.SWA}
+                old, _ = store._get_hybrid_page_component_keys(
+                    ["hash"], PoolTransfer(name=PoolName.SWA)
+                )
+                with patch(
+                    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker.get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode=role),
+                ):
+                    backend.configure_decode_complete_windows({PoolName.SWA})
+                new, _ = store._get_hybrid_page_component_keys(
+                    ["hash"], PoolTransfer(name=PoolName.SWA)
+                )
+                self.assertEqual(old == new, role == "prefill")
+                self.assertEqual(
+                    "decode_complete_window_v1" in new[0], role == "decode"
+                )
+                self.assertIn(PoolName.SWA, backend.offload_pools)
+                self.assertIn(PoolName.KV, backend.offload_pools)
+                self.assertEqual(
+                    store._get_hybrid_page_component_keys(
+                        ["hash"], PoolTransfer(name=PoolName.KV)
+                    )[0],
+                    ["hash_cp0_pp0_k"],
+                )
+
+    def test_decode_checkpoint_before_prompt_end_is_not_certified(self):
+        for end, expected in (
+            (768, {PoolName.KV}),
+            (1024, {PoolName.KV, PoolName.SWA}),
+        ):
+            with self.subTest(end=end):
+                window = SimpleNamespace(
+                    pool_name=PoolName.SWA, gates_prefix_match=True
+                )
+                core = _FakeExternalTreeCore(
+                    nodes={
+                        1: SimpleNamespace(
+                            external_cache_stored=False, write_through_pending_id=None
+                        )
+                    }
+                )
+                core.collect_path_info = lambda ids: [[SimpleNamespace(path_end=end)]]
+                core.offload_transfers = [
+                    PoolTransfer(name=n, keys=["hash"])
+                    for n in (PoolName.KV, PoolName.SWA)
+                ]
+                cache = _cache_for_wrapper(
+                    components={ComponentType.SWA: window},
+                    tree_core=core,
+                    decoder_swa_bounded_replay=True,
+                )
+                backend = _FakeLinker()
+                backend.pools[PoolName.SWA] = object()
+                backend.restore_bounded_replay_checkpoint = True
+                backend.configure_decode_complete_windows = MagicMock()
+                wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+                wrapper._offload_node = MagicMock()
+                with wrapper.skip_offload_prefix(0, complete_window_min_prefix_len=811):
+                    wrapper.offload_nodes([1])
+                self.assertEqual(
+                    {t.name for t in wrapper._offload_node.call_args.args[1]}, expected
+                )
+                self.assertEqual(wrapper.complete_window_min_prefix_len, 0)
+
+    def test_missing_window_pool_rejects_opt_in(self):
+        with self.assertRaisesRegex(ValueError, "every native paged window pool"):
+            self._fixture(swa_present=False)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
