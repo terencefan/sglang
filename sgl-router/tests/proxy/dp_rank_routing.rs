@@ -320,6 +320,7 @@ async fn decode_dp_rank_policy_is_separate_from_the_prefill_policy() {
     let app = router_with_load(cfg, &workers, Default::default(), Arc::clone(&load));
     for (rank, num_tokens) in [(0, 400), (1, 100), (2, 900), (3, 250)] {
         let stat = LoadStat {
+            prefill_cost: None,
             num_running_reqs: 0,
             num_waiting_reqs: 0,
             num_tokens,
@@ -368,6 +369,7 @@ async fn least_tokens_sends_decode_to_the_rank_expected_to_hold_the_fewest_kv_to
     let app = router_with_load(cfg, &workers, Default::default(), Arc::clone(&load));
     let publish = |rank: u32, num_tokens: u64| {
         let stat = LoadStat {
+            prefill_cost: None,
             num_running_reqs: 0,
             num_waiting_reqs: 0,
             num_tokens,
@@ -414,6 +416,7 @@ async fn least_tokens_charges_in_flight_requests_to_their_rank() {
     // Rank 0 is expected to hold 400 + 100 = 500, rank 1 100 + 100 = 200.
     for (rank, num_tokens, num_reqs) in [(0, 400, 1), (1, 100, 1)] {
         let stat = LoadStat {
+            prefill_cost: None,
             num_running_reqs: num_reqs,
             num_waiting_reqs: 0,
             num_tokens,
@@ -598,6 +601,7 @@ async fn queue_first_generate_preserves_pd_pairing_after_spilling_hot_rank() {
                 &prefill.url,
                 rank,
                 LoadStat {
+                    prefill_cost: None,
                     num_running_reqs: 0,
                     num_waiting_reqs: if rank == 0 { 8 } else { 0 },
                     num_tokens: 0,
