@@ -248,9 +248,9 @@ async fn prefill_failure_after_decode_first_token_keeps_the_stream() {
     }
 }
 
-/// Prefill must finish KV transfer on its own, so decode failing first leaves it running.
+/// A failed Decode cannot consume KV; cancel its orphaned Prefill promptly.
 #[tokio::test]
-async fn decode_failure_leaves_prefill_running() {
+async fn decode_failure_cancels_orphaned_prefill() {
     for reorg in [false, true] {
         let release = Arc::new(tokio::sync::Notify::new());
         let prefill_url = start_prefill(release.clone(), StatusCode::OK).await;
@@ -263,10 +263,9 @@ async fn decode_failure_leaves_prefill_running() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let prefill = ctx.registry.get(&WorkerId("p".into())).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(prefill.router_inflight_load(), 1);
-        release.notify_one();
         wait_until(|| prefill.router_inflight_load() == 0).await;
-        assert_eq!(outcomes(&ctx, &prefill_url, "prefill"), ["success"]);
+        assert_eq!(outcomes(&ctx, &prefill_url, "prefill"), ["cancelled"]);
+        release.notify_one();
     }
 }
 

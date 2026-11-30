@@ -135,6 +135,8 @@ pub(super) struct PreparedRequest {
     /// Output budget, for decode KV; unknown if any prompt leaves it unset.
     pub(super) output_tokens: Option<u64>,
     pub(super) body: Bytes,
+    /// Typed gRPC carries payload and bootstrap additions in protobuf fields.
+    typed_grpc: bool,
     pub(super) tokens: Option<RequestTokens>,
     /// The engine KV namespace `tokens` are cached under.
     pub(super) cache_namespace: CacheNamespace,
@@ -270,6 +272,7 @@ impl PreparedRequest {
                     .record_input_ids_forwarding(&model.0, InputIdsForwarding::Forwarded);
             }
             return Ok(Self {
+                typed_grpc: false,
                 responder: Some(responder),
                 media: fields.media,
                 ..Self::generate_value(ctx, model, generate, None)?
@@ -298,6 +301,7 @@ impl PreparedRequest {
         let input_tokens = input_token_count(tokens.as_ref(), &body);
         let output_tokens = fields.requested_max_output_tokens();
         Ok(Self {
+            typed_grpc: false,
             path,
             model,
             streaming: fields.stream.unwrap_or(false),
@@ -360,6 +364,7 @@ impl PreparedRequest {
         let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
         let output = fields.requested_max_output_tokens();
         Ok(Self {
+            typed_grpc: false,
             path: COMPLETIONS_PATH,
             model,
             streaming: fields.stream.unwrap_or(false),
@@ -453,6 +458,7 @@ impl PreparedRequest {
         };
         let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
         Ok(Self {
+            typed_grpc: false,
             path: GENERATE_PATH,
             model,
             streaming: stream.unwrap_or(false),
@@ -523,6 +529,7 @@ impl PreparedRequest {
                 rendered_from_chat: false,
             });
         Ok(Self {
+            typed_grpc: false,
             tokens,
             cache_namespace: cache_namespace(path, &value),
             caller_set_rid: !value["rid"].is_null(),
@@ -545,6 +552,7 @@ impl PreparedRequest {
             .map(|document| estimate_prefill_tokens(shared + text_len(document)))
             .collect();
         Ok(Self {
+            typed_grpc: false,
             // Each document is its own engine request, and the engine reads no `rid`.
             fans_out: true,
             media: rerank_media(&value),
@@ -574,6 +582,7 @@ impl PreparedRequest {
         if path != GENERATE_PATH {
             let request = Self::no_output(path, model, Bytes::new(), &[input]);
             return Ok(Self {
+                typed_grpc: true,
                 tokens,
                 caller_set_rid,
                 ..request
@@ -589,6 +598,7 @@ impl PreparedRequest {
             .and_then(|params| params.max_new_tokens);
         let output = output.and_then(|output| u64::try_from(output).ok());
         Ok(Self {
+            typed_grpc: true,
             path,
             model,
             streaming: view.stream,
@@ -625,6 +635,7 @@ impl PreparedRequest {
     fn no_output(path: &'static str, model: ModelId, body: Bytes, lengths: &[usize]) -> Self {
         let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
         Self {
+            typed_grpc: false,
             path,
             model,
             streaming: false,
@@ -671,7 +682,7 @@ impl PreparedRequest {
         engine_rid: Option<&str>,
     ) -> Result<Bytes, ApiError> {
         if self.body.is_empty() {
-            if bootstrap.is_some() {
+            if bootstrap.is_some() && !self.typed_grpc {
                 return Err(invalid_request());
             }
             return Ok(self.body.clone());
