@@ -27,7 +27,6 @@ const FORWARDED: &[&str] = &[
     "top_k",
     "chat_template_kwargs",
     "continue_final_message",
-    "fast",
 ];
 
 /// `count_only`: `count_tokens` shape, no `max_tokens` required.
@@ -1131,26 +1130,16 @@ mod compatibility_tests {
     }
 
     #[test]
-    fn explicit_effort_and_standard_mode_survive_conversion() {
+    fn explicit_effort_survives_conversion() {
         let req = json!({
             "model": "deepseek-flash-1017", "max_tokens": 98304,
             "messages": [{"role":"user","content":"hello"}],
-            "output_config": {"effort":"max"}, "fast": false,
+            "output_config": {"effort":"max"},
             "chat_template_kwargs": {"clear_thinking": false, "reasoning_effort": "max"}
         });
         let converted = to_chat(req.clone(), false, false).unwrap().chat;
         assert_eq!(converted["reasoning_effort"], "max");
-        assert_eq!(converted["fast"], false);
         assert_eq!(converted["chat_template_kwargs"]["clear_thinking"], false);
         assert_eq!(converted["max_tokens"], 98304);
-        for model in ["deepseek-flash-1017", "other-model"] {
-            for fast in [json!(true), json!(false), json!("false"), json!(0)] {
-                let mut req = req.clone();
-                req["model"] = json!(model);
-                req["fast"] = fast.clone();
-                let converted = to_chat(req, false, false).unwrap().chat;
-                assert_eq!(converted["fast"], fast);
-            }
-        }
     }
 }
