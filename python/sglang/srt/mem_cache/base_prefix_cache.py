@@ -81,6 +81,9 @@ class MatchPrefixParams:
     # matched state, and the slot is bound with the request's row.
     defer_cow_slot: bool = False
     req: Optional[Req] = None
+    # Caller cap before the local SWA replay holdback; only an explicitly
+    # enabled external linker with complete window state may use this bound.
+    storage_max_prefix_len: Optional[int] = None
 
 
 @dataclasses.dataclass
