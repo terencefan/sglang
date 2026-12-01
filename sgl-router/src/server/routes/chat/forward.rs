@@ -9,7 +9,7 @@ use super::preparation::{
 };
 use crate::config::DpRankPolicy;
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::{expected_rank_tokens, prefill_queue_only_rank, select_dp_rank};
+use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank};
 use crate::proxy::grpc::{Additions, EngineRpc, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::Proxy;
@@ -770,18 +770,14 @@ fn prompt_dp_rank(
         .into_iter()
         .flatten()
         .find_map(|name| nonempty_header(headers, name));
-    let placement = if model.dp_rank_policy == DpRankPolicy::PrefillQueueOnly {
-        RankDepths::default()
-    } else {
-        match (key, &ctx.dp_rank_prefix_provider, &request.tokens) {
-            (None, Some(provider), Some(tokens)) => {
-                provider.rank_depths(&tokens.ids, &request.cache_namespace, &worker.url)
-            }
-            _ => RankDepths::default(),
+    let placement = match (key, &ctx.dp_rank_prefix_provider, &request.tokens) {
+        (None, Some(provider), Some(tokens)) => {
+            provider.rank_depths(&tokens.ids, &request.cache_namespace, &worker.url)
         }
+        _ => RankDepths::default(),
     };
     let rank_tokens = rank_tokens(ctx, worker, model.dp_rank_policy);
-    let mut rank = select_dp_rank(
+    let rank = select_dp_rank(
         worker,
         key,
         &placement.depths,
@@ -789,26 +785,10 @@ fn prompt_dp_rank(
         &rank_tokens,
         model.dp_rank_policy,
     );
-    if key.is_none() && model.dp_rank_policy == DpRankPolicy::PrefillQueueOnly {
-        if let (Some(fallback), Some(tokens), Some(loads)) = (
-            rank,
-            &request.tokens,
-            ctx.engine_reported_load
-                .fresh_rank_loads(&worker.url, Instant::now()),
-        ) {
-            let selected = prefill_queue_only_rank(worker, fallback, tokens.ids.len(), &loads);
-            tracing::debug!(worker = %worker.url, from_rank = fallback, to_rank = selected,
-                prompt_tokens = tokens.ids.len(), "cache-blind prefill queue rank");
-            rank = Some(selected);
-        }
-    }
-
-    if model.dp_rank_policy != DpRankPolicy::PrefillQueueOnly {
-        if let (Some(rank), Some(provider), Some(tokens)) =
-            (rank, &ctx.dp_rank_prefix_provider, &request.tokens)
-        {
-            provider.record_rank(&tokens.ids, &request.cache_namespace, &worker.url, rank);
-        }
+    if let (Some(rank), Some(provider), Some(tokens)) =
+        (rank, &ctx.dp_rank_prefix_provider, &request.tokens)
+    {
+        provider.record_rank(&tokens.ids, &request.cache_namespace, &worker.url, rank);
     }
     rank
 }
@@ -827,13 +807,10 @@ fn rank_tokens(ctx: &AppContext, worker: &Worker, policy: DpRankPolicy) -> Vec<(
         .map_or_else(Vec::new, |loads| expected_rank_tokens(worker, &loads))
 }
 
-/// Holds the rank slot; stamped under load-aware policies so later selections can
+/// Holds the rank slot; stamped under `least_tokens` so later selections can
 /// count it against the engine's last reading.
 fn rank_guard(worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
-    if matches!(
-        policy,
-        DpRankPolicy::LeastTokens | DpRankPolicy::PrefillQueueOnly
-    ) {
+    if policy == DpRankPolicy::LeastTokens {
         worker.dp_rank_timestamped_guard(rank)
     } else {
         worker.dp_rank_guard(rank)
