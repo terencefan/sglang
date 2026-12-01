@@ -485,6 +485,7 @@ impl RouterInflightLoadKind {
 /// internal state is `Arc`/`Atomic`/`Mutex`-protected.
 #[derive(Debug, Default)]
 pub struct MetricsRegistry {
+    pub(crate) inference_inflight: Arc<crate::server::inflight::InflightHttp>,
     // Edge counters (recorded at the app.rs middleware): intake at entry,
     // responses at exit. `requests_total - responses_total` = received but
     // never answered, which `worker_requests_total` (post-dispatch) can't see.
@@ -1031,7 +1032,11 @@ impl MetricsRegistry {
     /// `sgl_router_worker_*` gauge families.
     pub fn render_with_workers(&self, workers: &[WorkerSnapshot]) -> String {
         let mut out = String::new();
-
+        out.push_str("# HELP sgl_router_inference_inflight_requests Inference HTTP requests from ingress until response body completion or cancellation; excludes probes, metrics and count_tokens; each PD pair counts once.\n# TYPE sgl_router_inference_inflight_requests gauge\n");
+        out.push_str(&format!(
+            "sgl_router_inference_inflight_requests {}\n",
+            self.inference_inflight.count()
+        ));
         // requests_total — edge intake (every request, counted before dispatch)
         out.push_str(
             "# HELP sgl_router_requests_total Total requests received at the router HTTP edge, counted before worker dispatch (true intake).\n",

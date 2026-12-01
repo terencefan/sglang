@@ -476,3 +476,17 @@ workflows run on every `v*` tag.
 ## License
 
 Apache-2.0.
+
+## Cache-blind Prefill DP routing
+
+`--dp-aware --dp-rank-policy prefill_queue_only --decode-dp-rank-policy least_in_flight`
+selects Prefill ranks from fresh native queued-work reports without reading the
+local prefix index. Worker selection can remain `--policy power_of_two`.
+The selected Prefill rank is carried into Decode's PD bootstrap metadata.
+Incomplete native rank reports retain the safe fallback selection. The Router
+accounts for dispatches made since the latest engine report.
+
+This production snapshot excludes the alternative `prefill_work` and
+`prefill_queue_first` trial policies and their migration/recomputation budgets.
+Cost prediction, time-budget admission and CPU preprocessing pools belong to a
+separate follow-up review. Existing upstream Router policies remain available.
