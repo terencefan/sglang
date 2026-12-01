@@ -207,9 +207,9 @@ fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
     let budget = field("budget_tokens");
     let display = field("display");
     if let Some(d) = display {
-        if !matches!(d.as_str(), Some("summarized" | "omitted" | "updates")) {
+        if !matches!(d.as_str(), Some("summarized" | "omitted")) {
             return Err(format!(
-                "thinking.display: expected summarized, omitted or updates, got {d}"
+                "thinking.display: expected summarized or omitted, got {d}"
             ));
         }
     }
@@ -1118,16 +1118,6 @@ mod tests {
 #[cfg(test)]
 mod compatibility_tests {
     use super::*;
-
-    #[test]
-    fn accepts_cc_thinking_updates_without_disabling_reasoning() {
-        assert!(thinking_enabled(&json!({"type":"adaptive","display":"updates"})).unwrap());
-        assert!(thinking_enabled(
-            &json!({"type":"enabled","budget_tokens":2048,"display":"updates"})
-        )
-        .unwrap());
-        assert!(thinking_enabled(&json!({"type":"disabled","display":"updates"})).is_err());
-    }
 
     #[test]
     fn explicit_effort_survives_conversion() {
