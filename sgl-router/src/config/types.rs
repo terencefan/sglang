@@ -158,8 +158,8 @@ pub enum DecodePolicyKind {
     LegacyHostAffinity,
 }
 
-/// How `--dp-aware` picks a DP rank that no routing key or cached prefix decides,
-/// which in PD mode is every decode rank.
+/// How `--dp-aware` picks a DP rank. Except for the prefill load policies,
+/// explicit routing keys and cached prefixes take priority over load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DpRankPolicy {
     /// The rank with the fewest requests this router has in flight on it.
@@ -176,6 +176,10 @@ pub enum DpRankPolicy {
     /// `least_in_flight`.
     #[value(name = "least_tokens")]
     LeastTokens,
+    /// Cache-blind DP selection: queue/load only, no prefix
+    /// lookup or cache-depth tie break. Pair with a cache-blind worker policy.
+    #[value(name = "prefill_queue_only")]
+    PrefillQueueOnly,
 }
 
 /// Role served by a static bucket.
