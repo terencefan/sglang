@@ -269,9 +269,8 @@ pub struct RoutingArgs {
     #[arg(long)]
     pub dp_aware: bool,
 
-    /// How --dp-aware picks a rank. prefill_queue_only selects by queued work
-    /// without consulting prefix-cache placement.
-    /// Defaults to least_in_flight; least_tokens and prefill_queue_only need the engine's
+    /// How --dp-aware picks a rank that no routing key or cached prefix decides.
+    /// Defaults to least_in_flight; least_tokens needs the engine's
     /// --load-publish-endpoint feed. In PD mode this is the prefill rank; the
     /// decode rank follows --decode-dp-rank-policy.
     #[arg(long, value_enum, requires = "dp_aware")]
