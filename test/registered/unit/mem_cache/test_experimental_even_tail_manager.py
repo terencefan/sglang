@@ -3,11 +3,14 @@ import json
 from array import array
 from types import SimpleNamespace
 
-import torch
 import pytest
+import torch
 
 from sglang.srt.mem_cache.experimental_even_tail_manager import EvenTailShadowManager
 from sglang.srt.mem_cache.experimental_tail_bundle import encode_bundle
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class Store:
@@ -236,15 +239,16 @@ def test_failed_local_or_peer_restore_returns_only_new_pages():
 def test_tail_restore_checkpoint_cross_page_release_and_reuse_cpu(frontier):
     """Exercise the real tree/SWA allocator contract that the online run hit."""
     from unittest.mock import patch
+
+    from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
+    from sglang.srt.mem_cache.common import release_kv_cache
+    from sglang.srt.mem_cache.experimental_even_tail import EvenTailPayload
+    from sglang.srt.mem_cache.experimental_even_tail_manager import EvenTailCandidate
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_cache.components import ComponentType
     from sglang.test.kits.unified_radix_cache.config import CacheConfig
     from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
     from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
-    from sglang.srt.mem_cache.unified_cache.components import ComponentType
-    from sglang.srt.mem_cache.experimental_even_tail import EvenTailPayload
-    from sglang.srt.mem_cache.experimental_even_tail_manager import EvenTailCandidate
-    from sglang.srt.mem_cache.common import release_kv_cache
-    from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams, EvictParams
-    from sglang.srt.mem_cache.radix_cache import RadixKey
 
     first_end = min(frontier + 16, 1024)
     cfg = CacheConfig(
@@ -440,3 +444,11 @@ def test_production_unsalted_capture_writes_a_valid_self_contained_bundle():
         ]
         == b"ordinary request bytes"
     )
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

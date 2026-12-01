@@ -18,8 +18,8 @@ from sglang.srt.mem_cache.experimental_tail_bundle import decode_bundle, encode_
 from sglang.srt.mem_cache.experimental_tail_rows import (
     PackedRowsSnapshot,
     _locations,
-    snapshot_packed_rows,
     restore_packed_rows,
+    snapshot_packed_rows,
 )
 
 

@@ -5,6 +5,10 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
 SOURCE = (
     Path(__file__).resolve().parents[5]
     / "python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py"
@@ -50,3 +54,11 @@ class TuneLimitTests(unittest.TestCase):
     def test_invalid_limit_rejected(self):
         with self.assertRaises(ValueError):
             self.select("prefill", 16384)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

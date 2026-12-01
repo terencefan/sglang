@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
+
 def production_even_tail_mode(value: str) -> str:
     """Only the disabled and deployed restore paths belong to this snapshot."""
     if value not in {"off", "production_restore"}:

@@ -171,7 +171,9 @@ class DeepSeekRecipeChatEncodingAdapter:
         image_urls = []
         prompt_ids = self._encode(
             body,
-            effort=(request.chat_template_kwargs or {}).get("reasoning_effort", request.reasoning_effort),
+            effort=(request.chat_template_kwargs or {}).get(
+                "reasoning_effort", request.reasoning_effort
+            ),
             task=request.task,
             image_urls=image_urls,
         )

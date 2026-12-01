@@ -1440,12 +1440,17 @@ class SchedulerMetricsReporter:
         self.stats.num_queue_reqs = QueueCount.from_reqs(
             lists[ListKind.WAITING], priority_enabled
         )
-        if self.enable_metrics and self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
+        if (
+            self.enable_metrics
+            and self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL
+        ):
             for phase in ("prefetch", "staging"):
                 count = sum(
                     bool(timer is not None and timer.running)
                     for req in lists[ListKind.WAITING]
-                    for timer in [getattr(req.time_stats, f"_storage_{phase}_wait", None)]
+                    for timer in [
+                        getattr(req.time_stats, f"_storage_{phase}_wait", None)
+                    ]
                 )
                 self.metrics_collector.storage_waiting_reqs.labels(
                     **self.metrics_collector.labels, phase=phase

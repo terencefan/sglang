@@ -84,6 +84,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import FAMILY_OF, index_slots
 
 register_cpu_ci(est_time=18, suite="base-a-test-cpu")
+
 register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -2922,12 +2923,18 @@ if __name__ == "__main__":
 
 @pytest.mark.parametrize("mode", ["off", "production_restore"])
 def test_production_even_tail_modes(mode):
-    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import production_even_tail_mode
+    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+        production_even_tail_mode,
+    )
+
     assert production_even_tail_mode(mode) == mode
 
 
 @pytest.mark.parametrize("mode", ["canary_shadow", "canary_restore", "unknown"])
 def test_nonproduction_even_tail_modes_are_not_exposed(mode):
-    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import production_even_tail_mode
+    from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+        production_even_tail_mode,
+    )
+
     with pytest.raises(ValueError):
         production_even_tail_mode(mode)

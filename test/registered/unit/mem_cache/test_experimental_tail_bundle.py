@@ -12,6 +12,9 @@ from sglang.srt.mem_cache.experimental_tail_bundle import (
     lookup_bundle,
     publish_bundle,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 IDENTITY = TailIdentity("a" * 64, "b" * 64, "c" * 64, "d" * 64, 995)
 DATA = {"kv": b"kv1", "index": b"index1", "swa": b"window", "pair": b"pending"}
@@ -127,3 +130,11 @@ def test_eviction_and_writer_failure_fall_back():
         )
         is None
     )
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

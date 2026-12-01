@@ -814,7 +814,12 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
             was_blocked = timer.running
             elapsed = timer.observe(ready)
             self.storage_prefetch_wait_s += elapsed
-            if ready and was_blocked and self.enable_metrics and self.metrics_collector is not None:
+            if (
+                ready
+                and was_blocked
+                and self.enable_metrics
+                and self.metrics_collector is not None
+            ):
                 self.metrics_collector.observe_per_stage_req_latency(
                     "storage_prefetch_wait", elapsed
                 )
@@ -825,7 +830,12 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
             was_blocked = timer.running
             elapsed = timer.observe(ready)
             self.storage_staging_wait_s += elapsed
-            if ready and was_blocked and self.enable_metrics and self.metrics_collector is not None:
+            if (
+                ready
+                and was_blocked
+                and self.enable_metrics
+                and self.metrics_collector is not None
+            ):
                 self.metrics_collector.observe_per_stage_req_latency(
                     "storage_staging_wait", elapsed
                 )

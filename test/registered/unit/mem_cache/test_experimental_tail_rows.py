@@ -3,9 +3,12 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.mem_cache.experimental_tail_rows import (
-    snapshot_packed_rows,
     restore_packed_rows,
+    snapshot_packed_rows,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize("layout", [KVLayout.V4, KVLayout.V41, KVLayout.V41_FP4_NEW])
@@ -77,3 +80,11 @@ def test_rejected_positions_duplicate_rows_and_wrong_frontier_fail():
         restore_packed_rows(
             snap, data, torch.tensor([1]), positions=(994,), frontier=996, page_size=256
         )
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

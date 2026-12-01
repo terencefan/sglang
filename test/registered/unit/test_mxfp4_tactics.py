@@ -5,6 +5,10 @@ from pathlib import Path
 
 import pytest
 
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
 SOURCE = (
     Path(__file__).resolve().parents[3]
     / "python/sglang/srt/layers/moe/moe_runner/mxfp4_tactics.py"
@@ -73,3 +77,11 @@ def test_finalize_mode_must_match_runtime(tmp_path):
     p = cache_file(tmp_path)
     with pytest.raises(ValueError, match="unvalidated"):
         module.validate_cache(p, sha(p), fused_finalize=True)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

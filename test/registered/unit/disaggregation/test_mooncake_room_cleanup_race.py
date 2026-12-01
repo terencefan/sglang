@@ -15,7 +15,6 @@ from runpy import run_path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-
 ROOT = Path(__file__).resolve().parents[4]
 # Load the stdlib-only registry directly: this test does not need an installed
 # SGLang package or any Torch/CUDA dependencies.

@@ -13,6 +13,9 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def transfers(pages=5, legacy=3):
@@ -137,7 +140,8 @@ def test_abandoned_lookup_is_released_before_a_load_is_queued():
 
 
 def test_window_only_configuration_rejects_an_ambiguous_cold_hint():
-    import pytest, torch
+    import pytest
+    import torch
 
     b = backend()
     b.pools = {
@@ -150,3 +154,11 @@ def test_window_only_configuration_rejects_an_ambiguous_cold_hint():
     ):
         with pytest.raises(ValueError, match="physical non-window"):
             b.configure_decode_complete_windows({PoolName.SWA})
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

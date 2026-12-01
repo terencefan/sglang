@@ -1,11 +1,11 @@
 """Actual target pools: complete even-tail restore and continuation without rings."""
 
 import hashlib
-import time
-import statistics
+import importlib.util
 import json
 import os
-import importlib.util
+import statistics
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +21,9 @@ from sglang.srt.mem_cache.experimental_even_tail import DeepseekV41EvenTailAdapt
 from sglang.srt.mem_cache.experimental_tail_bundle import TailIdentity
 from sglang.srt.mem_cache.experimental_tail_rows import snapshot_packed_rows
 from sglang.srt.runtime_context import get_context
+from sglang.test.ci.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-large")
 
 spec = importlib.util.spec_from_file_location(
     "even_tail_pool_fixture", Path(__file__).with_name("test_dsv41_fused_compress.py")
@@ -190,3 +193,11 @@ def test_complete_target_pools_restore_even_tail_without_pair_state(frontier):
 
     finally:
         override.restore()
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

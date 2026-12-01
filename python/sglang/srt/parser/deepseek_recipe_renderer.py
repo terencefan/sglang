@@ -344,7 +344,11 @@ class DeepSeekRecipe:
         )
 
     def encode_conversation(
-        self, conversation: Any, *, effort_budget: Optional[int] = None, encoding: Any = None
+        self,
+        conversation: Any,
+        *,
+        effort_budget: Optional[int] = None,
+        encoding: Any = None,
     ) -> list[int]:
         """Encode a recipe `Conversation`, including a prefix of its messages."""
         encoding = self._encoding if encoding is None else encoding
