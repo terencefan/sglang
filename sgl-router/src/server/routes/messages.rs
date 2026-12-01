@@ -34,7 +34,7 @@ pub(crate) async fn messages(
 ) -> Response<Body> {
     let inline_system = model_supports_inline_system(&ctx);
     let prepared = off_worker::run_for_body(body.len(), || {
-        let converted = parse(&body, false, inline_system)?;
+        let converted = parse(&ctx, &body, false, inline_system)?;
         let chat_body = Bytes::from(serde_json::to_vec(&converted.chat).expect("serialize chat"));
         Ok::<_, ApiError>((converted, chat_body))
     });
@@ -56,7 +56,7 @@ pub(crate) async fn count_tokens(
 ) -> Response<Body> {
     let inline_system = model_supports_inline_system(&ctx);
     let mut converted =
-        match off_worker::run_for_body(body.len(), || parse(&body, true, inline_system)) {
+        match off_worker::run_for_body(body.len(), || parse(&ctx, &body, true, inline_system)) {
             Ok(c) => c,
             Err(e) => return adapt(e.into_response(), None).await,
         };
@@ -85,13 +85,25 @@ pub(crate) async fn count_tokens(
 }
 
 fn parse(
+    ctx: &AppContext,
     body: &Bytes,
     count_only: bool,
     inline_system: bool,
 ) -> Result<anthropic::Converted, ApiError> {
     let req: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::BadRequest(format!("request body is not valid JSON: {e}")))?;
-    anthropic::to_chat(req, count_only, inline_system).map_err(ApiError::BadRequest)
+    let mut converted =
+        anthropic::to_chat(req, count_only, inline_system).map_err(ApiError::BadRequest)?;
+    let requested = converted.chat["model"].as_str().expect("validated model");
+    let model = ctx
+        .config
+        .model
+        .canonical_alias(requested)
+        .unwrap_or_else(|| requested.to_owned());
+    ctx.tokenizers
+        .normalize_chat_request(&model, &mut converted.chat)
+        .map_err(ApiError::BadRequest)?;
+    Ok(converted)
 }
 
 /// `echo` is `Some((echo, streaming))`, `None` on the error paths.
@@ -160,4 +172,85 @@ pub(crate) async fn envelope_413(req: Request, next: Next) -> Response<Body> {
         parts,
         anthropic::error_body(413, "request body is too large"),
     )
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use crate::tokenizer::chat_formatter::ChatFormatter;
+    use serde_json::{json, Value};
+
+    fn request(model: &str) -> Value {
+        json!({"model": model, "max_tokens": 1,
+        "tools": [{"name":"Read", "input_schema":{"type":"object"}, "defer_loading":true}],
+        "messages": [
+            {"role":"assistant", "content":[{"type":"tool_use", "id":"c1", "name":"ToolSearch", "input":{}}]},
+            {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"c1",
+                "content":[{"type":"tool_reference", "tool_name":"Read"}, {"type":"text", "text":"keep"}]}]}
+        ]})
+    }
+
+    fn deepseek_context(alias: &str) -> AppContext {
+        let mut ctx = AppContext::stub();
+        ctx.config.model.id = alias.into();
+        ctx.tokenizers.attach_chat_formatter_for_test(
+            alias,
+            ChatFormatter::deepseek_native(Some("deepseek_v41"), alias).unwrap(),
+        );
+        ctx
+    }
+
+    #[test]
+    fn loaded_model_handles_aliases_before_forwarding_and_counting() {
+        let mut ctx = deepseek_context("loaded-v41");
+        ctx.config.model.aliases = vec!["renamed-service".into()];
+        let body = Bytes::from(request("renamed-service").to_string());
+        let mut chat = parse(&ctx, &body, false, false).unwrap().chat;
+        let count = parse(&ctx, &body, true, false).unwrap().chat;
+        assert_eq!(chat["messages"], count["messages"]);
+        assert_eq!(chat["tools"], count["tools"]);
+        assert!(!chat.to_string().contains("tool_reference"));
+        assert!(chat["tools"][0].get("defer_loading").is_none());
+        let text = chat["messages"].to_string();
+        assert!(text.contains("parameters") && text.contains("keep"));
+        let before = chat.clone();
+        ctx.tokenizers
+            .normalize_chat_request("loaded-v41", &mut chat)
+            .unwrap();
+        assert_eq!(before, chat, "normalization must be idempotent");
+    }
+
+    #[test]
+    fn a_served_name_alone_never_selects_deepseek_semantics() {
+        let mut ctx = AppContext::stub();
+        ctx.config.model.id = "deepseek-flash-1017".into();
+        let body = Bytes::from(request("deepseek-flash-1017").to_string());
+        let chat = parse(&ctx, &body, false, false).unwrap().chat;
+        assert!(chat.to_string().contains("tool_reference"));
+        assert_eq!(chat["tools"][0]["defer_loading"], true);
+        let ctx = deepseek_context("actual-model");
+        let chat = parse(&ctx, &body, false, false).unwrap().chat;
+        assert!(
+            chat.to_string().contains("tool_reference"),
+            "an unrelated requested model must not inherit the loaded model's semantics"
+        );
+    }
+
+    #[test]
+    fn missing_definitions_keep_history_and_ambiguous_definitions_fail() {
+        let ctx = deepseek_context("alias");
+        let mut req = request("alias");
+        req["tools"] = json!([]);
+        let converted = parse(&ctx, &Bytes::from(req.to_string()), false, false).unwrap();
+        assert!(converted.chat["messages"].to_string().contains("Read"));
+        assert!(!converted.chat["messages"]
+            .to_string()
+            .contains("tool_reference"));
+        req = request("alias");
+        let duplicate = req["tools"][0].clone();
+        req["tools"].as_array_mut().unwrap().push(duplicate);
+        for count_only in [false, true] {
+            assert!(parse(&ctx, &Bytes::from(req.to_string()), count_only, false).is_err());
+        }
+    }
 }

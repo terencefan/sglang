@@ -1114,3 +1114,22 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_effort_survives_conversion() {
+        let req = json!({
+            "model": "deepseek-flash-1017", "max_tokens": 98304,
+            "messages": [{"role":"user","content":"hello"}],
+            "output_config": {"effort":"max"},
+            "chat_template_kwargs": {"clear_thinking": false, "reasoning_effort": "max"}
+        });
+        let converted = to_chat(req.clone(), false, false).unwrap().chat;
+        assert_eq!(converted["reasoning_effort"], "max");
+        assert_eq!(converted["chat_template_kwargs"]["clear_thinking"], false);
+        assert_eq!(converted["max_tokens"], 98304);
+    }
+}
