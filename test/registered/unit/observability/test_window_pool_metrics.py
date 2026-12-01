@@ -65,7 +65,7 @@ def _three_window_observer():
     )
 
 
-def _collector(registry, labels=None):
+def _collector(registry, labels=None, server_args=None):
     with (
         mock.patch("sglang.srt.observability.metrics_collector.GaugeHistogram"),
         mock.patch(
@@ -91,7 +91,7 @@ def _collector(registry, labels=None):
     ):
         return SchedulerMetricsCollector(
             labels=labels or {"model_name": "test", "moe_ep_rank": 1},
-            server_args=None,
+            server_args=server_args,
         )
 
 
