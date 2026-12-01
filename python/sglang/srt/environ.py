@@ -1401,7 +1401,6 @@ class Envs:
     # allocated before KV sizing; Decode and draft runners keep their old path.
     SGLANG_FLASHINFER_MXFP4_PREFILL_PREALLOC_WORKSPACE = EnvBool(False)
     SGLANG_FLASHINFER_MXFP4_PREFILL_TUNE_MAX_TOKENS = EnvInt(8192)
-    SGLANG_REDUCE_SCATTERV_EQUAL_SIZE_FASTPATH = EnvBool(False)
     SGLANG_FLASHINFER_MXFP4_PREFILL_TACTICS_PATH = EnvStr("")
     SGLANG_FLASHINFER_MXFP4_PREFILL_TACTICS_SHA256 = EnvStr("")
     # Per-rank dispatch capacity of the FlashInfer MoE A2A dispatcher. Unset
