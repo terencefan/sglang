@@ -94,8 +94,14 @@ fn parse(
         .map_err(|e| ApiError::BadRequest(format!("request body is not valid JSON: {e}")))?;
     let mut converted =
         anthropic::to_chat(req, count_only, inline_system).map_err(ApiError::BadRequest)?;
+    let requested = converted.chat["model"].as_str().expect("validated model");
+    let model = ctx
+        .config
+        .model
+        .canonical_alias(requested)
+        .unwrap_or_else(|| requested.to_owned());
     ctx.tokenizers
-        .normalize_chat_request(&ctx.config.model.id, &mut converted.chat)
+        .normalize_chat_request(&model, &mut converted.chat)
         .map_err(ApiError::BadRequest)?;
     Ok(converted)
 }
@@ -196,7 +202,8 @@ mod compatibility_tests {
 
     #[test]
     fn loaded_model_handles_aliases_before_forwarding_and_counting() {
-        let ctx = deepseek_context("renamed-service");
+        let mut ctx = deepseek_context("loaded-v41");
+        ctx.config.model.aliases = vec!["renamed-service".into()];
         let body = Bytes::from(request("renamed-service").to_string());
         let mut chat = parse(&ctx, &body, false, false).unwrap().chat;
         let count = parse(&ctx, &body, true, false).unwrap().chat;
@@ -208,7 +215,7 @@ mod compatibility_tests {
         assert!(text.contains("parameters") && text.contains("keep"));
         let before = chat.clone();
         ctx.tokenizers
-            .normalize_chat_request("renamed-service", &mut chat)
+            .normalize_chat_request("loaded-v41", &mut chat)
             .unwrap();
         assert_eq!(before, chat, "normalization must be idempotent");
     }
@@ -221,6 +228,12 @@ mod compatibility_tests {
         let chat = parse(&ctx, &body, false, false).unwrap().chat;
         assert!(chat.to_string().contains("tool_reference"));
         assert_eq!(chat["tools"][0]["defer_loading"], true);
+        let ctx = deepseek_context("actual-model");
+        let chat = parse(&ctx, &body, false, false).unwrap().chat;
+        assert!(
+            chat.to_string().contains("tool_reference"),
+            "an unrelated requested model must not inherit the loaded model's semantics"
+        );
     }
 
     #[test]
