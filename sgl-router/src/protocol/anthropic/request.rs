@@ -147,14 +147,6 @@ pub fn to_chat(req: Value, count_only: bool, inline_system: bool) -> Result<Conv
         }
     }
 
-    // DeepSeek supports standard mode only. Preserve an explicit false all the
-    // way to the engine, and reject unsupported values rather than dropping them.
-    if let Some(fast) = req.get("fast").filter(|v| !v.is_null()) {
-        if fast != &Value::Bool(false) {
-            return Err("fast: only false (standard mode) is supported".into());
-        }
-    }
-
     let output_config = req.get("output_config").filter(|v| !v.is_null());
     if let Some(effort) = output_config
         .and_then(|c| c.get("effort"))
@@ -1254,10 +1246,14 @@ mod deepseek_reference_tests {
         assert_eq!(converted["fast"], false);
         assert_eq!(converted["chat_template_kwargs"]["clear_thinking"], false);
         assert_eq!(converted["max_tokens"], 98304);
-        for invalid in [json!(true), json!("false"), json!(0)] {
-            let mut req = req.clone();
-            req["fast"] = invalid;
-            assert!(to_chat(req, false, false).unwrap_err().contains("fast:"));
+        for model in ["deepseek-flash-1017", "other-model"] {
+            for fast in [json!(true), json!(false), json!("false"), json!(0)] {
+                let mut req = req.clone();
+                req["model"] = json!(model);
+                req["fast"] = fast.clone();
+                let converted = to_chat(req, false, false).unwrap().chat;
+                assert_eq!(converted["fast"], fast);
+            }
         }
     }
 }

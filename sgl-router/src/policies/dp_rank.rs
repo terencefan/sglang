@@ -68,11 +68,10 @@ pub fn expected_rank_tokens(worker: &Worker, loads: &[RankLoad]) -> Vec<(u32, u6
 /// Dispatch stamps reserve full prompt work until the next report, preventing
 /// a burst from herding onto a rank whose idle reading has not caught up.
 /// L3 reuse is not assumed to be free: acceptance measures actual cache hits,
-/// cold throughput and TTFT. Cache depth only breaks equal-work ties.
-pub fn prefill_queue_first_rank(
+/// cold throughput and TTFT. Cache placement does not participate.
+pub fn prefill_queue_only_rank(
     worker: &Worker,
     fallback: u32,
-    prefix_depths: &[(u32, usize)],
     prompt_tokens: usize,
     loads: &[RankLoad],
 ) -> u32 {
@@ -98,15 +97,8 @@ pub fn prefill_queue_first_rank(
                 .pending_prefill_tokens
                 .unwrap()
                 .saturating_add(sent.saturating_mul(prompt_tokens as u64));
-            let depth = prefix_depths
-                .iter()
-                .filter(|&&(r, _)| r == rank)
-                .map(|&(_, d)| d)
-                .max()
-                .unwrap_or(0);
             (
                 queued,
-                std::cmp::Reverse(depth),
                 load.num_reqs.saturating_add(sent),
                 worker.dp_rank_inflight(rank),
             )
@@ -216,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_first_spills_despite_deep_local_cache() {
+    fn queue_only_selects_queued_work_and_reserves_recent_dispatches() {
         let w = worker(2);
         let at = Instant::now();
         let mut loads = vec![
@@ -225,7 +217,6 @@ mod tests {
                 num_tokens: 0,
                 num_reqs: 8,
                 pending_prefill_tokens: Some(100_000),
-                prefill_tokens_per_second: None,
                 at,
             },
             RankLoad {
@@ -233,46 +224,34 @@ mod tests {
                 num_tokens: 0,
                 num_reqs: 0,
                 pending_prefill_tokens: Some(0),
-                prefill_tokens_per_second: None,
                 at,
             },
         ];
-        assert_eq!(
-            prefill_queue_first_rank(&w, 0, &[(0, 390)], 100_000, &loads),
-            1
-        );
+        assert_eq!(prefill_queue_only_rank(&w, 0, 100_000, &loads), 1);
         loads[0].pending_prefill_tokens = Some(0);
-        assert_eq!(
-            prefill_queue_first_rank(&w, 0, &[(0, 390)], 100_000, &loads),
-            0
-        );
+        loads[0].num_reqs = 0;
+        loads[1].num_reqs = 1;
+        assert_eq!(prefill_queue_only_rank(&w, 0, 100_000, &loads), 0);
         let _sent = w.dp_rank_timestamped_guard(0);
-        assert_eq!(
-            prefill_queue_first_rank(&w, 0, &[(0, 390)], 100_000, &loads),
-            1
-        );
+        assert_eq!(prefill_queue_only_rank(&w, 0, 100_000, &loads), 1);
     }
 
     #[test]
-    fn queue_first_incomplete_or_legacy_loads_fail_closed() {
+    fn queue_only_incomplete_or_legacy_loads_fail_closed() {
         let w = worker(2);
         let load = RankLoad {
             rank: 0,
             num_tokens: 0,
             num_reqs: 8,
             pending_prefill_tokens: Some(100_000),
-            prefill_tokens_per_second: None,
             at: Instant::now(),
         };
-        assert_eq!(prefill_queue_first_rank(&w, 0, &[], 8192, &[load]), 0);
+        assert_eq!(prefill_queue_only_rank(&w, 0, 8192, &[load]), 0);
         let mut other = load;
         other.rank = 1;
         other.pending_prefill_tokens = None;
-        assert_eq!(
-            prefill_queue_first_rank(&w, 0, &[], 8192, &[load, other]),
-            0
-        );
-        assert_eq!(prefill_queue_first_rank(&w, 0, &[], 8192, &[load, load]), 0);
+        assert_eq!(prefill_queue_only_rank(&w, 0, 8192, &[load, other]), 0);
+        assert_eq!(prefill_queue_only_rank(&w, 0, 8192, &[load, load]), 0);
     }
 
     const LEAST: DpRankPolicy = DpRankPolicy::LeastInFlight;
@@ -363,7 +342,6 @@ mod tests {
     fn expected_tokens_charge_every_request_at_the_median_request() {
         let w = worker(2);
         let reading = |rank, num_tokens, num_reqs, at| RankLoad {
-            prefill_tokens_per_second: None,
             rank,
             num_tokens,
             num_reqs,

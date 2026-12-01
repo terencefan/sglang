@@ -9,7 +9,7 @@ use super::preparation::{
 };
 use crate::config::DpRankPolicy;
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::{expected_rank_tokens, prefill_queue_first_rank, select_dp_rank};
+use crate::policies::dp_rank::{expected_rank_tokens, prefill_queue_only_rank, select_dp_rank};
 use crate::proxy::grpc::{Additions, EngineRpc, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::Proxy;
@@ -796,13 +796,7 @@ fn prompt_dp_rank(
             ctx.engine_reported_load
                 .fresh_rank_loads(&worker.url, Instant::now()),
         ) {
-            let selected = prefill_queue_first_rank(
-                worker,
-                fallback,
-                &placement.depths,
-                tokens.ids.len(),
-                &loads,
-            );
+            let selected = prefill_queue_only_rank(worker, fallback, tokens.ids.len(), &loads);
             tracing::debug!(worker = %worker.url, from_rank = fallback, to_rank = selected,
                 prompt_tokens = tokens.ids.len(), "cache-blind prefill queue rank");
             rank = Some(selected);
