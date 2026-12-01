@@ -25,6 +25,13 @@ def parse_linker_load_options(
         raise ValueError(f"Invalid linker load_mode: {load_mode!r}.")
     if prefetch_policy not in ("best_effort", "wait_complete", "timeout"):
         raise ValueError(f"Invalid linker prefetch_policy: {prefetch_policy!r}.")
+    restore_checkpoint = backend_config.pop("restore_bounded_replay_checkpoint", False)
+    if not isinstance(restore_checkpoint, bool):
+        raise ValueError("restore_bounded_replay_checkpoint must be a boolean.")
+    if restore_checkpoint and load_mode != "layer_wise":
+        raise ValueError(
+            "Bounded replay checkpoint restore requires layer_wise loading."
+        )
     return load_mode, prefetch_policy, backend_config
 
 
