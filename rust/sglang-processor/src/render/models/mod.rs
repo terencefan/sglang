@@ -34,3 +34,5 @@ pub(super) use self::qwen38::{
 };
 pub(super) use self::step3p5::{is_step3p5, render as render_step3p5};
 pub(super) use self::template_context::preserve_messages;
+
+pub(super) use self::deepseek_v4::normalize_tool_references as normalize_deepseek_tool_references;

@@ -113,6 +113,15 @@ pub enum ChatFormatter {
 }
 
 impl ChatFormatter {
+    /// Apply model-specific chat semantics before encoding or backend forwarding.
+    /// Selection follows the loaded formatter, never a client's model alias.
+    pub fn normalize_chat_request(&self, request: &mut Value) -> Result<(), String> {
+        match self {
+            Self::DeepSeekV41(_) => models::normalize_deepseek_tool_references(request),
+            _ => Ok(()),
+        }
+    }
+
     /// Render the request's messages to a single prompt string.
     #[cfg(test)]
     pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {

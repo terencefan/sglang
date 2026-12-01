@@ -352,6 +352,20 @@ impl TokenizerRegistry {
             .is_some_and(|e| e.formatter.is_minimax_m31())
     }
 
+    /// Normalize through the registered model processor, including served aliases.
+    pub fn normalize_chat_request(
+        &self,
+        model_id: &str,
+        request: &mut serde_json::Value,
+    ) -> std::result::Result<(), String> {
+        if let Some(entry) = self.formatters.get(model_id) {
+            if let Some(processor) = entry.formatter.processor() {
+                processor.normalize_chat_request(request)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn forwarding_scope(&self, model_id: &str) -> ForwardingScope {
         self.formatters
             .get(model_id)
