@@ -485,6 +485,7 @@ impl RouterInflightLoadKind {
 /// internal state is `Arc`/`Atomic`/`Mutex`-protected.
 #[derive(Debug, Default)]
 pub struct MetricsRegistry {
+    pub(crate) downstream: super::downstream_metrics::Registry,
     pub(crate) inference_inflight: Arc<crate::server::inflight::InflightHttp>,
     // Edge counters (recorded at the app.rs middleware): intake at entry,
     // responses at exit. `requests_total - responses_total` = received but
@@ -604,7 +605,7 @@ struct WorkerControlKey {
 }
 
 #[derive(Debug)]
-struct Histogram {
+pub(super) struct Histogram {
     /// Bucket upper bounds this histogram observes against. Held per-instance
     /// so a single `Histogram` type backs metrics with different bucket ladders.
     bounds: &'static [f64],
@@ -616,7 +617,7 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn new(bounds: &'static [f64]) -> Self {
+    pub(super) fn new(bounds: &'static [f64]) -> Self {
         debug_assert!(
             bounds.windows(2).all(|w| w[0] <= w[1]),
             "histogram bounds must be ascending; `observe` relies on first-match placement",
@@ -629,7 +630,7 @@ impl Histogram {
         }
     }
 
-    fn observe(&mut self, value: f64) {
+    pub(super) fn observe(&mut self, value: f64) {
         let mut placed = false;
         for (i, &bound) in self.bounds.iter().enumerate() {
             if value <= bound {
@@ -1088,6 +1089,8 @@ impl MetricsRegistry {
             ));
         }
         drop(guard);
+
+        self.downstream.render(&mut out);
 
         // request_duration histogram
         out.push_str(
@@ -1586,7 +1589,7 @@ fn render_model_outcomes(
     }
 }
 
-fn render_histogram(out: &mut String, name: &str, label_body: &str, hist: &Histogram) {
+pub(super) fn render_histogram(out: &mut String, name: &str, label_body: &str, hist: &Histogram) {
     let mut cumulative: u64 = 0;
     for (i, &bound) in hist.bounds.iter().enumerate() {
         cumulative += hist.buckets[i];
