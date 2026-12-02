@@ -187,7 +187,30 @@ async fn access_log_and_record(
             "http_request",
         );
     }
+    let downstream = resp
+        .extensions()
+        .get::<RequestLogContext>()
+        .filter(|c| !c.model_id.is_empty() && status.is_success())
+        .map(|c| (c.model_id.clone(), c.streaming));
+    let protocol = match route.as_str() {
+        "/v1/messages" => "anthropic",
+        "/v1/responses" => "responses",
+        _ => "openai",
+    };
     resp.map(|body| {
+        let body = match downstream {
+            Some((model, stream)) if route != "/generate" => {
+                crate::server::downstream_metrics::track(
+                    body,
+                    Arc::clone(&ctx.metrics),
+                    model,
+                    protocol,
+                    stream,
+                    start,
+                )
+            }
+            _ => body,
+        };
         let body = crate::server::inflight::track_body(body, inflight);
         match inference {
             Some(guard) => crate::server::inflight::track_body(body, guard),

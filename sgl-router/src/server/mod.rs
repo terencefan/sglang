@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod app_context;
+pub(crate) mod downstream_metrics;
 pub mod error;
 pub mod grpc;
 pub mod header_utils;
