@@ -19,6 +19,7 @@ use crate::server::metrics::{
     classify_stream_end, outcome_from_status, MediaCounts, MetricsRegistry, RequestLogContext,
     RequestOutcome, StaleRequestOutcome, WorkerModeLabel,
 };
+use crate::server::stage_metrics::{GateClock, PdGateClock, Stage};
 use crate::state::kv_events::prefix_provider::RankDepths;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadGuard;
 use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, Worker};
@@ -387,6 +388,24 @@ async fn dispatch<T: Transport>(
         }
     };
     if matches!(dispatch_outcome::<T>(&result), RequestOutcome::Success) {
+        if metrics.streaming {
+            if let Some(seconds) = metrics.gate_clock.release(Instant::now()) {
+                ctx.metrics.stages.observe(
+                    &metrics.model,
+                    Stage::FirstChunkToRelease,
+                    metrics.mode,
+                    true,
+                    seconds,
+                );
+            }
+            if let Some(values) = metrics
+                .prefill_gate
+                .as_ref()
+                .and_then(|gate| gate.release(Instant::now()))
+            {
+                ctx.metrics.stages.pd_gate(&metrics.model, values);
+            }
+        }
         unanswered.0 = None;
     }
     // A 2xx stream is already the client's; any other success or client error is final too.
@@ -680,7 +699,7 @@ impl<R: EngineRpc> Transport for Grpc<R> {
                     Box::new((load_guards, metrics.stream_duration_guard())),
                     Some(release_on_first_byte(
                         decode_slot,
-                        metrics.first_byte_callback(),
+                        metrics.first_byte_callback(Instant::now()),
                     )),
                     Some(metrics.stream_end_callback(worker.url.clone())),
                 )
@@ -879,11 +898,29 @@ fn spawn_prefill_request<T: Transport>(
 ) -> tokio::task::JoinHandle<PrefillOutcome<T::Response>> {
     let proxy = Arc::clone(&ctx.proxy);
     let (registry, model) = (Arc::clone(&metrics.registry), metrics.model.clone());
+    let prefill_gate = metrics.prefill_gate.clone();
+    let streaming = metrics.streaming;
     tokio::spawn(async move {
         let _load_guards = load_guards;
+        let started = Instant::now();
         let prefill = transport
             .prefill(proxy, Arc::clone(&prefill_worker), path, leg)
             .await;
+        if matches!(&prefill, PrefillOutcome::Completed(_)) {
+            registry.stages.observe(
+                &model,
+                Stage::PrefillComplete,
+                WorkerModeLabel::Prefill,
+                streaming,
+                started.elapsed().as_secs_f64(),
+            );
+            if let Some(values) = prefill_gate
+                .as_ref()
+                .and_then(|gate| gate.prefill(Instant::now()))
+            {
+                registry.stages.pd_gate(&model, values);
+            }
+        }
         if let Some(slot) = &slot {
             slot.release();
         }
@@ -1023,11 +1060,13 @@ async fn forward_to_response_worker(
     stream_abort: CancellationToken,
     decode_slot: Option<DecodeSlot>,
 ) -> Result<Response<Body>, ApiError> {
-    if metrics.streaming {
+    let leg_started = Instant::now();
+    let result = if metrics.streaming {
         // Load and duration guards live until the SSE pump ends, not just until headers arrive.
         let stream_guards: Box<dyn Send + 'static> =
             Box::new((load_guards, metrics.stream_duration_guard()));
-        let first_byte = release_on_first_byte(decode_slot, metrics.first_byte_callback());
+        let first_byte =
+            release_on_first_byte(decode_slot, metrics.first_byte_callback(leg_started));
         ctx.proxy
             .forward_streaming_to(
                 &worker.url,
@@ -1058,7 +1097,21 @@ async fn forward_to_response_worker(
                 engine_rid,
             )
             .await
+    };
+    if metrics.streaming
+        && result
+            .as_ref()
+            .is_ok_and(|response| response.status().is_success())
+    {
+        ctx.metrics.stages.observe(
+            &metrics.model,
+            Stage::UpstreamHeaders,
+            metrics.mode,
+            true,
+            leg_started.elapsed().as_secs_f64(),
+        );
     }
+    result
 }
 
 struct DispatchMetrics {
@@ -1070,6 +1123,8 @@ struct DispatchMetrics {
     media: MediaCounts,
     request_started_at: Instant,
     duration: Arc<RequestDurationGuard>,
+    gate_clock: Arc<GateClock>,
+    prefill_gate: Option<Arc<PdGateClock>>,
 }
 
 impl DispatchMetrics {
@@ -1080,6 +1135,17 @@ impl DispatchMetrics {
         request_started_at: Instant,
         duration: &Arc<RequestDurationGuard>,
     ) -> Self {
+        ctx.metrics.stages.observe(
+            &request.model.0,
+            Stage::DispatchReady,
+            match response_worker.mode() {
+                WorkerMode::Prefill => WorkerModeLabel::Prefill,
+                WorkerMode::Decode => WorkerModeLabel::Decode,
+                WorkerMode::Plain => WorkerModeLabel::Plain,
+            },
+            request.streaming,
+            request_started_at.elapsed().as_secs_f64(),
+        );
         Self {
             registry: Arc::clone(&ctx.metrics),
             model: request.model.0.clone(),
@@ -1093,15 +1159,41 @@ impl DispatchMetrics {
             media: request.media,
             request_started_at,
             duration: Arc::clone(duration),
+            gate_clock: Arc::new(GateClock::default()),
+            prefill_gate: (request.streaming
+                && matches!(response_worker.mode(), WorkerMode::Decode)
+                && (ctx.config.proxy.stream_after_prefill || request.merges_input_logprobs))
+                .then(|| Arc::new(PdGateClock::default())),
         }
     }
 
     // TTFT uses the first successful stream chunk, measured from request arrival.
-    fn first_byte_callback(&self) -> Box<dyn FnOnce() + Send + 'static> {
+    fn first_byte_callback(&self, leg_started: Instant) -> Box<dyn FnOnce() + Send + 'static> {
         let metrics = Arc::clone(&self.registry);
         let model = self.model.clone();
         let request_started_at = self.request_started_at;
-        Box::new(move || metrics.observe_ttft(&model, request_started_at.elapsed().as_secs_f64()))
+        let gate = Arc::clone(&self.gate_clock);
+        let prefill_gate = self.prefill_gate.clone();
+        let mode = self.mode;
+        Box::new(move || {
+            let now = Instant::now();
+            metrics.observe_ttft(&model, now.duration_since(request_started_at).as_secs_f64());
+            metrics.stages.observe(
+                &model,
+                Stage::UpstreamFirstChunk,
+                mode,
+                true,
+                now.duration_since(leg_started).as_secs_f64(),
+            );
+            if let Some(seconds) = gate.first(now) {
+                metrics
+                    .stages
+                    .observe(&model, Stage::FirstChunkToRelease, mode, true, seconds);
+            }
+            if let Some(values) = prefill_gate.as_ref().and_then(|gate| gate.first(now)) {
+                metrics.stages.pd_gate(&model, values);
+            }
+        })
     }
 
     fn stream_duration_guard(&self) -> Arc<RequestDurationGuard> {

@@ -158,6 +158,7 @@ async fn main() -> Result<()> {
     ));
     let app_context = Arc::new(app_context);
     app_context.mark_ready();
+    sgl_router::server::transport_metrics::spawn(Arc::clone(&app_context.metrics));
 
     // Serve HTTP requests until shutdown, allowing in-flight requests to finish.
     let listen_addr = format!("{}:{}", config.server.host, config.server.port);
