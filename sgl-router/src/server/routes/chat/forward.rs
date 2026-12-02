@@ -388,24 +388,6 @@ async fn dispatch<T: Transport>(
         }
     };
     if matches!(dispatch_outcome::<T>(&result), RequestOutcome::Success) {
-        if metrics.streaming {
-            if let Some(seconds) = metrics.gate_clock.release(Instant::now()) {
-                ctx.metrics.stages.observe(
-                    &metrics.model,
-                    Stage::FirstChunkToRelease,
-                    metrics.mode,
-                    true,
-                    seconds,
-                );
-            }
-            if let Some(values) = metrics
-                .prefill_gate
-                .as_ref()
-                .and_then(|gate| gate.release(Instant::now()))
-            {
-                ctx.metrics.stages.pd_gate(&metrics.model, values);
-            }
-        }
         unanswered.0 = None;
     }
     // A 2xx stream is already the client's; any other success or client error is final too.
@@ -424,6 +406,25 @@ async fn dispatch<T: Transport>(
         Ok(response) => Ok(T::respond(request, response, metrics.streaming, prefill_body).await),
         result => result,
     };
+    if metrics.streaming && matches!(dispatch_outcome::<T>(&result), RequestOutcome::Success) {
+        if let Some(seconds) = metrics.gate_clock.release(Instant::now()) {
+            ctx.metrics.stages.observe(
+                &metrics.model,
+                Stage::FirstChunkToRelease,
+                metrics.mode,
+                true,
+                seconds,
+            );
+        }
+        if let Some(values) = metrics
+            .prefill_gate
+            .as_ref()
+            .and_then(|gate| gate.release(Instant::now()))
+        {
+            ctx.metrics.stages.pd_gate(&metrics.model, values);
+        }
+    }
+
     let log_context =
         metrics.record_dispatch_result::<T>(&result, engine_rid, blamed_prefill.as_ref());
     Ok(Dispatched {
