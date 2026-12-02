@@ -187,7 +187,16 @@ async fn serve_http(
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
+    let body_bytes = body.len();
     let (request, routing) = prepare(&ctx, endpoint, &headers, body, false).await?;
+    ctx.metrics
+        .stages
+        .body(&request.model.0, request.streaming, body_bytes);
+    ctx.metrics.stages.prepare(
+        &request.model.0,
+        request.streaming,
+        start.elapsed().as_secs_f64(),
+    );
     routing.dispatch(&ctx, request, headers, start).await
 }
 

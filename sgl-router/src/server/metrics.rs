@@ -335,7 +335,7 @@ pub enum WorkerModeLabel {
 }
 
 impl WorkerModeLabel {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Prefill => "prefill",
             Self::Decode => "decode",
@@ -485,6 +485,8 @@ impl RouterInflightLoadKind {
 /// internal state is `Arc`/`Atomic`/`Mutex`-protected.
 #[derive(Debug, Default)]
 pub struct MetricsRegistry {
+    pub(crate) ssh_transport: Mutex<String>,
+    pub(crate) stages: super::stage_metrics::Registry,
     pub(crate) downstream: super::downstream_metrics::Registry,
     pub(crate) inference_inflight: Arc<crate::server::inflight::InflightHttp>,
     // Edge counters (recorded at the app.rs middleware): intake at entry,
@@ -1091,6 +1093,8 @@ impl MetricsRegistry {
         drop(guard);
 
         self.downstream.render(&mut out);
+        self.stages.render(&mut out);
+        out.push_str(&self.ssh_transport.lock());
 
         // request_duration histogram
         out.push_str(

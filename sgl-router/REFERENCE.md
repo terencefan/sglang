@@ -823,3 +823,52 @@ The legacy `--cache-threshold`, `--balance-abs-threshold`, and
 `--balance-rel-threshold` flags have also been removed. They do not have
 one-to-one replacements; remove them and review the current `sgl-router
 --help` output when tuning Cache-Aware routing.
+
+## Latency observations
+
+`sgl_router_stage_seconds` uses local monotonic clocks. The `stage` label has
+fixed values. Its intervals have different origins and must not be added:
+
+| Stage | Interval and coverage |
+| --- | --- |
+| `prepare` | HTTP handler entry after body extraction to prepared request. Successful preparation, once per request, `mode="request"`. |
+| `dispatch_ready` | Handler start to a selected attempt's dispatch context. Includes preparation and selection, once per attempt. |
+| `upstream_headers` | HTTP response-worker forwarding start to successful upstream response headers. Streaming only. Includes transport and engine waiting. |
+| `upstream_first_chunk` | Response-worker forwarding start to first successful stream chunk. Includes role-only/empty-content chunks. |
+| `prefill_complete` | Prefill task forwarding start to its entire successful response body completing at the router. Includes the P engine and transport. |
+| `first_chunk_to_release` | Positive time from upstream first chunk to dispatch releasing the response, with zero when release preceded the first chunk. |
+| `first_chunk_wait_prefill` | With the PD Prefill gate enabled: positive time from Decode's first chunk to Prefill's response completing at the router. Includes P-side completion and its transport. |
+| `both_ready_to_release` | With that gate enabled: positive time from both Decode first chunk and Prefill response being available to dispatch release. |
+
+The last two observations are matched within one attempt, regardless of callback
+order, and are emitted once when all three events exist. Failed/incomplete
+attempts lacking these events have no gate sample. Streaming labels on Prefill
+observations describe the client request, not the prefill forwarding method.
+There are no request IDs, prompt data, or worker addresses in these labels.
+`sgl_router_request_body_bytes` measures the incoming HTTP body once per
+successfully prepared request, before retries. Neither body size nor `prepare`
+currently covers native gRPC.
+
+Set `SGL_ROUTER_OBSERVE_SSH_TRANSPORT=1` to sample established port-22 TCP sockets
+in the router's network namespace every five seconds. This is disabled by
+default and requires `ss`. The background command has a two-second timeout and
+is killed on cancellation. Scrapes only read the cached snapshot.
+
+- `sgl_router_ssh_sample_success`: latest sample succeeded (1) or failed (0).
+  A failed sample exposes no stale RTT or queue values.
+- `sgl_router_ssh_connections`: number of established port-22 sockets. Includes
+  diagnostic SSH sessions, so compare periods with the same connection count.
+- `sgl_router_ssh_rtt_seconds` and `sgl_router_ssh_rto_seconds`: maximum TCP RTT
+  and retransmission timeout across those sockets. No sockets means no RTT
+  sample, not a zero RTT.
+- `sgl_router_ssh_send_queue_bytes` and `sgl_router_ssh_receive_queue_bytes`:
+  summed kernel socket queues. These do not measure SSH channel queues.
+- `sgl_router_ssh_retransmitted_bytes`: gauge of lifetime retransmitted bytes
+  on sockets currently present. It is not a monotonic counter and must not be
+  queried with `rate()` as if it were one.
+
+These are transport correlates, not a pure SSH latency measurement. Separating
+request transmission, remote HTTP body ingestion, and engine entry requires
+remote endpoint instrumentation or a controlled transport comparison. In
+particular, do not subtract independently aggregated Router and engine
+percentiles and label the result SSH latency.
