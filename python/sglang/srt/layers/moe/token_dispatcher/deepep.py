@@ -730,6 +730,15 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
     def _combine_core(self, x: torch.Tensor, previous_event):
         buffer = self._get_buffer()
+        if ("metax" in torch.__version__
+                and os.environ.get("SGLANG_METAX_MCCL_COMBINE") == "1"):
+            if buffer.runtime.get_num_rdma_ranks() != 1:
+                raise RuntimeError("MCCL combine adapter is intranode only")
+            from sglang.srt.layers.moe.token_dispatcher.maca_mccl_combine import combine
+            if previous_event is not None:
+                previous_event.current_stream_wait()
+            combined_x = combine(x, self.handle, self.group)
+            return combined_x, Buffer.capture()
         _deepep_precompile_tp_barrier()
         combined_x, _, event = buffer.combine(
             x,

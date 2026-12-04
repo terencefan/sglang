@@ -124,3 +124,32 @@ That vendor-only adapter is maintained with the deployment, because this fork's
 producer already emits raw rows. A GPU identity scatter/gather check passed on
 two random input sizes; complete MoE execution and model generation remain
 unverified at this point.
+
+## Experimental intra-node combine with MCCL
+
+The tested C550 vendor DeepEP build faults in its native intra-node combine
+kernel even without model weights or Engram: eight-rank raw identity tests
+failed at both 1 and 128 tokens, before expert padding or GEMM. Dispatch itself
+completed. This is evidence about that tested binary/runtime combination, not
+all MetaX DeepEP versions.
+
+`SGLANG_METAX_MCCL_COMBINE=1` explicitly selects an eight-rank, intra-node-only
+adapter. It retains DeepEP dispatch and its source-token metadata. Contributions
+are packed by original rank/token and summed with MCCL reduce-scatter. Routing
+weights are applied by the existing expert gather, once. Non-MACA and default
+behavior stay unchanged; inter-node EP groups are rejected by this adapter.
+P/D RDMA transfer is a separate path and is not proven by this check.
+
+The temporary BF16 workspace is `8 * max_original_tokens * hidden_size * 2`
+bytes, about 80 MiB for 1,024 tokens and hidden size 5,120, plus the result.
+The metadata maximum reduction and bounds checks add synchronization. Throughput
+requires measurement; this is not a native DeepEP performance claim.
+
+On the vendor runtime, all eight ranks passed raw identity for 1/16/128 tokens
+with expert alignment 1/128 (48 rank-cases, exact equality). The real expert
+scatter/gather plus weighted combine passed 24 rank-cases within BF16 tolerance.
+Full model warmup and generation remain under test. The portable branch check is:
+
+```bash
+MACA_LAUNCH_BLOCKING=1 python3 test/manual/layers/verify_maca_deepep_combine.py
+```
