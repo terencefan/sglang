@@ -49,8 +49,9 @@ small-buffer ABI and GPU-read check, not a full-model acceptance result.
 - Sixteen complete DeepSWE thinking/max rollout trials through an isolated
   internal endpoint.
 
-Full model loading, speculative decoding, P/D KV transfer, L3 cache restore,
-and rollout acceptance remain pending. The PR stays draft until those results
+The vendor-image backport has completed full model loading and baseline short
+generation. Framework-branch hardware execution, joint speculative decoding,
+P/D KV transfer, L3 cache restore and rollout acceptance remain pending. The PR stays draft until those results
 are recorded. No throughput, latency SLA, or complete MetaX support is claimed
 from the pointer test alone.
 
