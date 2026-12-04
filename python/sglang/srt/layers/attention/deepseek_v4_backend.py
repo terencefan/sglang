@@ -2443,7 +2443,8 @@ class DeepseekV4AttnBackend(
                     num_tokens=num_q_tokens,
                     seq_lens=seq_lens,
                     extend_seq_lens=extend_seq_lens,
-                    extend_start_loc=torch.arange(bs, **self.cuda_int32_kwargs) * num_draft_tokens,
+                    extend_start_loc=torch.arange(bs, **self.cuda_int32_kwargs)
+                    * num_draft_tokens,
                     req_pool_indices=req_pool_indices,
                     padded_num_tokens=out_cache_loc.shape[0],
                 )
@@ -3644,12 +3645,32 @@ class DeepseekV4AttnBackend(
                 run_indexer=run_indexer,
             )
             return
+        source_live_tokens = None
+        if (
+            "metax" in torch.__version__
+            and os.environ.get("SGLANG_METAX_PADDED_VERIFY_METADATA") == "1"
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.ragged_verify_layout is None
+            and x.shape[0] == positions.shape[0]
+        ):
+            live_tokens = forward_batch.batch_size * int(
+                forward_batch.spec_info.draft_token_num
+            )
+            if 0 < live_tokens < positions.shape[0]:
+                source_live_tokens = live_tokens
+                # Compressor state only belongs to logical verify tokens. The
+                # indexer still consumes physical rows from its padded metadata.
+                req = token_req_indices(forward_batch, num_tokens=live_tokens)
+                req = torch.cat(
+                    (req, req[-1:].expand(positions.shape[0] - live_tokens))
+                )
+                pos = positions
         hoisted_req = getattr(meta, "low_ratio_req_indices", None)
         hoisted_pos = getattr(meta, "low_ratio_pos_i64", None)
-        if hoisted_pos is None:
+        if source_live_tokens is None and hoisted_pos is None:
             req = token_req_indices(forward_batch, num_tokens=positions.shape[0])
             pos = positions
-        else:
+        elif source_live_tokens is None:
             # The hoisted rows list the live rows first. DP attention pads an eager
             # extend past them; an eager break in the late-layer tail sees fewer, and
             # there extend_seq_lens still spans the whole extend.
@@ -3713,7 +3734,16 @@ class DeepseekV4AttnBackend(
                         )
             return
         if run_compressor and layer.compressor is not None:
-            self._low_ratio_compress(layer, x, req, pos, forward_batch)
+            if source_live_tokens is None:
+                self._low_ratio_compress(layer, x, req, pos, forward_batch)
+            else:
+                self._low_ratio_compress(
+                    layer,
+                    _first_rows(x, source_live_tokens),
+                    req[:source_live_tokens],
+                    pos[:source_live_tokens],
+                    forward_batch,
+                )
         if run_indexer and layer.indexer is not None:
             self._low_ratio_index_topk(layer, x, q_lora, req, pos, forward_batch)
 
