@@ -92,7 +92,8 @@ class TestEngramHostPointerDispatch(unittest.TestCase):
             "functools": functools,
             "maca_registered_device_ptr": Mock(return_value=8192),
         }
-        exec(
+        # Execute only selected functions parsed from the repository source.
+        exec(  # noqa: S102
             compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"),
             namespace,
         )

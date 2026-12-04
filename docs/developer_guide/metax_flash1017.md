@@ -1,0 +1,55 @@
+# MetaX C550 Flash 1017 integration
+
+This branch tracks MetaX-specific changes for DeepSeek V4.1 Flash 1017.
+It is independent of the H200 production integration branch. Deployment and
+orchestration live in the deployment repository, rather than in SGLang.
+
+## Engram mapped host memory
+
+MetaX PyTorch retains `torch.cuda`, but its runtime exports
+`libmcruntime.so` and `mcHostGetDevicePointer`. A registered host pointer must
+be translated to its device-visible address before a GPU kernel reads it.
+Returning the original CPU pointer is not sufficient.
+
+The vendor SGLang 0.5.21 / MACA 3.10.0.8 dsv41 image failed during Engram
+construction because its MACA branch requested `libcuda.so` and
+`cudaHostGetDevicePointer`. The bounded vendor-image fix replaces that
+library/symbol pair. The main-branch implementation in this PR instead adds
+MACA translation alongside the existing CUDA and HIP paths.
+
+The CUDA-driver-based host-read sorting heuristic is bypassed on MACA,
+matching the conservative HIP behavior. This does not claim an optimized
+host-read ordering or ATS support on MetaX.
+
+CPU regression command:
+
+```bash
+python3 test/registered/unit/layers/test_engram_maca_host_memory.py
+```
+
+Hardware verification on a MACA device:
+
+```bash
+MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_engram_host_pointer.py
+```
+
+The hardware check registers a host allocation, obtains its MACA device
+address, and reads all 128 int32 elements with a GPU Triton kernel. It checks
+numerical equality and unregisters the allocation afterwards. This is a
+small-buffer ABI and GPU-read check, not a full-model acceptance result.
+
+## Checkpoint 1 target
+
+- One Prefill instance and one Decode instance, each using eight C550 cards.
+- Preserve packed FP4 experts and keep one Engram host table per node.
+- DSpark gamma 6 with verify window 7.
+- RDMA P/D KV transfer.
+- Mooncake Direct Linker, no independent L2 cache, 512 GiB Store DRAM per node,
+  single replica and SSD offload disabled.
+- Sixteen complete DeepSWE thinking/max rollout trials through an isolated
+  internal endpoint.
+
+Full model loading, speculative decoding, P/D KV transfer, L3 cache restore,
+and rollout acceptance remain pending. The PR stays draft until those results
+are recorded. No throughput, latency SLA, or complete MetaX support is claimed
+from the pointer test alone.
