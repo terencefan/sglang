@@ -5,6 +5,7 @@ a selection back into pool slots."""
 from __future__ import annotations
 
 import itertools
+import os
 from typing import TYPE_CHECKING, Generator, Iterator, List, Optional, Tuple
 
 import msgspec
@@ -404,6 +405,18 @@ def _prefill_score_budget_bytes(default: int) -> int:
     return default
 
 
+def _torch_prefill_score_budget_bytes() -> int:
+    budget = _prefill_score_budget_bytes(_TORCH_SCORE_BUDGET_BYTES)
+    if (
+        "metax" in torch.__version__
+        and os.environ.get("SGLANG_METAX_BOUNDED_INDEXER_SCORES") == "1"
+    ):
+        # The eager fallback holds per-head scores and reduction temporaries.
+        # Bound its existing row chunks even when the large-prefill option is on.
+        return min(budget, 64 << 20)
+    return budget
+
+
 class RequestScores(msgspec.Struct, frozen=True):
     lc: int  # compressed positions visible at its newest row
     k: int
@@ -522,7 +535,7 @@ def _score_chunks(
     # Chunk rows so the [rows, heads, score_width] BF16 scores stay under budget.
     rows_per_chunk = max(
         1,
-        _prefill_score_budget_bytes(_TORCH_SCORE_BUDGET_BYTES)
+        _torch_prefill_score_budget_bytes()
         // (q.shape[1] * score_width * 2),
     )
     for start in range(0, request.tok.numel(), rows_per_chunk):
