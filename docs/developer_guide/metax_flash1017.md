@@ -253,6 +253,20 @@ same hit length. Cold versus partial-prefill numerical differences were tracked
 separately: GEMM row-count changes can affect low-precision results, and an
 accepted cache-salt field did not actually isolate the tested router's cache.
 
-The full concurrent DeepSWE rollout, Store eviction and bounded recovery gates
-remain pending. Vendor backport outcomes do not establish end-to-end hardware
-validation of this fork branch, native low-precision throughput or a latency SLA.
+A later isolated one-TiB DRAM Store test wrote 17,204 objects of 64 MiB with
+one replica, observed 2,954 newly evicted keys, verified the retained payloads,
+and confirmed all synthetic keys absent after scoped cleanup. Native read leases
+outlived a 60-second cleanup window in an earlier failed attempt. The corrected
+probe allows force-removal only of its exact known synthetic keys after its I/O
+has finished, then verifies absence; the earlier failure remains recorded.
+
+For a fixed 1,408-token diagnostic input, the cold/resident/L3 hit sequence was
+0/1280/1280 before pressure and again afterward. The post-pressure cold call did
+not purge the Master, so its zero hit tested actual eviction and recomputation.
+Cold outputs agreed before/after pressure, and each matched resident/restore
+pair agreed on all 64 output IDs. This is a limited vendor-backport cache case,
+not full-context or concurrent rollout acceptance.
+
+The full concurrent DeepSWE rollout and bounded recovery gates remain pending.
+Vendor backport outcomes do not establish end-to-end hardware validation of
+this fork branch, native low-precision throughput or a latency SLA.
