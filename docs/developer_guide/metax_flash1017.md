@@ -97,3 +97,30 @@ integer-derived BF16 elements per rank after GPU gather and all-reduce.
 It does not validate full-size FP8 table contents or complete model generation.
 A vendor-image trial has completed full checkpoint loading with this approach;
 first-generation correctness and the full checkpoint-1 acceptance remain pending.
+
+## Dense FP8 on C550
+
+`SGLANG_METAX_FP8_BF16_DOT=1` is an explicit MACA-only opt-in for the Triton
+block-scaled GEMM selected by `--fp8-gemm-backend triton`. FP8 weights remain
+packed in memory. Each loaded tile converts to BF16 before the dot, with FP32
+accumulation and the original block scales. This is BF16 arithmetic, not native
+FP8 compute, and no speedup is claimed. NVIDIA and the default path are unchanged.
+
+In the vendor image, native FP8 Triton compilation failed, and bypassing the
+MCTlass architecture guard gave incorrect results with nonuniform scales. The
+BF16-dot adaptation passed five random block-32 cases, including M1/N1536/K7168.
+Run the portable hardware check against the checked-out branch before treating
+those vendor-image observations as branch-level hardware verification:
+
+```bash
+SGLANG_METAX_FP8_BF16_DOT=1 python3 test/manual/layers/verify_maca_fp8_block_gemm.py \
+  --model-path /path/to/local/model
+```
+
+The DeepGEMM normal-dispatch consumer reads named fields rather than assuming
+five tuple entries. The vendor image also requires a dispatcher layout adapter:
+its seven-field producer pre-permutes rows which DeepGEMM would scatter again.
+That vendor-only adapter is maintained with the deployment, because this fork's
+producer already emits raw rows. A GPU identity scatter/gather check passed on
+two random input sizes; complete MoE execution and model generation remain
+unverified at this point.

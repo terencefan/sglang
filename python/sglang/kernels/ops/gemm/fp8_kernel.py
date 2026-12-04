@@ -20,6 +20,11 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
 _is_gfx1250 = is_gfx1250_supported()
+# C550 stores FP8 weights but needs a BF16 dot for this Triton path.
+_MACA_BF16_DOT = tl.constexpr(
+    "metax" in torch.__version__
+    and os.environ.get("SGLANG_METAX_FP8_BF16_DOT") == "1"
+)
 logger = logging.getLogger(__name__)
 
 
@@ -124,6 +129,9 @@ def _w8a8_block_fp8_matmul(
         b_s = tl.load(Bs_ptrs)
 
         scale_step_k = tl.where((k + 1) % n_tiles_k_per_group_k == 0, 1, 0)
+        if _MACA_BF16_DOT:
+            a = a.to(tl.bfloat16)
+            b = b.to(tl.bfloat16)
         accumulator += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
@@ -672,6 +680,20 @@ def w8a8_block_fp8_matmul_triton(
         kernel = _w8a8_block_fp8_matmul_gfx1250
     else:
         kernel = _w8a8_block_fp8_matmul
+
+    if _MACA_BF16_DOT.value:
+        # Preserve per-block scales and FP32 accumulation; never expand the
+        # full weight tensor to BF16 or select NVIDIA-tuned launch settings.
+        kernel = _w8a8_block_fp8_matmul
+        hopper_tuned = False
+        config = {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": block_k,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
 
     split_k = config.get("SPLIT_K", 1) if hopper_tuned else 1
     if split_k > 1:
