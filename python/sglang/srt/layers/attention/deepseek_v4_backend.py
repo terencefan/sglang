@@ -2429,6 +2429,25 @@ class DeepseekV4AttnBackend(
                     req_pool_indices=req_pool_indices,
                 )
             )
+        if (
+            "metax" in torch.__version__
+            and os.environ.get("SGLANG_METAX_PADDED_VERIFY_METADATA") == "1"
+            and not is_ragged
+            and out_cache_loc.shape[0] > num_q_tokens
+        ):
+            # TP alignment pads the live batch's cache locations. Reuse the
+            # existing prefill/ragged expansion's dummy-row semantics rather
+            # than treating padding as another accepted draft token.
+            seq_lens_casual, req_pool_indices_repeated = (
+                self._expand_prefill_casually_vectorized(
+                    num_tokens=num_q_tokens,
+                    seq_lens=seq_lens,
+                    extend_seq_lens=extend_seq_lens,
+                    extend_start_loc=torch.arange(bs, **self.cuda_int32_kwargs) * num_draft_tokens,
+                    req_pool_indices=req_pool_indices,
+                    padded_num_tokens=out_cache_loc.shape[0],
+                )
+            )
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,

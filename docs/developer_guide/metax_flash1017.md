@@ -188,3 +188,17 @@ pools. The deployment adapter follows the image's existing low-ratio host-cache
 page geometry, without allocating a host cache tier. That image-specific adapter
 is maintained in the deployment repository; this framework main already has
 low-ratio region assembly.
+
+## TP-padded verify metadata
+
+`SGLANG_METAX_PADDED_VERIFY_METADATA=1` makes uniform target-verify metadata
+follow the actual padded cache-location length on MACA. TP8 can pad a logical
+seven-token verify window to eight physical rows. The logical draft/verify
+window remains six/seven; the padding is not an additional accepted token.
+The adapter reuses the existing prefill/ragged causal expansion and its dummy
+row semantics. Other platforms and ragged verify keep their existing paths.
+
+A vendor-image GPU metadata probe covered batch sizes 1, 2, 3, 4, 8 and 16.
+Every valid causal-length/request row matched the unpadded reference, while
+padding matched the existing expansion kernel. Complete speculative generation
+and cache restoration still require integration testing.
