@@ -57,8 +57,9 @@ from the pointer test alone.
 ## Shared host tables on a dedicated tmpfs
 
 `SGLANG_ENGRAM_HOST_SHARED_DIRECTORY` optionally places the shared table backing
-on an operator-provided directory, using `O_TMPFILE`. The default remains memfd.
-The configured directory must support unnamed files and be accessible to the
+on an operator-provided directory, using a mode-0600 temporary file which is
+immediately unlinked. The default remains memfd.
+The configured directory must permit file creation and be accessible to the
 owner rank. Failure is fatal; it does not silently fall back to memfd.
 TP peers still open the same owner descriptor through `/proc`, preserving one
 shared physical table and the existing PID-namespace requirement.
