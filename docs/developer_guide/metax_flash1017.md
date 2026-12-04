@@ -172,3 +172,18 @@ include variable lengths, invalid indices, extra KV, sink terms and a larger
 returned `4` for `2+2` with a normal stop. Longer generation is still under
 validation. These are backport results, not hardware execution of this branch,
 and do not establish throughput or checkpoint-1 joint acceptance.
+
+## Experimental native paged decode radix admission
+
+`SGLANG_METAX_DSV4_DECODE_RADIX=1` admits the dedicated MACA native paged
+DeepSeek-V4 pool for decode prefix caching. The default, non-MACA devices,
+other pool types, L2/SWA and other compressed model restrictions remain active.
+This is admission only: it does not prove prefix transfer, indexer state or L3
+restore correctness. Those require the P/D and cache-flush integration gates.
+
+The vendor-image deployment additionally needs ratio-1/2 DirectLinker device
+region assembly. Its previous assembler unconditionally accessed absent C4/C128
+pools. The deployment adapter follows the image's existing low-ratio host-cache
+page geometry, without allocating a host cache tier. That image-specific adapter
+is maintained in the deployment repository; this framework main already has
+low-ratio region assembly.

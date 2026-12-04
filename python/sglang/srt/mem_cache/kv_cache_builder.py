@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import os
+
+import torch
 
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.runtime_context import get_exec
@@ -350,9 +353,14 @@ def validate_decode_radix_cache(
     # DeepSeek-V4 qualifies only on the unified KV layout (bf16 or fp8 rows): its
     # SWA ring and c128 state are request-scoped and always transferred whole, so
     # the tree shares only the compressed full-attention pages.
-    if getattr(model_config, "is_compressed_kv_arch", False) and not getattr(
-        token_to_kv_pool, "_unified_kv", False
-    ):
+    maca_native_paged = (
+        "metax" in torch.__version__
+        and os.environ.get("SGLANG_METAX_DSV4_DECODE_RADIX") == "1"
+        and isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+    )
+    if (getattr(model_config, "is_compressed_kv_arch", False)
+            and not getattr(token_to_kv_pool, "_unified_kv", False)
+            and not maca_native_paged):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache with DeepSeek-V4 "
             "requires the unified KV layout "
