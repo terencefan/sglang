@@ -202,3 +202,11 @@ A vendor-image GPU metadata probe covered batch sizes 1, 2, 3, 4, 8 and 16.
 Every valid causal-length/request row matched the unpadded reference, while
 padding matched the existing expansion kernel. Complete speculative generation
 and cache restoration still require integration testing.
+
+The same opt-in limits uniform Engram target-verify hashing to the logical
+`batch_size * verify_window` rows, while retaining the physical padded output
+shape. The existing kernel's `num_real` mask supplies PAD hashes for the tail
+and verify does not commit history. Six vendor-image GPU cases (batch 1/2/3/4/8/16)
+matched CPU hashes exactly, preserved every valid hash and left history unchanged.
+This fixes a second equal-block assertion encountered after attention metadata
+padding was corrected; full-model speculative acceptance remains pending.

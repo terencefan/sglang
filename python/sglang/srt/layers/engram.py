@@ -417,7 +417,13 @@ class EngramHasher(nn.Module):
             layout = forward_batch.ragged_verify_layout
             if layout is None:
                 block = int(forward_batch.spec_info.draft_token_num)
-                assert num_tokens == bs * block, (
+                num_real = bs * block
+                allow_padded_verify = (
+                    _is_maca
+                    and os.environ.get("SGLANG_METAX_PADDED_VERIFY_METADATA") == "1"
+                    and num_tokens >= num_real
+                )
+                assert num_tokens == num_real or allow_padded_verify, (
                     "engram target-verify expects one equal block per request, got "
                     f"{num_tokens} tokens for {bs} requests of {block}"
                 )
