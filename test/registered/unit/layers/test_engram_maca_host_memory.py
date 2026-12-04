@@ -1,0 +1,127 @@
+"""CPU checks of MACA pointer translation and its ctypes ABI."""
+
+import ast
+import ctypes
+import functools
+import importlib.util
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+# Keep this small ABI regression runnable without importing GPU-only modules.
+SOURCE = (
+    Path(__file__).resolve().parents[4]
+    / "python/sglang/srt/layers/engram_host_memory.py"
+)
+spec = importlib.util.spec_from_file_location("engram_host_memory", SOURCE)
+host_memory = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(host_memory)
+
+
+class TestMacaHostMemory(unittest.TestCase):
+    def setUp(self):
+        host_memory._maca_runtime.cache_clear()
+
+    def tearDown(self):
+        host_memory._maca_runtime.cache_clear()
+
+    def runtime(self, pointer, error=0):
+        lib = Mock()
+
+        def translate(out, host, flags):
+            self.assertEqual(host, 4096)
+            self.assertEqual(flags, 0)
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = pointer
+            return error
+
+        lib.mcHostGetDevicePointer = Mock(side_effect=translate)
+        return lib
+
+    def test_uses_translated_address_and_maca_abi(self):
+        lib = self.runtime(8192)
+        with patch.object(host_memory.ctypes, "CDLL", return_value=lib) as load:
+            self.assertEqual(host_memory.maca_registered_device_ptr(4096), 8192)
+            self.assertEqual(host_memory.maca_registered_device_ptr(4096), 8192)
+            load.assert_called_once_with("libmcruntime.so")
+        self.assertEqual(lib.mcHostGetDevicePointer.restype, ctypes.c_int)
+        self.assertEqual(
+            lib.mcHostGetDevicePointer.argtypes,
+            [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint],
+        )
+
+    def test_rejects_runtime_error_and_null_device_address(self):
+        for pointer, error in [(8192, 1), (None, 0)]:
+            with self.subTest(pointer=pointer, error=error):
+                host_memory._maca_runtime.cache_clear()
+                with (
+                    patch.object(
+                        host_memory.ctypes,
+                        "CDLL",
+                        return_value=self.runtime(pointer, error),
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError, "mcHostGetDevicePointer failed"
+                    ),
+                ):
+                    host_memory.maca_registered_device_ptr(4096)
+
+    def test_does_not_hide_missing_runtime(self):
+        with (
+            patch.object(
+                host_memory.ctypes, "CDLL", side_effect=OSError("missing MACA")
+            ),
+            self.assertRaisesRegex(OSError, "missing MACA"),
+        ):
+            host_memory.maca_registered_device_ptr(4096)
+
+
+class TestEngramHostPointerDispatch(unittest.TestCase):
+    def load(self, maca=False, hip=False):
+        source = SOURCE.with_name("engram.py")
+        tree = ast.parse(source.read_text())
+        functions = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name in {"_registered_device_ptr", "_sorted_host_reads"}
+        ]
+        namespace = {
+            "_is_maca": maca,
+            "_is_hip": hip,
+            "ctypes": ctypes,
+            "functools": functools,
+            "maca_registered_device_ptr": Mock(return_value=8192),
+        }
+        exec(
+            compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"),
+            namespace,
+        )
+        return namespace
+
+    def test_cuda_preserves_uva_address(self):
+        namespace = self.load()
+        self.assertEqual(namespace["_registered_device_ptr"](4096), 4096)
+        namespace["maca_registered_device_ptr"].assert_not_called()
+
+    def test_maca_dispatches_to_runtime_translation(self):
+        namespace = self.load(maca=True)
+        self.assertEqual(namespace["_registered_device_ptr"](4096), 8192)
+        namespace["maca_registered_device_ptr"].assert_called_once_with(4096)
+        self.assertFalse(namespace["_sorted_host_reads"](0))
+
+    def test_hip_retains_its_runtime_translation(self):
+        namespace = self.load(hip=True)
+        runtime = Mock()
+
+        def translate(out, host, flags):
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = 12288
+            return 0
+
+        runtime.hipHostGetDevicePointer.side_effect = translate
+        namespace["_hip_runtime"] = Mock(return_value=runtime)
+        self.assertEqual(namespace["_registered_device_ptr"](4096), 12288)
+        namespace["maca_registered_device_ptr"].assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

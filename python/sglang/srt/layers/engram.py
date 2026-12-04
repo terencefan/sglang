@@ -22,8 +22,6 @@ from typing import Optional
 import msgspec
 import numpy as np
 import torch
-from torch import nn
-
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
 from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
 from sglang.kernels.ops.embeddings.engram_gather import (
@@ -66,6 +64,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_gatherv_active,
     world_dp_gather_enabled,
 )
+from sglang.srt.layers.engram_host_memory import maca_registered_device_ptr
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
@@ -88,6 +87,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
+from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +95,8 @@ logger = logging.getLogger(__name__)
 _MILLER_RABIN_WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 
 _is_hip = is_hip()
+# MetaX PyTorch retains the torch.cuda API but uses the MACA runtime.
+_is_maca = "metax" in torch.__version__
 
 
 def _cuda_kernels(t: torch.Tensor) -> bool:
@@ -712,7 +714,7 @@ def _sorted_host_reads(device: int) -> bool:
     NVLink-C2C) the GPU maps pinned host memory in its own page tables, and
     random rows of a table far larger than its translation reach miss on nearly
     every row; with ATS the host page tables serve the reads and order costs."""
-    if _is_hip:
+    if _is_hip or _is_maca:
         return False
     from cuda.bindings import driver
 
@@ -724,8 +726,10 @@ def _sorted_host_reads(device: int) -> bool:
 def _registered_device_ptr(host_ptr: int) -> int:
     """
     Address kernels must use for registered host memory.
-    UVA makes it the host address on CUDA; HIP may map it elsewhere.
+    UVA makes it the host address on CUDA; HIP and MACA may map it elsewhere.
     """
+    if _is_maca:
+        return maca_registered_device_ptr(host_ptr)
     if not _is_hip:
         return host_ptr
     device_ptr = ctypes.c_void_p()
@@ -906,7 +910,6 @@ class _PeerShards:
         if self.ready:
             return
         import torch.distributed as dist
-
         from sglang.srt.utils.cuda_vmm_utils import (
             exchange_shareable_handles,
             import_and_map_alloc,
