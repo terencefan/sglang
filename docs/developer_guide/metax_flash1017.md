@@ -153,3 +153,22 @@ Full model warmup and generation remain under test. The portable branch check is
 ```bash
 MACA_LAUNCH_BLOCKING=1 python3 test/manual/layers/verify_maca_deepep_combine.py
 ```
+
+## Experimental FP8 KV selected-row decode
+
+`SGLANG_METAX_FP8_KV_BF16_WORKSPACE=1` opts MACA FP8 KV decode into a
+selected-row BF16 workspace. It preserves paged quantized storage and only
+expands the sparse candidates for the current query. It does not allocate a
+persistent second KV pool. Supported byte layouts are V4, V41 and V41_FP4.
+The path uses the installed BF16 FlashMLA sparse attention implementation,
+with at most 64 query heads and head dimension 512. Invalid candidates are
+masked before gathering, and empty candidate rows return zero output.
+
+On the vendor-image backport, sixteen GPU cases compared the reader against
+independent CPU byte decoding and attention against FP32 references. Cases
+include variable lengths, invalid indices, extra KV, sink terms and a larger
+16-query/4096-main-candidate workload. Maximum absolute attention error was
+0.01031 under the test tolerance. A full-model short request subsequently
+returned `4` for `2+2` with a normal stop. Longer generation is still under
+validation. These are backport results, not hardware execution of this branch,
+and do not establish throughput or checkpoint-1 joint acceptance.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import functools
 import logging
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import (
@@ -4578,7 +4579,28 @@ class DeepseekV4AttnBackend(
                     extra_topk_lengths,
                 )
 
-            if get_platform().is_sm120:
+            if (
+                "metax" in torch.__version__
+                and os.environ.get("SGLANG_METAX_FP8_KV_BF16_WORKSPACE") == "1"
+                and token_to_kv_pool.dtype is torch.float8_e4m3fn
+            ):
+                from sglang.kernels.ops.attention.dsv4.maca_fp8_sparse_decode import (
+                    decode as maca_selected_decode,
+                )
+
+                o = maca_selected_decode(
+                    q=q,
+                    k_cache=swa_k_cache,
+                    indices=swa_page_indices,
+                    topk_length=swa_topk_lengths,
+                    attn_sink=attn_sink,
+                    head_dim_v=self.head_dim_v,
+                    softmax_scale=self.softmax_scale,
+                    extra_k_cache=extra_k_cache,
+                    extra_indices=extra_indices,
+                    extra_topk_length=extra_topk_lengths,
+                )[0]
+            elif get_platform().is_sm120:
                 from sglang.kernels.ops.attention.flash_mla_sm120 import (
                     SM120_DECODE_MAX_TOKENS,
                     flash_mla_with_kvcache_sm120,
