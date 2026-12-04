@@ -53,3 +53,20 @@ Full model loading, speculative decoding, P/D KV transfer, L3 cache restore,
 and rollout acceptance remain pending. The PR stays draft until those results
 are recorded. No throughput, latency SLA, or complete MetaX support is claimed
 from the pointer test alone.
+
+## Shared host tables on a dedicated tmpfs
+
+`SGLANG_ENGRAM_HOST_SHARED_DIRECTORY` optionally places the shared table backing
+on an operator-provided directory, using `O_TMPFILE`. The default remains memfd.
+The configured directory must support unnamed files and be accessible to the
+owner rank. Failure is fatal; it does not silently fall back to memfd.
+TP peers still open the same owner descriptor through `/proc`, preserving one
+shared physical table and the existing PID-namespace requirement.
+
+On the tested Linux 5.15 host, an isolated mount namespace with a dedicated
+`tmpfs` mounted using `huge=always` produced fully huge-page-backed shared test
+mappings even though the host's global shmem policy was `never`. This does not
+require changing host-wide THP settings. An operator must provision that mount
+before launching the model and verify huge-page backing from `smaps`.
+The new CPU tests check descriptor sharing and explicit-directory failures;
+they do not prove huge pages, full-size MACA registration, or model acceptance.

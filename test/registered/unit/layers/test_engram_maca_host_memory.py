@@ -4,6 +4,8 @@ import ast
 import ctypes
 import functools
 import importlib.util
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -122,6 +124,38 @@ class TestEngramHostPointerDispatch(unittest.TestCase):
         namespace["_hip_runtime"] = Mock(return_value=runtime)
         self.assertEqual(namespace["_registered_device_ptr"](4096), 12288)
         namespace["maca_registered_device_ptr"].assert_not_called()
+
+
+class TestSharedHostBacking(unittest.TestCase):
+    def test_backing_is_shared_through_proc_fd(self):
+        for directory in (None, tempfile.gettempdir()):
+            with (
+                self.subTest(directory=directory),
+                patch.dict(os.environ, {}, clear=True),
+            ):
+                if directory:
+                    os.environ["SGLANG_ENGRAM_HOST_SHARED_DIRECTORY"] = directory
+                fd = host_memory.open_shared_host_fd("engram-test", 4096)
+                try:
+                    peer = os.open(f"/proc/{os.getpid()}/fd/{fd}", os.O_RDWR)
+                    try:
+                        os.pwrite(fd, b"shared", 0)
+                        self.assertEqual(os.pread(peer, 6, 0), b"shared")
+                        self.assertEqual(os.fstat(peer).st_size, 4096)
+                    finally:
+                        os.close(peer)
+                finally:
+                    os.close(fd)
+
+    def test_configured_missing_directory_does_not_fall_back(self):
+        with (
+            patch.dict(
+                os.environ,
+                {"SGLANG_ENGRAM_HOST_SHARED_DIRECTORY": "/missing/engram-backing"},
+            ),
+            self.assertRaises(FileNotFoundError),
+        ):
+            host_memory.open_shared_host_fd("engram-test", 4096)
 
 
 if __name__ == "__main__":

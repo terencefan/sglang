@@ -789,8 +789,9 @@ class _HostTable:
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
         owner = None
         if self.group.rank_in_group == 0:
-            fd = os.memfd_create(name, 0)
-            os.ftruncate(fd, nbytes)
+            from sglang.srt.layers.engram_host_memory import open_shared_host_fd
+
+            fd = open_shared_host_fd(name, nbytes)
             owner = (os.getpid(), fd)
         pid, owner_fd = self.group.broadcast_object(owner, src=0)
         if self.group.rank_in_group == 0:
