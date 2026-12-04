@@ -71,3 +71,29 @@ require changing host-wide THP settings. An operator must provision that mount
 before launching the model and verify huge-page backing from `smaps`.
 The new CPU tests check descriptor sharing and explicit-directory failures;
 they do not prove huge pages, full-size MACA registration, or model acceptance.
+
+## Experimental shared row registration
+
+For MACA CPU tables with per-node replication, setting
+`SGLANG_ENGRAM_HOST_REGISTER_SHARDS=1` keeps the single shared CPU backing while
+registering only each TP rank's weight and scale rows. It reuses the owned-row
+gather and TP all-reduce lookup path. This adds a collective compared with
+independent full-table reads, so latency and throughput require measurement.
+The opt-in mode rejects DP attention and context parallelism beyond one.
+Scheduler host-row staging is disabled for this mode because its pointers cover
+only the local shard. Existing behavior remains the default.
+
+The registration helper rounds ranges to pages, merges overlaps, preserves
+mapped-device offsets, and rolls back completed registrations on failure.
+The CPU checks cover these boundaries. The hardware check requires eight idle,
+allocated MACA GPUs:
+
+```bash
+MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_shared_host_shards.py
+```
+
+The hardware check uses one shared file and validates 2048 reconstructed
+integer-derived BF16 elements per rank after GPU gather and all-reduce.
+It does not validate full-size FP8 table contents or complete model generation.
+A vendor-image trial has completed full checkpoint loading with this approach;
+first-generation correctness and the full checkpoint-1 acceptance remain pending.

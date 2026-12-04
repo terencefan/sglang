@@ -739,6 +739,10 @@ def _registered_device_ptr(host_ptr: int) -> int:
     return device_ptr.value
 
 
+def _maca_shared_row_registration() -> bool:
+    return _is_maca and os.environ.get("SGLANG_ENGRAM_HOST_REGISTER_SHARDS") == "1"
+
+
 class _HostTable:
     """Host-memory backing for one engram table: one shard per rank, or with
     replication per_node one whole table shared by the TP group.
@@ -770,7 +774,7 @@ class _HostTable:
                 prot=mmap.PROT_READ | mmap.PROT_WRITE,
             )
         # Advisory before the first touch: pages are allocated huge at fault time.
-        self.mm.madvise(mmap.MADV_HUGEPAGE)
+        self.mm.madvise(getattr(mmap, "MADV_HUGEPAGE", 14))
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
         if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
@@ -779,11 +783,14 @@ class _HostTable:
             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if per_node:
             # Establish huge-page backing before the runtime pins shared pages.
-            if group.rank_in_group == 0:
+            if group.rank_in_group == 0 and not _maca_shared_row_registration():
                 np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
+        if per_node and _maca_shared_row_registration():
+            self.device_ptr = None
+            return
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
@@ -1389,9 +1396,31 @@ class EngramEmbedding(nn.Module):
         weight, scale = _table_views(self.host_table.bytes, n, dim, self.mxfp4)
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.scale = nn.Parameter(scale, requires_grad=False)
-        device_ptr = self.host_table.device_ptr
-        self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
-        self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
+        if per_node and _maca_shared_row_registration():
+            parallel = get_parallel()
+            if parallel.attn_dp_size != 1 or parallel.attn_cp_size != 1:
+                raise ValueError("Shared MACA row registration requires DP1 and CP1")
+            from sglang.srt.layers.engram_shard_registration import register_views
+
+            views = (
+                self.weight[self.row_start : self.row_start + self.rows],
+                self.scale[self.row_start : self.row_start + self.rows],
+            )
+            for tensor in views:
+                ctypes.memset(
+                    tensor.data_ptr(), 0, tensor.numel() * tensor.element_size()
+                )
+            if self.rows:
+                self._host_table_ptrs, self.host_table._registered_shards = register_views(views)
+            else:
+                self._host_table_ptrs = (0, 0)
+                self.host_table._registered_shards = []
+            self._host_table_sharded = True
+            self._sort_host_reads = False
+        else:
+            device_ptr = self.host_table.device_ptr
+            self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
+            self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
 
     @property
     def _shared(self) -> bool:
@@ -1451,6 +1480,8 @@ class EngramEmbedding(nn.Module):
             # Every shard is mapped here: read this rank's own tokens only, which
             # also covers the prefill CP and DP paths below without a collective.
             return self.peer.lookup(indices)
+        if getattr(self, "_host_table_sharded", False):
+            return self._lookup(indices)
         if self._shared:
             if indices.shape[0] == 0:
                 return self.new_rows(indices)

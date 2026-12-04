@@ -44,7 +44,17 @@ def open_shared_host_fd(name: str, nbytes: int) -> int:
             os.close(fd)
             raise
     else:
-        fd = os.memfd_create(name, 0)
+        create = getattr(os, "memfd_create", None)
+        if create is not None:
+            fd = create(name, 0)
+        else:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.memfd_create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+            libc.memfd_create.restype = ctypes.c_int
+            fd = libc.memfd_create(name.encode(), 0)
+            if fd < 0:
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
     try:
         os.ftruncate(fd, nbytes)
     except BaseException:

@@ -147,6 +147,19 @@ class TestSharedHostBacking(unittest.TestCase):
                 finally:
                     os.close(fd)
 
+    def test_memfd_fallback_when_python_does_not_expose_it(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(host_memory.os, "memfd_create", None),
+        ):
+            fd = host_memory.open_shared_host_fd("engram-fallback", 8192)
+            try:
+                self.assertEqual(os.fstat(fd).st_size, 8192)
+                os.pwrite(fd, b"fallback", 0)
+                self.assertEqual(os.pread(fd, 8, 0), b"fallback")
+            finally:
+                os.close(fd)
+
     def test_configured_missing_directory_does_not_fall_back(self):
         with (
             patch.dict(
