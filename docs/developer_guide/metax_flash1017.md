@@ -210,3 +210,49 @@ and verify does not commit history. Six vendor-image GPU cases (batch 1/2/3/4/8/
 matched CPU hashes exactly, preserved every valid hash and left history unchanged.
 This fixes a second equal-block assertion encountered after attention metadata
 padding was corrected; full-model speculative acceptance remains pending.
+
+
+## Low-ratio verify source rows
+
+The same MACA verify-padding opt-in now keeps ratio-1/2 compressor writes limited
+to the logical `batch_size * verify_window` tokens. The indexer retains physical
+TP-padded rows and maps their tail to the final live request, matching attention
+metadata. Uniform verify is covered; ragged verify, other devices and the default
+path retain their existing behavior.
+
+The following probe loaded the actual branch method, request-row helper and
+field-wise slice helper with AST, then used real C550 GPU tensors while capturing
+the compressor/indexer consumers. Batch sizes 1/2/3/4/8/16 passed exact routing
+checks. This does not execute those consumers' GEMMs or the full branch model.
+The full module also passed undefined-name checks and syntax compilation.
+
+```bash
+python3 test/manual/layers/verify_maca_low_ratio_verify_padding.py
+```
+
+## Vendor-image integration evidence
+
+A separately versioned vendor-image backport completed real P/D short and
+thinking/max requests with DSPARK gamma6/verify7. Thinking and content fields
+were separated correctly. Explicit RDMA host transport plus peermem avoided the
+MACA IPC mixed GPU/CPU registration failure; independent cross-node GPU data
+checksums and real model KV transfer both passed. These settings are specific
+to the tested Mooncake build. Registration failures must not be silently ignored.
+
+Without an L2 pool, that image needed a Decode admission restore hook: load the
+DirectLinker hit, wait for the native per-layer TP broadcast and GPU completion,
+and rematch a fully resident prefix before promising its length to Prefill. This
+is an image-specific deployment patch, not an implementation ported to this main
+branch's request-owned cache API.
+
+A Decode-output test used a 768-token prompt and 384 generated tokens. With
+256-token pages, a 64-token suffix capped later matches at 1024 tokens, including
+Decode-produced KV. After both L1 caches were flushed, restored, resident-repeat
+and restored-repeat requests matched all 64 continuation tokens exactly at the
+same hit length. Cold versus partial-prefill numerical differences were tracked
+separately: GEMM row-count changes can affect low-precision results, and an
+accepted cache-salt field did not actually isolate the tested router's cache.
+
+The full concurrent DeepSWE rollout, Store eviction and bounded recovery gates
+remain pending. Vendor backport outcomes do not establish end-to-end hardware
+validation of this fork branch, native low-precision throughput or a latency SLA.
