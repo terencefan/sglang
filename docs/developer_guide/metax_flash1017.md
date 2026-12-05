@@ -161,17 +161,26 @@ PYTHONPATH=python MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_sel
 ```
 
 `SGLANG_METAX_SELECTED_FIXED_ORDER_MM=1` optionally replaces `torch.mm` inside
-this selected-expert path with fixed16x64x32 BF16 tiles, FP32 accumulation and
-no split-K atomics. It defaults off and does not select the expert backend by
+this selected-expert path with fixed16x64x32 BF16 tiles below128 rows and
+16x128x32 tiles for larger segments, FP32 accumulation and no split-K atomics. It defaults off and does not select the expert backend by
 itself. Actual-operand tests can expose small row-permutation differences even
 when same-layout `torch.mm` repetition and synthetic fixtures pass. This is a
 numerical candidate, not an end-to-end determinism or throughput guarantee.
 
 The fixed-order helper source passed80 signed packed-weight/layout cases against
-CPU FP64, plus five complete strided GEMMs with masked M/N tails, a conservative
+CPU FP64, plus eight complete strided GEMMs with masked M/N tails, the127/128
+row threshold, a conservative
 FP32 forward-error bound, repeat equality and row-reversal equality. Existing
 uint8/int8 helper evidence above covers the original default path. Reproduce the
 fixed-order checks separately:
+
+The wider tile's exact helper source also passed64 alternating baseline/candidate
+cases across eight diagnostic GPUs, using captured128-token inputs and all48
+local experts per rank. Routing, expert outputs, canonical pre-combine values
+and final BF16 outputs matched the first narrow-tile result. These are paired
+comparisons, not an independent full-model oracle: differences from the original
+capture remain (maximum normalized RMS about0.0275). The tile change is not yet
+validated in a complete serving model or cache-recovery workload.
 
 ```bash
 PYTHONPATH=python MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_selected_expert.py \
