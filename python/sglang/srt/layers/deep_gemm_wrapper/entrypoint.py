@@ -12,6 +12,7 @@ from sglang.srt.layers.deep_gemm_wrapper.configurer import (  # noqa: F401
     DEEPGEMM_SCALE_UE8M0,
     ENABLE_JIT_DEEPGEMM,
 )
+from sglang.srt.layers.maca_precision import selected_expert_fp32_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +138,16 @@ def grouped_gemm_nt_f8f8bf16_contig(
     recipe_a: Optional[Tuple[int, int]] = None,
     recipe_b: Optional[Tuple[int, int]] = None,
 ):
+    if (
+        selected_expert_fp32_enabled()
+        and rhs[0].dtype in (torch.uint8, torch.int8)
+        and recipe_b == (1, 32)
+    ):
+        from sglang.kernels.ops.gemm.maca_selected_expert import grouped_gemm
+
+        return grouped_gemm(
+            lhs, rhs, out, m_indices, recipe_a=recipe_a, recipe_b=recipe_b
+        )
     m, k = lhs[0].shape
     num_groups, n, _ = rhs[0].shape
     kernel_type = compile_utils.DeepGemmKernelType.GROUPED_GEMM_NT_F8F8BF16_CONTIG
