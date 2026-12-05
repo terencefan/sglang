@@ -273,20 +273,26 @@ this fork branch, native low-precision throughput or a latency SLA.
 
 ## Verification-weighted acceptance telemetry
 
-`sglang:spec_committed_tokens_total` counts tokens committed during speculative
-verification, including bonus tokens. `sglang:spec_request_verifications_total`
-counts request-verification rounds, so a forward with batch size N adds N rather
-than one. Both update from the existing CPU-side acceptance bookkeeping while
-scheduler metrics are enabled. They include active requests and do not wait for
-request completion or average per-log-window acceptance gauges.
+`sglang:spec_committed_tokens_total` and `sglang:spec_request_verifications_total`
+share the KV-settlement event population. Count the retained run after grammar
+truncation, including bonus tokens, before EOS/output-limit emission trimming.
+Exclude retired rows and keep zero-token grammar settlements in the denominator.
+Update from already-CPU acceptance lists once per settled batch, with only the
+attention TP/CP reporting leader recording each attention-DP shard.
+
+`sglang:spec_accept_length_occurrences_total{accepted_length="N"}` counts those
+same integer lengths. Export zero baselines and use the actual verification
+width to cover adaptive batches. It is a distribution of occurrences, not
+cumulative histogram buckets. Existing per-log gauges remain diagnostic.
 
 For a fixed DP1 worker, select one TP reporting rank and compute
 `rate(spec_committed_tokens_total[15m]) / rate(spec_request_verifications_total[15m])`.
 A multi-worker aggregation must deduplicate TP reports before summing counters.
 A zero denominator remains missing rather than a fabricated zero acceptance.
 
-Two CPU-only tests exercise the actual fork methods through AST extraction,
-including unequal batch sizes, disabled metrics and invalid count windows:
+Four CPU tests execute the actual fork methods, including unequal populations,
+retired rows, grammar truncation, zero-length settlements, invalid widths and
+non-reporting ranks. No GPU synchronization is added by the counters.
 
 ```bash
 python3 test/registered/unit/observability/test_spec_verification_counters.py
