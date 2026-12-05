@@ -270,3 +270,31 @@ not full-context or concurrent rollout acceptance.
 The full concurrent DeepSWE rollout and bounded recovery gates remain pending.
 Vendor backport outcomes do not establish end-to-end hardware validation of
 this fork branch, native low-precision throughput or a latency SLA.
+
+## Verification-weighted acceptance telemetry
+
+`sglang:spec_committed_tokens_total` counts tokens committed during speculative
+verification, including bonus tokens. `sglang:spec_request_verifications_total`
+counts request-verification rounds, so a forward with batch size N adds N rather
+than one. Both update from the existing CPU-side acceptance bookkeeping while
+scheduler metrics are enabled. They include active requests and do not wait for
+request completion or average per-log-window acceptance gauges.
+
+For a fixed DP1 worker, select one TP reporting rank and compute
+`rate(spec_committed_tokens_total[15m]) / rate(spec_request_verifications_total[15m])`.
+A multi-worker aggregation must deduplicate TP reports before summing counters.
+A zero denominator remains missing rather than a fabricated zero acceptance.
+
+Two CPU-only tests exercise the actual fork methods through AST extraction,
+including unequal batch sizes, disabled metrics and invalid count windows:
+
+```bash
+python3 test/registered/unit/observability/test_spec_verification_counters.py
+```
+
+A separate admitted-vendor backport also prepares nonstreaming first-token
+scheduler timestamps and a request-level TPOT histogram. Its transformed methods
+passed CPU fixtures with real Prometheus counters/histograms, timestamp rebasing,
+missing/out-of-range timestamps and single-token exclusions. That patch has not
+been activated in the ongoing vendor-model acceptance run; its historical
+nonstreaming first-output-batch timestamps must not be treated as reliable TTFT.
