@@ -4,9 +4,63 @@ Persistent weights remain FP4. One expert's dense BF16 weight is temporary.
 This deliberately synchronizes CPU routing metadata and does not support graphs.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _mm(
+    A,
+    B,
+    C,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    A0: tl.constexpr,
+    A1: tl.constexpr,
+    B0: tl.constexpr,
+    B1: tl.constexpr,
+    BM: tl.constexpr = 16,
+    BN: tl.constexpr = 64,
+    BK: tl.constexpr = 32,
+):
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for start in range(tl.cdiv(K, BK)):
+        k = start * BK + kk
+        av = tl.load(
+            A + m[:, None] * A0 + k[None, :] * A1,
+            (m[:, None] < M) & (k[None, :] < K),
+            0,
+        )
+        bv = tl.load(
+            B + k[:, None] * B0 + n[None, :] * B1,
+            (k[:, None] < K) & (n[None, :] < N),
+            0,
+        )
+        acc = tl.dot(av, bv, acc, input_precision="ieee")
+    tl.store(C + m[:, None] * N + n[None, :], acc, (m[:, None] < M) & (n[None, :] < N))
+
+
+def fixed_order_mm(a, b, **kwargs):
+    assert kwargs == {"out_dtype": torch.float32}
+    assert (
+        a.ndim == b.ndim == 2
+        and a.dtype == b.dtype == torch.bfloat16
+        and a.shape[1] == b.shape[0]
+    )
+    m, k = a.shape
+    n = b.shape[1]
+    out = torch.empty((m, n), device=a.device, dtype=torch.float32)
+    _mm[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
+        a, b, out, m, n, k, *a.stride(), *b.stride(), num_warps=4
+    )
+    return out
 
 
 @triton.jit
@@ -171,5 +225,10 @@ def grouped_gemm(lhs, rhs, out, indices, *, recipe_a=None, recipe_b=None):
             sb.dtype == torch.uint8,
             1024,
         )
-        accumulated = torch.mm(ad[lo:hi], workspace.T, out_dtype=torch.float32)
+        gemm = (
+            fixed_order_mm
+            if os.environ.get("SGLANG_METAX_SELECTED_FIXED_ORDER_MM") == "1"
+            else torch.mm
+        )
+        accumulated = gemm(ad[lo:hi], workspace.T, out_dtype=torch.float32)
         out[lo:hi].copy_(accumulated)

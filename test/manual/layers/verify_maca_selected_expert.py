@@ -4,18 +4,22 @@ import argparse
 import hashlib
 import inspect
 import json
+import os
 import time
 from pathlib import Path
 
 import torch
-from sglang.kernels.ops.gemm.maca_selected_expert import grouped_gemm
+from sglang.kernels.ops.gemm.maca_selected_expert import fixed_order_mm, grouped_gemm
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
     "--output", type=Path, default=Path("maca-selected-expert-scales.json")
 )
 parser.add_argument("--signed-weights", action="store_true")
+parser.add_argument("--fixed-order-mm", action="store_true")
 args = parser.parse_args()
+if args.fixed_order_mm:
+    os.environ["SGLANG_METAX_SELECTED_FIXED_ORDER_MM"] = "1"
 torch.set_num_threads(2)
 torch.cuda.set_device(0)
 torch.manual_seed(1017)
@@ -172,11 +176,43 @@ for n, k in [(128, 128), (256, 512)]:
                     print(json.dumps(row), flush=True)
                     assert passed, row
                     del a, a_full, b, sb, out, backing, sa
+fixed_mm_cases = []
+if args.fixed_order_mm:
+    for m in (1, 7, 16, 31, 128):
+        k, n = 96, 80
+        a = torch.randn((m, k + 4), device="cuda", dtype=torch.bfloat16)[:, :k]
+        b = torch.randn((k, n + 3), device="cuda", dtype=torch.bfloat16)[:, :n]
+        out = fixed_order_mm(a, b, out_dtype=torch.float32)
+        repeated = fixed_order_mm(a, b, out_dtype=torch.float32)
+        permuted = fixed_order_mm(a.flip(0), b, out_dtype=torch.float32).flip(0)
+        ac, bc = a.cpu().double(), b.cpu().double()
+        reference = ac @ bc
+        error = (out.cpu().double() - reference).abs()
+        bound = (k * 2**-24 / (1 - k * 2**-24)) * (ac.abs() @ bc.abs())
+        assert torch.isfinite(out).all() and (error <= bound + 1e-30).all()
+        assert torch.equal(out, repeated) and torch.equal(out, permuted)
+        fixed_mm_cases.append(
+            {
+                "m": m,
+                "k": k,
+                "n": n,
+                "strided_inputs": True,
+                "masked_tail": True,
+                "oracle_cells": reference.numel(),
+                "max_abs_error": float(error.max()),
+                "repeat_equal": True,
+                "row_reverse_equal": True,
+                "within_gamma_k_bound": True,
+            }
+        )
+
 args.output.write_text(
     json.dumps(
         {
             "at": time.time(),
             "passed": True,
+            "fixed_order_mm": args.fixed_order_mm,
+            "fixed_mm_cases": fixed_mm_cases,
             "source_sha256": hashlib.sha256(
                 Path(inspect.getsourcefile(grouped_gemm)).read_bytes()
             ).hexdigest(),
