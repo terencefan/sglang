@@ -1,6 +1,8 @@
 """Experimental C550 selected-expert staging with FP32 GEMM outputs.
 
-Persistent weights remain FP4. One expert's dense BF16 weight is temporary.
+Persistent weights remain FP4. The default stages one temporary BF16 expert.
+SGLANG_METAX_BATCHED_SELECTED_EXPERTS=1 opts into bounded four-expert staging
+when at least four experts are selected; it requires fixed-order GEMM.
 This deliberately synchronizes CPU routing metadata and does not support graphs.
 """
 
@@ -153,6 +155,99 @@ def _selected_expert_segments(rows, groups):
     return [(expert, *segments[expert]) for expert in sorted(segments)]
 
 
+@triton.jit
+def _batch_weight(
+    B,
+    S,
+    W,
+    D,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    B0: tl.constexpr,
+    B1: tl.constexpr,
+    B2: tl.constexpr,
+    S0: tl.constexpr,
+    S1: tl.constexpr,
+    S2: tl.constexpr,
+    UE8: tl.constexpr,
+    T: tl.constexpr,
+):
+    slot = tl.program_id(1)
+    expert = tl.load(D + slot * 3)
+    x = tl.program_id(0) * T + tl.arange(0, T)
+    n = x // K
+    k = x % K
+    mask = x < N * K
+    packed = tl.load(B + expert * B0 + n * B1 + (k // 2) * B2, mask, 0).to(tl.uint8)
+    nibble = (packed >> ((k % 2) * 4)) & 15
+    exp = (nibble >> 1) & 3
+    mantissa = nibble & 1
+    magnitude = tl.where(
+        exp == 0,
+        mantissa.to(tl.float32) * 0.5,
+        (1.0 + mantissa.to(tl.float32) * 0.5) * tl.exp2(exp.to(tl.float32) - 1.0),
+    )
+    v = tl.where((nibble & 8) != 0, -magnitude, magnitude)
+    raw = tl.load(S + expert * S0 + n * S1 + (k // 32) * S2, mask, 0).to(tl.float32)
+    scale = tl.exp2(raw - 127.0) if UE8 else raw
+    tl.store(W + slot * N * K + x, v * scale, mask)
+
+
+@triton.jit
+def _batch_mm(
+    A,
+    W,
+    C,
+    D,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    A0: tl.constexpr,
+    A1: tl.constexpr,
+    C0: tl.constexpr,
+    C1: tl.constexpr,
+    BN: tl.constexpr,
+    BM: tl.constexpr = 16,
+    BK: tl.constexpr = 32,
+):
+    slot = tl.program_id(2)
+    lo = tl.load(D + slot * 3 + 1)
+    hi = tl.load(D + slot * 3 + 2)
+    local = tl.program_id(0) * BM + tl.arange(0, BM)
+    m = lo + local
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for start in range(tl.cdiv(K, BK)):
+        k = start * BK + kk
+        av = tl.load(
+            A + m[:, None] * A0 + k[None, :] * A1,
+            (m[:, None] < hi) & (k[None, :] < K),
+            0,
+        )
+        bv = tl.load(
+            W + slot * N * K + n[None, :] * K + k[:, None],
+            (k[:, None] < K) & (n[None, :] < N),
+            0,
+        )
+        acc = tl.dot(av, bv, acc, input_precision="ieee")
+    tl.store(
+        C + m[:, None] * C0 + n[None, :] * C1, acc, (m[:, None] < hi) & (n[None, :] < N)
+    )
+
+
+def expert_batches(segments, n, k, max_bytes=256 * (1 << 20), max_experts=4):
+    # CPU descriptors only. Keep the admitted BN selection for every segment.
+    if n <= 0 or k <= 0 or max_bytes < 2 * n * k or max_experts < 1:
+        raise ValueError("Invalid bounded workspace geometry")
+    limit = min(max_experts, max_bytes // (2 * n * k))
+    batches = []
+    for bn in (64, 128):
+        matching = [s for s in segments if (128 if s[2] - s[1] >= 128 else 64) == bn]
+        for start in range(0, len(matching), limit):
+            batches.append((bn, matching[start : start + limit]))
+    return batches
+
+
 def grouped_gemm(lhs, rhs, out, indices, *, recipe_a=None, recipe_b=None):
     if recipe_a not in (None, (1, 32), (1, 128)) or recipe_b not in (None, (1, 32)):
         raise ValueError("Unsupported scale recipe")
@@ -225,6 +320,50 @@ def grouped_gemm(lhs, rhs, out, indices, *, recipe_a=None, recipe_b=None):
             group,
             1024,
         )
+    if (
+        os.environ.get("SGLANG_METAX_BATCHED_SELECTED_EXPERTS") == "1"
+        and len(segments) >= 4
+    ):
+        if os.environ.get("SGLANG_METAX_SELECTED_FIXED_ORDER_MM") != "1":
+            raise RuntimeError("Batched staging requires fixed-order MM")
+        batches = expert_batches(segments, n, k)
+        slots = max(len(batch) for _, batch in batches)
+        workspace = torch.empty((slots, n, k), device=a.device, dtype=torch.bfloat16)
+        descriptors = torch.tensor(
+            [segment for _, batch in batches for segment in batch],
+            dtype=torch.int32,
+            device=a.device,
+        )
+        cursor = 0
+        for bn, batch in batches:
+            descriptor = descriptors[cursor : cursor + len(batch)]
+            cursor += len(batch)
+            _batch_weight[(triton.cdiv(n * k, 1024), len(batch))](
+                b,
+                sb,
+                workspace,
+                descriptor,
+                n,
+                k,
+                *b.stride(),
+                *sb.stride(),
+                sb.dtype == torch.uint8,
+                1024,
+            )
+            rows = max(hi - lo for _, lo, hi in batch)
+            _batch_mm[(triton.cdiv(rows, 16), triton.cdiv(n, bn), len(batch))](
+                ad,
+                workspace,
+                out,
+                descriptor,
+                n,
+                k,
+                *ad.stride(),
+                *out.stride(),
+                BN=bn,
+                num_warps=4,
+            )
+        return
     workspace = torch.empty((n, k), device=a.device, dtype=torch.bfloat16)
     for expert, lo, hi in segments:
         _weight[(triton.cdiv(n * k, 1024),)](

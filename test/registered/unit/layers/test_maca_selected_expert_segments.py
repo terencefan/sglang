@@ -24,6 +24,15 @@ exec(  # noqa: S102
     compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), scope
 )
 segments = scope["_selected_expert_segments"]
+node = next(
+    n
+    for n in tree.body
+    if isinstance(n, ast.FunctionDef) and n.name == "expert_batches"
+)
+exec(  # noqa: S102
+    compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), "exec"), scope
+)
+batches = scope["expert_batches"]
 
 
 def reference(rows, groups):
@@ -61,6 +70,36 @@ class SelectedExpertSegmentsTest(unittest.TestCase):
             segments([0, -1, 0], 2)
         with self.assertRaisesRegex(ValueError, "outside"):
             segments([2], 2)
+
+
+class ExpertBatchBoundsTest(unittest.TestCase):
+    def test_mixed_tile_sizes_keep_every_segment_once(self):
+        source = [(0, 0, 7), (1, 128, 256), (2, 256, 300), (3, 384, 512), (4, 512, 640)]
+        result = batches(source, 4608, 5120)
+        self.assertEqual(
+            sorted(segment for _, group in result for segment in group), source
+        )
+        for bn, group in result:
+            self.assertLessEqual(len(group), 4)
+            self.assertLessEqual(len(group) * 4608 * 5120 * 2, 256 * (1 << 20))
+            self.assertTrue(
+                all(bn == (128 if hi - lo >= 128 else 64) for _, lo, hi in group)
+            )
+
+    def test_byte_cap_limits_the_batch_and_preserves_tail(self):
+        source = [(i, i * 128, i * 128 + 7) for i in range(5)]
+        self.assertEqual(
+            [len(group) for _, group in batches(source, 16, 32, max_bytes=2048)],
+            [2, 2, 1],
+        )
+        self.assertEqual(batches([], 16, 32), [])
+
+    def test_invalid_capacity_does_not_allocate_an_unbounded_workspace(self):
+        for n, k, cap in [(0, 32, 4096), (16, 0, 4096), (16, 32, 1023)]:
+            with self.assertRaises(ValueError):
+                batches([(0, 0, 7)], n, k, max_bytes=cap)
+        with self.assertRaises(ValueError):
+            batches([(0, 0, 7)], 16, 32, max_experts=0)
 
 
 if __name__ == "__main__":
