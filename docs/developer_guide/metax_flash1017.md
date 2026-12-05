@@ -160,6 +160,31 @@ PYTHONPATH=python MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_sel
   --signed-weights --output /path/to/results-int8.json
 ```
 
+`SGLANG_METAX_SELECTED_FIXED_ORDER_MM=1` optionally replaces `torch.mm` inside
+this selected-expert path with fixed16x64x32 BF16 tiles, FP32 accumulation and
+no split-K atomics. It defaults off and does not select the expert backend by
+itself. Actual-operand tests can expose small row-permutation differences even
+when same-layout `torch.mm` repetition and synthetic fixtures pass. This is a
+numerical candidate, not an end-to-end determinism or throughput guarantee.
+
+The fixed-order helper source passed80 signed packed-weight/layout cases against
+CPU FP64, plus five complete strided GEMMs with masked M/N tails, a conservative
+FP32 forward-error bound, repeat equality and row-reversal equality. Existing
+uint8/int8 helper evidence above covers the original default path. Reproduce the
+fixed-order checks separately:
+
+```bash
+PYTHONPATH=python MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_selected_expert.py \
+  --fixed-order-mm --signed-weights --output /path/to/fixed-order-int8.json
+```
+
+A separate vendor-image candidate passed one pair of identical1408-token,
+zero-cache inputs with all64 output IDs equal, without diagnostic hooks. Real
+expert replay also repeated across eight ranks, but replay/capture differences
+remain. These limited vendor checks do not validate this fork's full loader,
+runner, cache-pressure recovery or complete concurrent workload. Padding NaNs
+and huge finite padding values are not valid-token numerical error measurements.
+
 A separate vendor-image backport completed eight-rank real-expert component
 checks with two active experts per rank and16 tokens per rank. Warm component
 medians were about4.98→2.11ms with BF16 dispatch and6.07→2.15ms with FP8 dispatch,
@@ -342,9 +367,11 @@ python3 test/registered/unit/observability/test_spec_verification_counters.py
 A separate admitted-vendor backport also prepares nonstreaming first-token
 scheduler timestamps and a request-level TPOT histogram. Its transformed methods
 passed CPU fixtures with real Prometheus counters/histograms, timestamp rebasing,
-missing/out-of-range timestamps and single-token exclusions. That patch has not
-been activated in the ongoing vendor-model acceptance run; its historical
-nonstreaming first-output-batch timestamps must not be treated as reliable TTFT.
+missing/out-of-range timestamps and single-token exclusions. The admitted patch
+is active in a separate pinned vendor deployment. A limited real-request timing
+check establishes the timestamp relationships, not absolute clock calibration
+or this fork's full hardware acceptance. Earlier nonstreaming first-output-batch
+samples must not be treated as reliable TTFT.
 
 
 ## Decode handoff first-token timestamp
