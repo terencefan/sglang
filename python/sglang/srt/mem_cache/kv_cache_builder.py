@@ -358,9 +358,11 @@ def validate_decode_radix_cache(
         and os.environ.get("SGLANG_METAX_DSV4_DECODE_RADIX") == "1"
         and isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
     )
-    if (getattr(model_config, "is_compressed_kv_arch", False)
-            and not getattr(token_to_kv_pool, "_unified_kv", False)
-            and not maca_native_paged):
+    if (
+        getattr(model_config, "is_compressed_kv_arch", False)
+        and not getattr(token_to_kv_pool, "_unified_kv", False)
+        and not maca_native_paged
+    ):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache with DeepSeek-V4 "
             "requires the unified KV layout "

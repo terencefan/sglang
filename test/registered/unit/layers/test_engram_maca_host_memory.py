@@ -10,6 +10,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
 # Keep this small ABI regression runnable without importing GPU-only modules.
 SOURCE = (
     Path(__file__).resolve().parents[4]

@@ -6,6 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
 SOURCE = (
     Path(__file__).resolve().parents[4]
     / "python/sglang/srt/layers/engram_shard_registration.py"

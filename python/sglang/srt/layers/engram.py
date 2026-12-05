@@ -22,6 +22,8 @@ from typing import Optional
 import msgspec
 import numpy as np
 import torch
+from torch import nn
+
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
 from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
 from sglang.kernels.ops.embeddings.engram_gather import (
@@ -87,7 +89,6 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
-from torch import nn
 
 logger = logging.getLogger(__name__)
 
@@ -927,6 +928,7 @@ class _PeerShards:
         if self.ready:
             return
         import torch.distributed as dist
+
         from sglang.srt.utils.cuda_vmm_utils import (
             exchange_shareable_handles,
             import_and_map_alloc,
@@ -1417,7 +1419,9 @@ class EngramEmbedding(nn.Module):
                     tensor.data_ptr(), 0, tensor.numel() * tensor.element_size()
                 )
             if self.rows:
-                self._host_table_ptrs, self.host_table._registered_shards = register_views(views)
+                self._host_table_ptrs, self.host_table._registered_shards = (
+                    register_views(views)
+                )
             else:
                 self._host_table_ptrs = (0, 0)
                 self.host_table._registered_shards = []

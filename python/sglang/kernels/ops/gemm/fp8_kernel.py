@@ -22,8 +22,7 @@ _is_cuda = is_cuda()
 _is_gfx1250 = is_gfx1250_supported()
 # C550 stores FP8 weights but needs a BF16 dot for this Triton path.
 _MACA_BF16_DOT = tl.constexpr(
-    "metax" in torch.__version__
-    and os.environ.get("SGLANG_METAX_FP8_BF16_DOT") == "1"
+    "metax" in torch.__version__ and os.environ.get("SGLANG_METAX_FP8_BF16_DOT") == "1"
 )
 logger = logging.getLogger(__name__)
 

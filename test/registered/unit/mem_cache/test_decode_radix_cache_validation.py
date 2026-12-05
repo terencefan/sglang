@@ -7,8 +7,8 @@ Unified layouts are admitted. Native MACA paged pools require an explicit opt-in
 
 import os
 import unittest
-from unittest.mock import patch
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.mem_cache.kv_cache_builder import validate_decode_radix_cache
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -44,14 +44,24 @@ class TestMacaNativeDecodeRadixOptIn(CustomTestCase):
     def validate_native(self, *, maca=True, enabled=True, correct_pool=True, l2=False):
         class NativePool:
             _unified_kv = False
+
         module = "sglang.srt.mem_cache.kv_cache_builder"
-        with patch.dict(os.environ, {"SGLANG_METAX_DSV4_DECODE_RADIX": "1" if enabled else "0"}), patch(
-            module + ".torch.__version__", "2.10+metax" if maca else "2.10+cu130"
-        ), patch(module + ".DeepSeekV4TokenToKVPool", NativePool):
+        with (
+            patch.dict(
+                os.environ, {"SGLANG_METAX_DSV4_DECODE_RADIX": "1" if enabled else "0"}
+            ),
+            patch(
+                module + ".torch.__version__", "2.10+metax" if maca else "2.10+cu130"
+            ),
+            patch(module + ".DeepSeekV4TokenToKVPool", NativePool),
+        ):
             validate_decode_radix_cache(
                 model_config=_DSV4,
-                token_to_kv_pool=NativePool() if correct_pool else SimpleNamespace(_unified_kv=False),
-                is_hybrid_swa=True, enable_hierarchical_cache=l2,
+                token_to_kv_pool=NativePool()
+                if correct_pool
+                else SimpleNamespace(_unified_kv=False),
+                is_hybrid_swa=True,
+                enable_hierarchical_cache=l2,
             )
 
     def test_explicit_maca_native_pool_is_admitted(self):
@@ -59,7 +69,10 @@ class TestMacaNativeDecodeRadixOptIn(CustomTestCase):
 
     def test_opt_in_does_not_admit_other_paths(self):
         for fields in ({"maca": False}, {"enabled": False}, {"correct_pool": False}):
-            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "unified KV layout"):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex(ValueError, "unified KV layout"),
+            ):
                 self.validate_native(**fields)
 
     def test_opt_in_preserves_l2_restriction(self):

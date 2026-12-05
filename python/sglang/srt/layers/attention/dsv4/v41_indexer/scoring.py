@@ -535,8 +535,7 @@ def _score_chunks(
     # Chunk rows so the [rows, heads, score_width] BF16 scores stay under budget.
     rows_per_chunk = max(
         1,
-        _torch_prefill_score_budget_bytes()
-        // (q.shape[1] * score_width * 2),
+        _torch_prefill_score_budget_bytes() // (q.shape[1] * score_width * 2),
     )
     for start in range(0, request.tok.numel(), rows_per_chunk):
         rows = slice(start, start + rows_per_chunk)
