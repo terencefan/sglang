@@ -179,7 +179,7 @@ for n, k in [(128, 128), (256, 512)]:
                     del a, a_full, b, sb, out, backing, sa
 fixed_mm_cases = []
 if args.fixed_order_mm:
-    for m in (1, 7, 16, 31, 128):
+    for m in (1, 7, 16, 31, 127, 128, 129, 255):
         k, n = 96, 80
         a = torch.randn((m, k + 4), device="cuda", dtype=torch.bfloat16)[:, :k]
         b = torch.randn((k, n + 3), device="cuda", dtype=torch.bfloat16)[:, :n]

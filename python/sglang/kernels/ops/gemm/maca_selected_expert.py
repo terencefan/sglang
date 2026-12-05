@@ -57,8 +57,12 @@ def fixed_order_mm(a, b, **kwargs):
     m, k = a.shape
     n = b.shape[1]
     out = torch.empty((m, n), device=a.device, dtype=torch.float32)
-    _mm[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
-        a, b, out, m, n, k, *a.stride(), *b.stride(), num_warps=4
+    # EP dispatch pads expert segments to 128 rows. Keep the narrow tile for
+    # small segments and use the validated wider tile for padded segments.
+    # BK and the accumulation order stay fixed in both cases.
+    bn = 128 if m >= 128 else 64
+    _mm[(triton.cdiv(m, 16), triton.cdiv(n, bn))](
+        a, b, out, m, n, k, *a.stride(), *b.stride(), BN=bn, num_warps=4
     )
     return out
 
