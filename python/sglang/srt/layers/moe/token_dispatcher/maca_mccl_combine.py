@@ -9,6 +9,7 @@ workspace holds world_size * maximum_original_tokens * hidden_size BF16 values.
 
 import torch
 import torch.distributed as dist
+from sglang.srt.layers.maca_precision import selected_expert_fp32_enabled
 
 
 def combine(x, handle, group):
@@ -24,8 +25,13 @@ def combine(x, handle, group):
         or source_ids.shape != (x.shape[0],)
     ):
         raise ValueError("Unexpected DeepEP intranode metadata shape")
-    if x.dtype != torch.bfloat16 or not x.is_contiguous():
-        raise ValueError("Expected contiguous BF16 token contributions")
+    if (
+        x.dtype != torch.bfloat16
+        and not (selected_expert_fp32_enabled() and x.dtype == torch.float32)
+    ) or not x.is_contiguous():
+        raise ValueError(
+            "Expected contiguous BF16, or explicitly enabled FP32 contributions"
+        )
     local_tokens = membership.shape[0]
     maximum = torch.tensor([local_tokens], device=x.device, dtype=torch.int64)
     dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=group)

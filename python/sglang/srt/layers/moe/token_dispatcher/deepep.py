@@ -69,7 +69,6 @@ from enum import Enum, IntEnum, auto
 
 import torch
 import torch.distributed as dist
-
 from sglang.srt.runtime_context import get_resources
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
@@ -730,14 +729,23 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
     def _combine_core(self, x: torch.Tensor, previous_event):
         buffer = self._get_buffer()
-        if ("metax" in torch.__version__
-                and os.environ.get("SGLANG_METAX_MCCL_COMBINE") == "1"):
+        if (
+            "metax" in torch.__version__
+            and os.environ.get("SGLANG_METAX_MCCL_COMBINE") == "1"
+        ):
             if buffer.runtime.get_num_rdma_ranks() != 1:
                 raise RuntimeError("MCCL combine adapter is intranode only")
             from sglang.srt.layers.moe.token_dispatcher.maca_mccl_combine import combine
+
             if previous_event is not None:
                 previous_event.current_stream_wait()
             combined_x = combine(x, self.handle, self.group)
+            from sglang.srt.layers.maca_precision import (
+                selected_expert_fp32_enabled,
+            )
+
+            if selected_expert_fp32_enabled():
+                combined_x = combined_x.to(torch.bfloat16)
             return combined_x, Buffer.capture()
         _deepep_precompile_tp_barrier()
         combined_x, _, event = buffer.combine(

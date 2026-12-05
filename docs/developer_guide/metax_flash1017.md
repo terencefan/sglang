@@ -126,6 +126,45 @@ producer already emits raw rows. A GPU identity scatter/gather check passed on
 two random input sizes; complete MoE execution and model generation remain
 unverified at this point.
 
+## Experimental selected-expert FP4 staging
+
+`SGLANG_METAX_SELECTED_EXPERT_FP32=1` is a MACA-only opt-in for packed FP4
+contiguous DeepGEMM experts. It requires `SGLANG_METAX_MCCL_COMBINE=1`, normal
+DeepEP dispatch, packed storage (`SGLANG_DSV4_FP4_DEQUANT=0`) and disabled CUDA graphs. Other platforms and the default path
+continue using the original backend. This candidate has not passed full-model
+or complete checkpoint acceptance.
+
+Persistent weights remain packed. One active expert uses a temporary BF16 weight
+workspace and native BF16-input, FP32-output `torch.mm`. Gate/up retains the
+activation path's BF16 output; final down projection, weighted gather and MCCL
+reduce-scatter stay FP32 until the combined result becomes BF16. Empty ranks
+also retain FP32, so collective dtypes agree. No full BF16 expert copy is retained.
+CPU routing-metadata staging synchronizes and is incompatible with graph capture.
+
+This fork handles the down projection's independent activation scale recipe.
+The helper admits activation groups32/128, raw FP32 or packed exponent scales,
+and raw `[expert,N,K/32]` or unambiguous `[expert,K/32,N]` weight-scale layouts.
+Unknown or ambiguous layouts fail rather than guessing. Packed/swizzled
+DeepGEMM scale layouts outside these contracts are not admitted.
+
+The helper's exact source passed80 standalone C550 GPU cases against CPU FP64,
+including two output dtypes, both weight-scale layouts and both activation group
+sizes. CPU tests cover explicit flags and the original wrapper call with the
+flag disabled. This does not prove full fork runner, loader or model execution.
+Run on a task-authorized, otherwise idle C550 with the checked-out source:
+
+```bash
+PYTHONPATH=python MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_selected_expert.py \
+  --output /path/to/results.json
+```
+
+A separate vendor-image backport completed eight-rank real-expert component
+checks with two active experts per rank and16 tokens per rank. Warm component
+medians were about4.98→2.11ms with BF16 dispatch and6.07→2.15ms with FP8 dispatch,
+with independent CPU FP64 matrix/routing references. Vendor activation and FP8
+quantization were shared by those references. These are component measurements,
+not this fork's full-model hardware validation or a serving throughput claim.
+
 ## Experimental intra-node combine with MCCL
 
 The tested C550 vendor DeepEP build faults in its native intra-node combine
