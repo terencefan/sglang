@@ -178,9 +178,11 @@ The wider tile's exact helper source also passed64 alternating baseline/candidat
 cases across eight diagnostic GPUs, using captured128-token inputs and all48
 local experts per rank. Routing, expert outputs, canonical pre-combine values
 and final BF16 outputs matched the first narrow-tile result. These are paired
-comparisons, not an independent full-model oracle: differences from the original
-capture remain (maximum normalized RMS about0.0275). The tile change is not yet
-validated in a complete serving model or cache-recovery workload.
+comparisons, not an independent full-model oracle. This earlier replay used
+BF16 dispatch and omitted the model's FP8 communication quantizer; its original
+capture mismatch (maximum normalized RMS about0.0275) must not be attributed to
+the GEMM tile change. See the corrected FP8 dispatch control below. These
+component checks do not validate this fork's complete serving model.
 
 ```bash
 PYTHONPATH=python MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_selected_expert.py \
@@ -189,8 +191,8 @@ PYTHONPATH=python MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_sel
 
 A separate vendor-image candidate passed one pair of identical1408-token,
 zero-cache inputs with all64 output IDs equal, without diagnostic hooks. Real
-expert replay also repeated across eight ranks, but replay/capture differences
-remain. These limited vendor checks do not validate this fork's full loader,
+expert replay also repeated across eight ranks. These limited vendor checks do
+not validate this fork's full loader,
 runner, cache-pressure recovery or complete concurrent workload. Padding NaNs
 and huge finite padding values are not valid-token numerical error measurements.
 
@@ -200,6 +202,51 @@ medians were about4.98→2.11ms with BF16 dispatch and6.07→2.15ms with FP8 dis
 with independent CPU FP64 matrix/routing references. Vendor activation and FP8
 quantization were shared by those references. These are component measurements,
 not this fork's full-model hardware validation or a serving throughput claim.
+
+### Bounded expert batching
+
+`SGLANG_METAX_BATCHED_SELECTED_EXPERTS=1` additionally opts into four-expert
+temporary BF16 weight staging, capped at256MiB of expert-weight workspace. It
+requires the fixed-order path. Fewer than four selected experts retain the
+single-expert loop. The flag defaults off; persistent weights remain packed FP4.
+Activation/output buffers are separate from that weight-workspace bound.
+
+The actual fork helper passed64 targeted C550 cases across both flag values,
+one/three/four/five experts, BF16/FP32 outputs, repeats and inverse row
+permutations. Six CPU source-function checks include97,656 route lists and
+workspace/tile limits. The unmodified manual oracle also passed80 signed/layout
+cases plus eight fixed-MM fixtures per flag through normal package imports.
+Those manual fixtures select three experts, so they cover the batching fallback;
+they do not replace the dedicated four/five-expert branch checks.
+
+### Corrected FP8 dispatch replay scope
+
+The vendor normal dispatcher quantizes BF16 input with its native128-group FP8
+quantizer before DeepEP dispatch when its FP8 branch is enabled. A faithful
+replay must transport the quantized tensor and scales, then pass both received
+components to the native scatter path. Passing BF16 directly exercises a
+different path even when expert indices and checkpoint weights are identical.
+
+Corrected eight-rank controls using captured Prefill operands completed192
+rank-cases. With the historical helper matching the capture's source hash,
+Prefill normalized RMS fell from about0.0275 to at most9.05e-6; six of its32
+Prefill comparisons matched the capture bitwise. The current fixed-order helper
+retains a residual at most1.08e-4, and the seven-row slice at most2.10e-4. These
+residuals are not bitwise full-model equivalence. Both GEMM paths also satisfied
+FP32 gamma-K error bounds for128 sampled cells across32 replay operand matrices;
+that narrow check is not a full-matrix oracle. The numerical inspection added
+GPU/CPU transfers, so its timings are not performance evidence.
+
+Earlier BF16-dispatch component results remain valid for their stated input
+path. They do not measure the native FP8 communication path or serving
+throughput. Saved Prefill slices are still proxies, not actual Decode captures.
+
+Normal imports of the fork's package, selected-expert helper and DeepGEMM runner
+module succeeded separately in the MACA image, without package stubs or added
+dependencies. Actual server-argument publication still failed before expert
+execution: the image lacks `flashinfer.fp4_quantization`; using its supported
+FlashInfer-disable flag progressed to missing `sgl_kernel.int8_scaled_mm`.
+Full fork loader/runner/model compatibility therefore remains unverified.
 
 ## Experimental intra-node combine with MCCL
 
