@@ -134,6 +134,25 @@ def _activation(
     tl.store(D + x, a * scale, mask)
 
 
+def _selected_expert_segments(rows, groups):
+    """Validate contiguous expert runs in one pass, preserving sorted dispatch."""
+    segments = {}
+    start = 0
+    while start < len(rows):
+        expert = rows[start]
+        end = start + 1
+        while end < len(rows) and rows[end] == expert:
+            end += 1
+        if expert >= 0:
+            if expert >= groups:
+                raise ValueError("Expert outside weight table")
+            if expert in segments:
+                raise ValueError("Selected expert rows must be contiguous")
+            segments[expert] = (start, end)
+        start = end
+    return [(expert, *segments[expert]) for expert in sorted(segments)]
+
+
 def grouped_gemm(lhs, rhs, out, indices, *, recipe_a=None, recipe_b=None):
     if recipe_a not in (None, (1, 32), (1, 128)) or recipe_b not in (None, (1, 32)):
         raise ValueError("Unsupported scale recipe")
@@ -185,16 +204,7 @@ def grouped_gemm(lhs, rhs, out, indices, *, recipe_a=None, recipe_b=None):
         raise ValueError("Expected contiguous integer expert indices")
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("CPU metadata staging is not graph compatible")
-    rows = indices.cpu().tolist()
-    segments = []
-    for expert in sorted({x for x in rows if x >= 0}):
-        if expert >= groups:
-            raise ValueError("Expert outside weight table")
-        positions = [i for i, x in enumerate(rows) if x == expert]
-        lo, hi = min(positions), max(positions) + 1
-        if len(positions) != hi - lo:
-            raise ValueError("Selected expert rows must be contiguous")
-        segments.append((expert, lo, hi))
+    segments = _selected_expert_segments(indices.cpu().tolist(), groups)
     out.zero_()
     if not segments:
         return
