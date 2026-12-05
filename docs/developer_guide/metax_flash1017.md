@@ -298,3 +298,28 @@ passed CPU fixtures with real Prometheus counters/histograms, timestamp rebasing
 missing/out-of-range timestamps and single-token exclusions. That patch has not
 been activated in the ongoing vendor-model acceptance run; its historical
 nonstreaming first-output-batch timestamps must not be treated as reliable TTFT.
+
+
+## Decode handoff first-token timestamp
+
+Decode commits the Prefill handoff token before entering its scheduling wait
+queue. Record that first availability in `first_output_time`, preserve it across
+retractions, and export it in scheduler output stats. This field is separate from
+GPU Prefill execution timing: do not manufacture a Prefill-forward measurement
+on Decode. Nonstreaming tokenizer timing prefers this timestamp and falls back
+to the ordinary Prefill-finished timestamp for other engine modes.
+
+The fork appends the optional field to the array-like output schema and exports
+wall-clock timestamps. The tokenizer converts that value once into its own
+monotonic clock. The vendor backport instead receives scheduler objects already
+rebased by deserialization and must not apply the wall-clock conversion again.
+These two APIs cannot share timestamp conversion code blindly.
+
+Three CPU source-method tests cover handoff preservation, missing/future values,
+streaming exclusion and the serializer. A separate msgspec 0.22.0 probe verified
+old payload/new reader, new payload/old reader and timestamp round trips. These
+are component checks; actual model-request timing remains a deployment gate.
+
+```bash
+python3 test/registered/unit/observability/test_decode_first_output_timing.py
+```
