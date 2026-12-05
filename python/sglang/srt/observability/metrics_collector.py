@@ -544,6 +544,16 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Speculative decoding
         # =================================================================
+        self.spec_committed_tokens_total = Counter(
+            name="sglang:spec_committed_tokens_total",
+            documentation="Tokens committed by live speculative verification, including bonus tokens.",
+            labelnames=labels.keys(),
+        )
+        self.spec_request_verifications_total = Counter(
+            name="sglang:spec_request_verifications_total",
+            documentation="Live speculative request-verification rounds; batch size weights each forward.",
+            labelnames=labels.keys(),
+        )
         self.spec_accept_length = Gauge(
             name="sglang:spec_accept_length",
             documentation="Mean acceptance length of speculative decoding (accepted drafts + bonus token per forward).",
@@ -1455,6 +1465,12 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             current_scheduler_metrics_enabled=current_scheduler_metrics_enabled,
             collector=collector,
         )
+
+    def observe_spec_verification(self, request_rounds: int, committed_tokens: int):
+        if request_rounds <= 0 or committed_tokens < 0:
+            return
+        self.spec_committed_tokens_total.labels(**self.labels).inc(committed_tokens)
+        self.spec_request_verifications_total.labels(**self.labels).inc(request_rounds)
 
     def _log_gauge(self, gauge: Gauge, data: Union[int, float]) -> None:
         # Convenience function for logging a scalar to gauge.

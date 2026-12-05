@@ -549,6 +549,8 @@ class SchedulerMetricsReporter:
         num_block_accept_tokens: int = 0,
         num_cap_tokens: int = 0,
     ):
+        if self.current_scheduler_metrics_enabled:
+            self.metrics_collector.observe_spec_verification(bs, num_accept_tokens)
         self.spec_num_accept_tokens += num_accept_tokens
         self.spec_num_correct_drafts += num_correct_drafts
         self.spec_num_forward_ct += bs
