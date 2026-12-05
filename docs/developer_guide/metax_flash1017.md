@@ -147,7 +147,7 @@ and raw `[expert,N,K/32]` or unambiguous `[expert,K/32,N]` weight-scale layouts.
 Unknown or ambiguous layouts fail rather than guessing. Packed/swizzled
 DeepGEMM scale layouts outside these contracts are not admitted.
 
-The helper's exact source passed80 standalone C550 GPU cases against CPU FP64,
+The helper's exact source passed160 standalone C550 GPU cases (80 unsigned and80 signed packed-weight cases) against CPU FP64,
 including two output dtypes, both weight-scale layouts and both activation group
 sizes. CPU tests cover explicit flags and the original wrapper call with the
 flag disabled. This does not prove full fork runner, loader or model execution.
@@ -155,7 +155,9 @@ Run on a task-authorized, otherwise idle C550 with the checked-out source:
 
 ```bash
 PYTHONPATH=python MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_selected_expert.py \
-  --output /path/to/results.json
+  --output /path/to/results-uint8.json
+PYTHONPATH=python MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_selected_expert.py \
+  --signed-weights --output /path/to/results-int8.json
 ```
 
 A separate vendor-image backport completed eight-rank real-expert component

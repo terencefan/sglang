@@ -14,6 +14,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument(
     "--output", type=Path, default=Path("maca-selected-expert-scales.json")
 )
+parser.add_argument("--signed-weights", action="store_true")
 args = parser.parse_args()
 torch.set_num_threads(2)
 torch.cuda.set_device(0)
@@ -89,6 +90,8 @@ for n, k in [(128, 128), (256, 512)]:
                     b = torch.randint(
                         0, 256, (experts, n, k // 2), device="cuda", dtype=torch.uint8
                     )
+                    if args.signed_weights:
+                        b = b.view(torch.int8)
                     sb = torch.randint(
                         120,
                         127,
@@ -115,7 +118,7 @@ for n, k in [(128, 128), (256, 512)]:
                         recipe_b=(1, 32),
                     )
                     ref = torch.zeros((m, n), dtype=torch.float64)
-                    bc = b.cpu()
+                    bc = b.cpu().view(torch.uint8)
                     sc = sb.cpu()
                     for expert, start, count in [(0, 0, 7), (2, 256, 23)]:
                         bits = (
@@ -159,6 +162,7 @@ for n, k in [(128, 128), (256, 512)]:
                         "activation": activation,
                         "activation_group": group,
                         "weight_scale": weight_scale,
+                        "weight_dtype": str(b.dtype),
                         "layout": layout,
                         "output": str(output_dtype),
                         "nrms": nrms,
