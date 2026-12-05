@@ -823,7 +823,10 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         ts = ts or time.perf_counter()
         # Decode receives the Prefill handoff token before entering this queue.
         # Keep its first availability across retractions, separate from GPU timing.
-        if self.disagg_mode == DisaggregationMode.DECODE and self.first_output_time == 0.0:
+        if (
+            self.disagg_mode == DisaggregationMode.DECODE
+            and self.first_output_time == 0.0
+        ):
             self.first_output_time = ts
         if self.wait_queue_entry_time == 0.0:
             if self.enable_metrics and self.disagg_mode != DisaggregationMode.DECODE:
