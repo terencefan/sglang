@@ -453,3 +453,55 @@ are component checks; actual model-request timing remains a deployment gate.
 ```bash
 python3 test/registered/unit/observability/test_decode_first_output_timing.py
 ```
+
+
+## Experimental prefix crop and fused BF16 bit construction
+
+The selected expert path additionally accepts these explicit options:
+
+```bash
+export SGLANG_METAX_SELECTED_EXPERT_FP32=1
+export SGLANG_METAX_MCCL_COMBINE=1
+export SGLANG_METAX_SELECTED_FIXED_ORDER_MM=1
+export SGLANG_METAX_SELECTED_EXPERT_PREFIX_CROP=1
+export SGLANG_METAX_BATCHED_SELECTED_EXPERTS=1
+export SGLANG_METAX_FP4_BF16_BITDECODE=1
+export SGLANG_METAX_SCOPED_EXPERT_SELECTION=1
+```
+
+Use normal DeepEP dispatch and disabled CUDA graphs. Prefix cropping is limited
+to group128 FP8 activation scales and packed FP4 experts. It derives valid
+expert prefixes from the native output-row ownership, while preserving the
+original padded segment's fixed accumulation layout in the fallback. Small
+prefixes of at most16 rows can batch up to four experts; larger segments retain
+the existing staged path.
+
+The bit decoder constructs BF16 sign/exponent/mantissa bits inside the GEMM
+and accumulates with BF16-input FP32-output arithmetic. It avoids a temporary
+BF16 weight write and read. This is not native FP4 arithmetic. Only uint8 UE8
+scales in[2,252] are admitted. First-use validation is cached by weak owner,
+view/storage identity and PyTorch mutation version. Unsupported scale encodings,
+out-of-range scales and tensors without mutation tracking retain staging.
+Untracked `.data` mutation of model weights is unsupported.
+
+Scoped selection prepares routing metadata once for the two GEMMs of one MoE
+call. Both uses require the same index/owned-row tensors and expert count,
+tracked mutations invalidate reuse, and a third use is rejected. Routing
+metadata is never cached across requests.
+
+The portable helper passed48 signed FP4/scale/layout cases against an independent
+CPU FP64 reference, eight fixed-MM cases and four guard/empty cases on C550.
+The same helper also passed288 native eight-rank checks with imbalanced source
+rows including two empty-source ranks, using actual layer1 weights and saved
+Prefill-derived inputs. Scope instrumentation confirmed one preparation and
+two consumes per opted-in MoE call. These checks use the vendor runner as a
+harness; they do not prove this fork's complete loader/runner/model execution.
+The PR remains draft. Complete1P1D/L3/speculative workload acceptance and the
+single-request50output-token/s target remain pending.
+
+Reproduce the standalone helper checks on an otherwise idle C550:
+
+```bash
+MACA_PATH=/opt/maca python3 test/manual/layers/verify_maca_prefix_expert.py \
+  --signed-weights --fixed-order-mm --output /path/to/prefix-results.json
+```
