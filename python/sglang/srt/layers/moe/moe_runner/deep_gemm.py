@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
@@ -8,13 +9,15 @@ from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 import torch
 import triton
 import triton.language as tl
-
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
 from sglang.kernels.ops.moe.dsv4 import silu_and_mul_masked_post_quant
 from sglang.kernels.ops.moe.triton_pad_expert_counts import pad_expert_counts
 from sglang.kernels.ops.quantization.per_token_group_quant import per_token_group_quant
-from sglang.srt.layers.maca_precision import selected_expert_fp32_enabled
+from sglang.srt.layers.maca_precision import (
+    selected_expert_fp32_enabled,
+    selected_expert_prefix_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -480,6 +483,19 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
             hidden_states_scale = tma_align_input_scale(hidden_states_scale)
 
+        selected_metadata = {}
+        if selected_fp32 and selected_expert_prefix_enabled():
+            valid = running_state["output_index"][running_state["topk_ids"] >= 0].long()
+            selected_metadata["valid_output_rows"] = valid
+            if os.environ.get("SGLANG_METAX_SCOPED_EXPERT_SELECTION") == "1":
+                from sglang.kernels.ops.gemm.maca_selected_expert_prefix import (
+                    prepare_selection,
+                )
+
+                selected_metadata["selection_metadata"] = prepare_selection(
+                    m_indices, valid, quant_info.w13_weight.shape[0]
+                )
+
         deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_contig(
             (hidden_states, hidden_states_scale),
             w13_weight_fp8,
@@ -487,6 +503,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             m_indices,
             recipe_a=recipe_a,
             recipe_b=recipe_b,
+            **selected_metadata,
         )
         if trace_deepep_v2_contig:
             torch.cuda.synchronize()
@@ -663,6 +680,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             m_indices,
             recipe_a=recipe_a_down,
             recipe_b=recipe_b_down,
+            **selected_metadata,
         )
         if trace_deepep_v2_contig:
             torch.cuda.synchronize()

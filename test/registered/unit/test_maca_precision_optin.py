@@ -4,6 +4,8 @@ import __future__
 
 import ast
 import os
+import sys
+import types
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -76,6 +78,82 @@ class OptinTest(unittest.TestCase):
             clear=True,
         ):
             self.assertTrue(self.enabled("2.10+metax"))
+
+    def test_prefix_requires_maca_selected_collective_and_fixed_order(self):
+        def prefix(version):
+            return function(
+                "srt/layers/maca_precision.py",
+                "selected_expert_prefix_enabled",
+                {
+                    "os": os,
+                    "selected_expert_fp32_enabled": lambda: self.enabled(version),
+                },
+            )()
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(prefix("2.10+metax"))
+        flags = {
+            "SGLANG_METAX_SELECTED_EXPERT_FP32": "1",
+            "SGLANG_METAX_MCCL_COMBINE": "1",
+            "SGLANG_METAX_SELECTED_EXPERT_PREFIX_CROP": "1",
+            "SGLANG_METAX_SELECTED_FIXED_ORDER_MM": "1",
+        }
+        with patch.dict(os.environ, flags, clear=True):
+            self.assertTrue(prefix("2.10+metax"))
+            self.assertFalse(prefix("2.10+cu128"))
+        with (
+            patch.dict(
+                os.environ,
+                {**flags, "SGLANG_METAX_SELECTED_FIXED_ORDER_MM": "0"},
+                clear=True,
+            ),
+            self.assertRaisesRegex(ValueError, "fixed-order"),
+        ):
+            prefix("2.10+metax")
+
+    def test_prefix_wrapper_preserves_explicit_owned_metadata(self):
+        calls = []
+        module = types.ModuleType("sglang.kernels.ops.gemm.maca_selected_expert_prefix")
+        module.grouped_gemm = lambda *a, **k: calls.append((a, k))
+        ns = {
+            "selected_expert_fp32_enabled": lambda: True,
+            "selected_expert_prefix_enabled": lambda: True,
+            "torch": SimpleNamespace(uint8="u8", int8="i8"),
+        }
+        f = function(
+            "srt/layers/deep_gemm_wrapper/entrypoint.py",
+            "grouped_gemm_nt_f8f8bf16_contig",
+            ns,
+        )
+        lhs = object()
+        rhs = (SimpleNamespace(dtype="i8"), object())
+        owned = object()
+        scope = object()
+        with patch.dict(sys.modules, {module.__name__: module}):
+            f(
+                lhs,
+                rhs,
+                "out",
+                "indices",
+                recipe_a=(1, 128),
+                recipe_b=(1, 32),
+                valid_output_rows=owned,
+                selection_metadata=scope,
+            )
+        self.assertEqual(
+            calls,
+            [
+                (
+                    (lhs, rhs, "out", "indices"),
+                    {
+                        "recipe_a": (1, 128),
+                        "recipe_b": (1, 32),
+                        "valid_output_rows": owned,
+                        "selection_metadata": scope,
+                    },
+                )
+            ],
+        )
 
     def test_default_wrapper_keeps_original_call_and_recipes(self):
         calls = []

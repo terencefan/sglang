@@ -3,7 +3,6 @@ from contextlib import contextmanager
 from typing import Any, Optional, Tuple
 
 import torch
-
 from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 from sglang.srt.layers.deep_gemm_wrapper.configurer import (  # noqa: F401
@@ -12,7 +11,10 @@ from sglang.srt.layers.deep_gemm_wrapper.configurer import (  # noqa: F401
     DEEPGEMM_SCALE_UE8M0,
     ENABLE_JIT_DEEPGEMM,
 )
-from sglang.srt.layers.maca_precision import selected_expert_fp32_enabled
+from sglang.srt.layers.maca_precision import (
+    selected_expert_fp32_enabled,
+    selected_expert_prefix_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,12 +139,28 @@ def grouped_gemm_nt_f8f8bf16_contig(
     m_indices: torch.Tensor,
     recipe_a: Optional[Tuple[int, int]] = None,
     recipe_b: Optional[Tuple[int, int]] = None,
+    *,
+    valid_output_rows=None,
+    selection_metadata=None,
 ):
     if (
         selected_expert_fp32_enabled()
         and rhs[0].dtype in (torch.uint8, torch.int8)
         and recipe_b == (1, 32)
     ):
+        if selected_expert_prefix_enabled():
+            from sglang.kernels.ops.gemm.maca_selected_expert_prefix import grouped_gemm
+
+            return grouped_gemm(
+                lhs,
+                rhs,
+                out,
+                m_indices,
+                recipe_a=recipe_a,
+                recipe_b=recipe_b,
+                valid_output_rows=valid_output_rows,
+                selection_metadata=selection_metadata,
+            )
         from sglang.kernels.ops.gemm.maca_selected_expert import grouped_gemm
 
         return grouped_gemm(
