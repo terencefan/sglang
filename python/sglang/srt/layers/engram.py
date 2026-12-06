@@ -66,6 +66,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_gatherv_active,
     world_dp_gather_enabled,
 )
+from sglang.srt.layers.engram_host_memory import maca_registered_device_ptr
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
@@ -95,6 +96,8 @@ logger = logging.getLogger(__name__)
 _MILLER_RABIN_WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 
 _is_hip = is_hip()
+# MetaX PyTorch retains the torch.cuda API but uses the MACA runtime.
+_is_maca = "metax" in torch.__version__
 
 
 def _cuda_kernels(t: torch.Tensor) -> bool:
@@ -415,7 +418,13 @@ class EngramHasher(nn.Module):
             layout = forward_batch.ragged_verify_layout
             if layout is None:
                 block = int(forward_batch.spec_info.draft_token_num)
-                assert num_tokens == bs * block, (
+                num_real = bs * block
+                allow_padded_verify = (
+                    _is_maca
+                    and os.environ.get("SGLANG_METAX_PADDED_VERIFY_METADATA") == "1"
+                    and num_tokens >= num_real
+                )
+                assert num_tokens == num_real or allow_padded_verify, (
                     "engram target-verify expects one equal block per request, got "
                     f"{num_tokens} tokens for {bs} requests of {block}"
                 )
@@ -712,7 +721,7 @@ def _sorted_host_reads(device: int) -> bool:
     NVLink-C2C) the GPU maps pinned host memory in its own page tables, and
     random rows of a table far larger than its translation reach miss on nearly
     every row; with ATS the host page tables serve the reads and order costs."""
-    if _is_hip:
+    if _is_hip or _is_maca:
         return False
     from cuda.bindings import driver
 
@@ -724,8 +733,10 @@ def _sorted_host_reads(device: int) -> bool:
 def _registered_device_ptr(host_ptr: int) -> int:
     """
     Address kernels must use for registered host memory.
-    UVA makes it the host address on CUDA; HIP may map it elsewhere.
+    UVA makes it the host address on CUDA; HIP and MACA may map it elsewhere.
     """
+    if _is_maca:
+        return maca_registered_device_ptr(host_ptr)
     if not _is_hip:
         return host_ptr
     device_ptr = ctypes.c_void_p()
@@ -733,6 +744,10 @@ def _registered_device_ptr(host_ptr: int) -> int:
     if err != 0 or not device_ptr.value:
         raise RuntimeError(f"hipHostGetDevicePointer failed: {err}")
     return device_ptr.value
+
+
+def _maca_shared_row_registration() -> bool:
+    return _is_maca and os.environ.get("SGLANG_ENGRAM_HOST_REGISTER_SHARDS") == "1"
 
 
 class _HostTable:
@@ -766,7 +781,7 @@ class _HostTable:
                 prot=mmap.PROT_READ | mmap.PROT_WRITE,
             )
         # Advisory before the first touch: pages are allocated huge at fault time.
-        self.mm.madvise(mmap.MADV_HUGEPAGE)
+        self.mm.madvise(getattr(mmap, "MADV_HUGEPAGE", 14))
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
         if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
@@ -774,9 +789,15 @@ class _HostTable:
             _drop_page_cache_once("before pre-faulting the per-rank shard")
             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if per_node:
+            # Establish huge-page backing before the runtime pins shared pages.
+            if group.rank_in_group == 0 and not _maca_shared_row_registration():
+                np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
+        if per_node and _maca_shared_row_registration():
+            self.device_ptr = None
+            return
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
@@ -785,8 +806,9 @@ class _HostTable:
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
         owner = None
         if self.group.rank_in_group == 0:
-            fd = os.memfd_create(name, 0)
-            os.ftruncate(fd, nbytes)
+            from sglang.srt.layers.engram_host_memory import open_shared_host_fd
+
+            fd = open_shared_host_fd(name, nbytes)
             owner = (os.getpid(), fd)
         pid, owner_fd = self.group.broadcast_object(owner, src=0)
         if self.group.rank_in_group == 0:
@@ -1382,9 +1404,33 @@ class EngramEmbedding(nn.Module):
         weight, scale = _table_views(self.host_table.bytes, n, dim, self.mxfp4)
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.scale = nn.Parameter(scale, requires_grad=False)
-        device_ptr = self.host_table.device_ptr
-        self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
-        self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
+        if per_node and _maca_shared_row_registration():
+            parallel = get_parallel()
+            if parallel.attn_dp_size != 1 or parallel.attn_cp_size != 1:
+                raise ValueError("Shared MACA row registration requires DP1 and CP1")
+            from sglang.srt.layers.engram_shard_registration import register_views
+
+            views = (
+                self.weight[self.row_start : self.row_start + self.rows],
+                self.scale[self.row_start : self.row_start + self.rows],
+            )
+            for tensor in views:
+                ctypes.memset(
+                    tensor.data_ptr(), 0, tensor.numel() * tensor.element_size()
+                )
+            if self.rows:
+                self._host_table_ptrs, self.host_table._registered_shards = (
+                    register_views(views)
+                )
+            else:
+                self._host_table_ptrs = (0, 0)
+                self.host_table._registered_shards = []
+            self._host_table_sharded = True
+            self._sort_host_reads = False
+        else:
+            device_ptr = self.host_table.device_ptr
+            self._host_table_ptrs = (device_ptr, device_ptr + w_bytes)
+            self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
 
     @property
     def _shared(self) -> bool:
@@ -1444,6 +1490,8 @@ class EngramEmbedding(nn.Module):
             # Every shard is mapped here: read this rank's own tokens only, which
             # also covers the prefill CP and DP paths below without a collective.
             return self.peer.lookup(indices)
+        if getattr(self, "_host_table_sharded", False):
+            return self._lookup(indices)
         if self._shared:
             if indices.shape[0] == 0:
                 return self.new_rows(indices)

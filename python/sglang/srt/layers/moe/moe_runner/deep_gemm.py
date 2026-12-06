@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
@@ -8,12 +9,15 @@ from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 import torch
 import triton
 import triton.language as tl
-
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
 from sglang.kernels.ops.moe.dsv4 import silu_and_mul_masked_post_quant
 from sglang.kernels.ops.moe.triton_pad_expert_counts import pad_expert_counts
 from sglang.kernels.ops.quantization.per_token_group_quant import per_token_group_quant
+from sglang.srt.layers.maca_precision import (
+    selected_expert_fp32_enabled,
+    selected_expert_prefix_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -381,6 +385,12 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         hooks: Optional[Any] = None,
     ) -> DeepGemmRunnerOutput:
         weight_dtype = quant_info.w13_weight.dtype
+        if (
+            selected_expert_fp32_enabled()
+            and quant_info.is_fp4_experts
+            and runner_input.use_masked_gemm
+        ):
+            raise ValueError("Selected expert FP32 requires contiguous normal dispatch")
         if self.config.silu_mul_keep_fp32 and weight_dtype != torch.float8_e4m3fn:
             raise ValueError("silu_mul_keep_fp32 requires FP8 expert weights")
         alignment = (
@@ -435,6 +445,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             and running_state.get("deepep_v2_expanded", False)
         )
 
+        selected_fp32 = selected_expert_fp32_enabled() and quant_info.is_fp4_experts
         N = quant_info.w13_weight.size(1)
         K = hidden_states_shape[1]
         scale_block_size = quant_info.block_shape[1] if quant_info.use_mxfp8 else 128
@@ -447,7 +458,9 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             dispose_tensor(hidden_states)
             dispose_tensor(hidden_states_scale)
             return torch.empty(
-                (0, K), device=hidden_states_device, dtype=torch.bfloat16
+                (0, K),
+                device=hidden_states_device,
+                dtype=torch.float32 if selected_fp32 else torch.bfloat16,
             )
 
         recipe_a, recipe_b = quant_info.scale_recipes(
@@ -470,6 +483,19 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
             hidden_states_scale = tma_align_input_scale(hidden_states_scale)
 
+        selected_metadata = {}
+        if selected_fp32 and selected_expert_prefix_enabled():
+            valid = running_state["output_index"][running_state["topk_ids"] >= 0].long()
+            selected_metadata["valid_output_rows"] = valid
+            if os.environ.get("SGLANG_METAX_SCOPED_EXPERT_SELECTION") == "1":
+                from sglang.kernels.ops.gemm.maca_selected_expert_prefix import (
+                    prepare_selection,
+                )
+
+                selected_metadata["selection_metadata"] = prepare_selection(
+                    m_indices, valid, quant_info.w13_weight.shape[0]
+                )
+
         deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_contig(
             (hidden_states, hidden_states_scale),
             w13_weight_fp8,
@@ -477,6 +503,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             m_indices,
             recipe_a=recipe_a,
             recipe_b=recipe_b,
+            **selected_metadata,
         )
         if trace_deepep_v2_contig:
             torch.cuda.synchronize()
@@ -634,7 +661,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             down_output = torch.empty(
                 (all_tokens, K),
                 device=hidden_states_device,
-                dtype=torch.bfloat16,
+                dtype=torch.float32 if selected_fp32 else torch.bfloat16,
             )
         if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
             down_input_scale = tma_align_input_scale(down_input_scale)
@@ -653,6 +680,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             m_indices,
             recipe_a=recipe_a_down,
             recipe_b=recipe_b_down,
+            **selected_metadata,
         )
         if trace_deepep_v2_contig:
             torch.cuda.synchronize()
@@ -1396,13 +1424,11 @@ def pre_permute_deepep_normal_to_deep_gemm(
 ) -> DeepGemmRunnerInput:
     from sglang.kernels.ops.moe.ep_moe_kernels import ep_scatter
 
-    (
-        hidden_states,
-        hidden_states_scale,
-        topk_ids,
-        topk_weights,
-        num_recv_tokens_per_expert,
-    ) = dispatch_output
+    hidden_states = dispatch_output.hidden_states
+    hidden_states_scale = dispatch_output.hidden_states_scale
+    topk_ids = dispatch_output.topk_ids
+    topk_weights = dispatch_output.topk_weights
+    num_recv_tokens_per_expert = dispatch_output.num_recv_tokens_per_expert
     assert runner_config.activation in ("silu", "situ")
 
     all_tokens = sum(num_recv_tokens_per_expert)
@@ -1508,7 +1534,9 @@ def post_permute_deep_gemm_to_deepep_normal(
     gather_out = torch.empty(
         running_state["hidden_states_shape"],
         device=running_state["hidden_states_device"],
-        dtype=torch.bfloat16,
+        dtype=hidden_states.dtype
+        if (selected_expert_fp32_enabled() and quant_info.is_fp4_experts)
+        else torch.bfloat16,
     )
     ep_gather(hidden_states, topk_ids, topk_weights, output_index, gather_out)
 

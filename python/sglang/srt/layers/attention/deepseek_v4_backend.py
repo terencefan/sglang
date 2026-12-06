@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import functools
 import logging
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import (
@@ -2428,6 +2429,26 @@ class DeepseekV4AttnBackend(
                     req_pool_indices=req_pool_indices,
                 )
             )
+        if (
+            "metax" in torch.__version__
+            and os.environ.get("SGLANG_METAX_PADDED_VERIFY_METADATA") == "1"
+            and not is_ragged
+            and out_cache_loc.shape[0] > num_q_tokens
+        ):
+            # TP alignment pads the live batch's cache locations. Reuse the
+            # existing prefill/ragged expansion's dummy-row semantics rather
+            # than treating padding as another accepted draft token.
+            seq_lens_casual, req_pool_indices_repeated = (
+                self._expand_prefill_casually_vectorized(
+                    num_tokens=num_q_tokens,
+                    seq_lens=seq_lens,
+                    extend_seq_lens=extend_seq_lens,
+                    extend_start_loc=torch.arange(bs, **self.cuda_int32_kwargs)
+                    * num_draft_tokens,
+                    req_pool_indices=req_pool_indices,
+                    padded_num_tokens=out_cache_loc.shape[0],
+                )
+            )
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
@@ -3624,12 +3645,32 @@ class DeepseekV4AttnBackend(
                 run_indexer=run_indexer,
             )
             return
+        source_live_tokens = None
+        if (
+            "metax" in torch.__version__
+            and os.environ.get("SGLANG_METAX_PADDED_VERIFY_METADATA") == "1"
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.ragged_verify_layout is None
+            and x.shape[0] == positions.shape[0]
+        ):
+            live_tokens = forward_batch.batch_size * int(
+                forward_batch.spec_info.draft_token_num
+            )
+            if 0 < live_tokens < positions.shape[0]:
+                source_live_tokens = live_tokens
+                # Compressor state only belongs to logical verify tokens. The
+                # indexer still consumes physical rows from its padded metadata.
+                req = token_req_indices(forward_batch, num_tokens=live_tokens)
+                req = torch.cat(
+                    (req, req[-1:].expand(positions.shape[0] - live_tokens))
+                )
+                pos = positions
         hoisted_req = getattr(meta, "low_ratio_req_indices", None)
         hoisted_pos = getattr(meta, "low_ratio_pos_i64", None)
-        if hoisted_pos is None:
+        if source_live_tokens is None and hoisted_pos is None:
             req = token_req_indices(forward_batch, num_tokens=positions.shape[0])
             pos = positions
-        else:
+        elif source_live_tokens is None:
             # The hoisted rows list the live rows first. DP attention pads an eager
             # extend past them; an eager break in the late-layer tail sees fewer, and
             # there extend_seq_lens still spans the whole extend.
@@ -3693,7 +3734,16 @@ class DeepseekV4AttnBackend(
                         )
             return
         if run_compressor and layer.compressor is not None:
-            self._low_ratio_compress(layer, x, req, pos, forward_batch)
+            if source_live_tokens is None:
+                self._low_ratio_compress(layer, x, req, pos, forward_batch)
+            else:
+                self._low_ratio_compress(
+                    layer,
+                    _first_rows(x, source_live_tokens),
+                    req[:source_live_tokens],
+                    pos[:source_live_tokens],
+                    forward_batch,
+                )
         if run_indexer and layer.indexer is not None:
             self._low_ratio_index_topk(layer, x, q_lora, req, pos, forward_batch)
 
@@ -4578,7 +4628,28 @@ class DeepseekV4AttnBackend(
                     extra_topk_lengths,
                 )
 
-            if get_platform().is_sm120:
+            if (
+                "metax" in torch.__version__
+                and os.environ.get("SGLANG_METAX_FP8_KV_BF16_WORKSPACE") == "1"
+                and token_to_kv_pool.dtype is torch.float8_e4m3fn
+            ):
+                from sglang.kernels.ops.attention.dsv4.maca_fp8_sparse_decode import (
+                    decode as maca_selected_decode,
+                )
+
+                o = maca_selected_decode(
+                    q=q,
+                    k_cache=swa_k_cache,
+                    indices=swa_page_indices,
+                    topk_length=swa_topk_lengths,
+                    attn_sink=attn_sink,
+                    head_dim_v=self.head_dim_v,
+                    softmax_scale=self.softmax_scale,
+                    extra_k_cache=extra_k_cache,
+                    extra_indices=extra_indices,
+                    extra_topk_length=extra_topk_lengths,
+                )[0]
+            elif get_platform().is_sm120:
                 from sglang.kernels.ops.attention.flash_mla_sm120 import (
                     SM120_DECODE_MAX_TOKENS,
                     flash_mla_with_kvcache_sm120,
