@@ -26,17 +26,21 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_loader.weight_utils import (
     composed_weight_loader,
     sharded_weight_loader,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
+from sglang.srt.utils import (
+    is_cpu,
+    is_cuda,
+    is_npu,
+    is_xpu,
+    set_weight_attrs,
+)
 
-# ROCm uses the same imports: causal_conv1d.py falls back to the Triton kernels there.
-if is_cuda() or is_hip():
+if is_cuda():
     from sglang.kernels.ops.mamba.causal_conv1d_triton import (
         causal_conv1d_fn as causal_conv1d_fn_triton,
     )
@@ -48,7 +52,12 @@ if is_cuda() or is_hip():
         causal_conv1d_update,
     )
 elif is_npu():
-    from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
+    from sgl_kernel_npu.mamba.causal_conv1d import (
+        causal_conv1d_fn_npu as causal_conv1d_fn,
+    )
+    from sgl_kernel_npu.mamba.causal_conv1d import (
+        causal_conv1d_update_npu as causal_conv1d_update,
+    )
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
     # implementation for both the "native" and the "_triton" entry points so
@@ -222,11 +231,9 @@ class MambaMixer2(torch.nn.Module):
         # - NOTE: currently for the world size DOES NOT divide groups
         #   case, we only support the case when n_groups == 1
         if is_dp_attention_enabled():
-            parallel_group = "attn_tp"
             self.tp_size = get_parallel().attn_tp_size
             self.tp_rank = get_parallel().attn_tp_rank
         else:
-            parallel_group = "tp"
             self.tp_size = get_parallel().tp_size
             self.tp_rank = get_parallel().tp_rank
 
@@ -277,7 +284,8 @@ class MambaMixer2(torch.nn.Module):
                 bias=use_conv_bias,
                 quant_config=None,
                 prefix=f"{prefix}.conv1d",
-                parallel_group=parallel_group,
+                tp_rank=self.tp_rank,
+                tp_size=self.tp_size,
             )
 
             self.in_proj = MergedColumnParallelLinear(
@@ -292,7 +300,8 @@ class MambaMixer2(torch.nn.Module):
                 bias=use_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.in_proj",
-                parallel_group=parallel_group,
+                tp_rank=self.tp_rank,
+                tp_size=self.tp_size,
             )
         else:
             # This is the n_groups == 1 case,
@@ -304,7 +313,8 @@ class MambaMixer2(torch.nn.Module):
                 bias=use_conv_bias,
                 quant_config=None,
                 prefix=f"{prefix}.conv1d",
-                parallel_group=parallel_group,
+                tp_rank=self.tp_rank,
+                tp_size=self.tp_size,
             )
 
             self.in_proj = ColumnParallelLinear(
@@ -313,7 +323,8 @@ class MambaMixer2(torch.nn.Module):
                 bias=use_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.in_proj",
-                parallel_group=parallel_group,
+                tp_rank=self.tp_rank,
+                tp_size=self.tp_size,
             )
 
             # - because in_proj is a concatenation of 3 weights, we
@@ -404,19 +415,12 @@ class MambaMixer2(torch.nn.Module):
         self.dt_bias = nn.Parameter(torch.ones(num_heads // self.tp_size))
         self.use_rms_norm = use_rms_norm
 
-        set_weight_attrs(
-            self.D,
-            {"weight_loader": sharded_weight_loader(0, parallel_group=parallel_group)},
-        )
+        set_weight_attrs(self.D, {"weight_loader": sharded_weight_loader(0)})
         a_weight_loader = composed_weight_loader(
-            sharded_weight_loader(0, parallel_group=parallel_group),
-            lambda x: -torch.exp(x.float()),
+            sharded_weight_loader(0), lambda x: -torch.exp(x.float())
         )
         set_weight_attrs(self.A, {"weight_loader": a_weight_loader})
-        set_weight_attrs(
-            self.dt_bias,
-            {"weight_loader": sharded_weight_loader(0, parallel_group=parallel_group)},
-        )
+        set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
 
         # By default the stage boundary reduces the output under DP attention.
         if reduce_results is None:
@@ -427,7 +431,8 @@ class MambaMixer2(torch.nn.Module):
             bias=use_bias,
             input_is_parallel=True,
             quant_config=quant_config,
-            parallel_group=parallel_group,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
             reduce_results=reduce_results,
             use_dp_attention_reduce=reduce_results and is_dp_attention_enabled(),
             prefix=f"{prefix}.out_proj",

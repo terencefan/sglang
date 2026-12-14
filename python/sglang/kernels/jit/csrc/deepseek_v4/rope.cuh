@@ -32,7 +32,7 @@ struct FusedQKRopeParams {
 
 template <bool kUsePDL, bool kInverse, typename IndexType>
 __global__ __launch_bounds__(kBlockSize, 16)  //
-    void deepseek_rope_kernel(const __grid_constant__ FusedQKRopeParams param) {
+    void deepseek_rope_kernel(const  FusedQKRopeParams param) {
   using namespace device;
   using DType2 = packed_t<DType>;
 
@@ -105,7 +105,7 @@ struct FusedQKRopeKernel {
     auto K = SymbolicSize{"num_k_heads"};
     constexpr auto D = kRopeDim;
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
 
     TensorMatcher({B, Q, D})  //
         .with_strides({-1, -1, 1})

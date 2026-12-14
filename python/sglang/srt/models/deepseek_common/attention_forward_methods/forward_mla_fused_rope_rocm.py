@@ -1,28 +1,32 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import per_tensor_quant_mla_fp8
-from sglang.srt.environ import envs
-from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
-    get_kv_layers,
+    get_token_to_kv_pool,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
     _is_hip,
 )
 from sglang.srt.utils import BumpAllocator, get_bool_env_var
+from sgl_kernel import cutlass_scaled_batch_mm
+from sgl_kernel import scaled_int8_quant
 
 if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
 if _is_cuda:
-    from sglang.kernels.ops.gemm import bmm_fp8
+    try:
+        from sglang.kernels.ops.gemm import bmm_fp8
+    except:
+        bmm_fp8 = None
 
 if _is_hip:
     from sglang.kernels.ops.attention.rocm_mla_decode_rope import (
@@ -35,7 +39,6 @@ class DeepseekMLAFusedRopeRocmForwardMixin:
         self.rocm_fused_decode_mla = get_bool_env_var(
             "SGLANG_ROCM_FUSED_DECODE_MLA", "false"
         )
-        self.rocm_fused_mla_rope_fusion = envs.SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION.get()
 
     def forward_absorb_fused_mla_rope_prepare(
         self: DeepseekV2AttentionMLA,
@@ -44,7 +47,9 @@ class DeepseekMLAFusedRopeRocmForwardMixin:
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ):
-        enable_rope_fusion = self.rocm_fused_mla_rope_fusion
+        enable_rope_fusion = (
+            os.getenv("SGLANG_FUSED_MLA_ENABLE_ROPE_FUSION", "1") == "1"
+        )
         # NOTE: hidden_states can be a tuple for some quantization paths.
         # For shape/device/dtype, use the first tensor; still pass the original
         # hidden_states through linear ops which may accept tuple inputs.
@@ -129,10 +134,10 @@ class DeepseekMLAFusedRopeRocmForwardMixin:
             )
 
         # save current latent cache.
-        get_kv_layers().layer(self.attn_mqa.layer_id).store(
-            self.attn_mqa, KVWriteLoc.for_batch(forward_batch), k_input, None
+        get_token_to_kv_pool().set_kv_buffer(
+            self.attn_mqa, forward_batch.out_cache_loc, k_input, None
         )
-        key_cache_buf = get_kv_layers().read(self.attn_mqa.layer_id).key()
+        key_cache_buf = get_token_to_kv_pool().get_key_buffer(self.attn_mqa.layer_id)
         val_cache_buf = key_cache_buf[..., : self.kv_lora_rank]
 
         return (
@@ -196,8 +201,8 @@ class DeepseekMLAFusedRopeRocmForwardMixin:
 
         if enable_rope_fusion:
             k_input[..., self.kv_lora_rank :] = k_pe_output
-            get_kv_layers().layer(self.attn_mqa.layer_id).store(
-                self.attn_mqa, KVWriteLoc.for_batch(forward_batch), k_input, None
+            get_token_to_kv_pool().set_kv_buffer(
+                self.attn_mqa, forward_batch.out_cache_loc, k_input, None
             )
 
         attn_output = attn_output.view(-1, self.num_local_heads, self.kv_lora_rank)
@@ -221,6 +226,9 @@ class DeepseekMLAFusedRopeRocmForwardMixin:
                 self.w_scale,
                 torch.bfloat16,
             )
+        elif self.w_vc.dtype == torch.int8:
+            attn_output_quant_val, attn_output_quant_scale, _ = scaled_int8_quant(attn_output.transpose(0, 1).contiguous())
+            attn_bmm_output = cutlass_scaled_batch_mm(a = attn_output_quant_val, b = self.w_vc, scale_a = attn_output_quant_scale, scale_b = self.w_vc_scale, out_dtype = attn_output.dtype)
         else:
             attn_bmm_output = torch.bmm(attn_output.transpose(0, 1), self.w_vc)
         attn_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)

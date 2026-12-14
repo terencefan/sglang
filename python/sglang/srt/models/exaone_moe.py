@@ -26,25 +26,23 @@ from transformers import PretrainedConfig
 
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-from sglang.srt.layers.layer_boundary import (
-    append_stages,
-    declare_attn,
-    declare_ffn,
+from sglang.srt.layers.dp_attention import (
+    is_dp_attention_enabled,
 )
-from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
-    LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
-from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.moe import (
+    get_moe_a2a_backend,
+    reduce_moe_output,
+)
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
@@ -53,8 +51,6 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
-from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -62,9 +58,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import apply_qk_norm
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
-from sglang.srt.utils import LazyValue, is_cuda
+from sglang.srt.utils import LazyValue, add_prefix, is_cuda, make_layers
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +75,8 @@ class ExaoneMoEMLP(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         reduce_results: bool = True,
         prefix: str = "",
-        *,
-        parallel_group: LinearParallelGroup = "tp",
+        tp_rank: Optional[int] = None,
+        tp_size: Optional[int] = None,
     ) -> None:
         super().__init__()
         gateup_quant_config = quant_config
@@ -98,7 +93,8 @@ class ExaoneMoEMLP(nn.Module):
             bias=False,
             quant_config=gateup_quant_config,
             prefix=add_prefix("gate_up_proj", prefix),
-            parallel_group=parallel_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
@@ -107,7 +103,8 @@ class ExaoneMoEMLP(nn.Module):
             quant_config=down_quant_config,
             reduce_results=reduce_results,
             prefix=add_prefix("down_proj", prefix),
-            parallel_group=parallel_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
         if hidden_act != "silu":
             raise ValueError(
@@ -137,6 +134,7 @@ class ExaoneMoESparseMoEBlock(nn.Module):
     ):
         super().__init__()
         self.tp_size = get_parallel().tp_size
+        self.moe_ep_size = get_parallel().moe_ep_size
         self.layer_id = layer_id
         self.routed_scaling_factor = config.routed_scaling_factor
         self.alt_stream = alt_stream
@@ -174,7 +172,6 @@ class ExaoneMoESparseMoEBlock(nn.Module):
 
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
-            layer_id=self.layer_id,
             renormalize=config.norm_topk_prob,
             use_grouped_topk=True,
             num_expert_group=config.n_group,
@@ -183,10 +180,6 @@ class ExaoneMoESparseMoEBlock(nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=True,
             scoring_func="sigmoid",
-        )
-        self.topk.bind_runner_backend(
-            self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
         )
 
         if config.num_shared_experts is not None:
@@ -199,16 +192,14 @@ class ExaoneMoESparseMoEBlock(nn.Module):
                 reduce_results=False,
                 prefix=add_prefix("shared_experts", prefix),
                 **(
-                    dict(parallel_group="replicated")
-                    if (
-                        get_moe_a2a_backend().is_deepep()
-                        or get_moe_a2a_backend().is_ascend_ops()
-                    )
+                    dict(tp_rank=0, tp_size=1)
+                    if get_moe_a2a_backend().is_deepep()
                     else {}
                 ),
             )
 
         if get_moe_a2a_backend().is_deepep():
+            self.ep_size = get_parallel().moe_ep_size
             self.num_experts = (
                 config.num_experts + get_exec().moe.ep_num_redundant_experts
             )
@@ -233,6 +224,10 @@ class ExaoneMoESparseMoEBlock(nn.Module):
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
+                num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+                expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
+                    layer_id=self.layer_id,
+                ),
             )
         else:
             topk_output = self.topk.empty_topk_output(hidden_states.device)
@@ -275,7 +270,7 @@ class ExaoneMoESparseMoEBlock(nn.Module):
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        if get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
+        if get_moe_a2a_backend().is_deepep():
             return self._forward_deepep(hidden_states, forward_batch)
 
         if (
@@ -292,6 +287,7 @@ class ExaoneMoESparseMoEBlock(nn.Module):
 
         if shared_output is not None:
             final_hidden_states = final_hidden_states + shared_output
+        final_hidden_states = reduce_moe_output(final_hidden_states)
 
         return final_hidden_states.view(num_tokens, hidden_dim)
 
@@ -311,11 +307,10 @@ class ExaoneMoEAttention(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         bias: bool = False,
         prefix: str = "",
-        alt_stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
-        self.alt_stream = alt_stream
+        attn_tp_rank = get_parallel().attn_tp_rank
         attn_tp_size = get_parallel().attn_tp_size
 
         self.total_num_heads = num_heads
@@ -356,16 +351,17 @@ class ExaoneMoEAttention(nn.Module):
             bias=bias,
             quant_config=qkv_quant_config,
             prefix=add_prefix("qkv_proj", prefix),
-            parallel_group="attn_tp",
+            tp_rank=attn_tp_rank,
+            tp_size=attn_tp_size,
         )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
             bias=bias,
             quant_config=o_quant_config,
-            reduce_results=False,
             prefix=add_prefix("o_proj", prefix),
-            parallel_group="attn_tp",
+            tp_rank=attn_tp_rank,
+            tp_size=attn_tp_size,
         )
 
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -407,19 +403,16 @@ class ExaoneMoEAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if hidden_states.shape[0] == 0:
-            return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        q, k = apply_qk_norm(
-            q=q,
-            k=k,
-            q_norm=self.q_norm,
-            k_norm=self.k_norm,
-            head_dim=self.head_dim,
-            alt_stream=self.alt_stream,
-        )
+        q = q.reshape(-1, self.head_dim)
+        q = self.q_norm(q)
+        q = q.reshape(-1, self.num_heads * self.head_dim)
+
+        k = k.reshape(-1, self.head_dim)
+        k = self.k_norm(k)
+        k = k.reshape(-1, self.num_kv_heads * self.head_dim)
 
         if self.sliding_window or self.apply_rope_all_layers:
             q, k = self.rotary_emb(positions, q, k)
@@ -456,6 +449,8 @@ class ExaoneMoEDecoderLayer(nn.Module):
         attention_bias = getattr(config, "attention_bias", False) or getattr(
             config, "bias", False
         )
+        self.attn_tp_size = get_parallel().attn_tp_size
+        self.attn_tp_rank = get_parallel().attn_tp_rank
 
         self.self_attn = ExaoneMoEAttention(
             config=config,
@@ -470,11 +465,9 @@ class ExaoneMoEDecoderLayer(nn.Module):
             quant_config=quant_config,
             bias=attention_bias,
             prefix=add_prefix("self_attn", prefix),
-            alt_stream=alt_stream,
         )
 
-        attn, ffn = self.stage_facts(config, layer_id)
-        if ffn.sparse:
+        if config.is_moe_layer[layer_id]:
             self.mlp = ExaoneMoESparseMoEBlock(
                 layer_id=layer_id,
                 config=config,
@@ -488,31 +481,11 @@ class ExaoneMoEDecoderLayer(nn.Module):
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
-                reduce_results=False,
                 prefix=add_prefix("mlp", prefix),
             )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.attn_boundary, self.ffn_boundary = append_stages(
-            (attn, self.input_layernorm),
-            (ffn, self.post_attention_layernorm),
-        )
-
-    @staticmethod
-    def stage_facts(config: PretrainedConfig, layer_id: int):
-        """The stages the layer at ``layer_id`` declares, from the config: the
-        model's shared declaration function (see make_layers)."""
-        is_moe_layer = config.is_moe_layer
-        num_layers = config.num_hidden_layers
-        return (
-            declare_attn(),
-            declare_ffn(
-                sparse=is_moe_layer[layer_id],
-                next_layer_sparse=layer_id + 1 < num_layers
-                and is_moe_layer[layer_id + 1],
-            ),
         )
 
     def forward(
@@ -520,11 +493,13 @@ class ExaoneMoEDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        capture_output=None,
-    ) -> torch.Tensor:
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
-        )
+        residual: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
         # Self Attention
         hidden_states = self.self_attn(
@@ -533,11 +508,11 @@ class ExaoneMoEDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
 
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         # Fully Connected
-        hidden_states = self.mlp(hidden_states, forward_batch)
-        return self.ffn_boundary.finish(hidden_states, forward_batch)
+        hidden_states = self.mlp(hidden_states)
+
+        return hidden_states, residual
 
 
 class ExaoneMoEModel(nn.Module):
@@ -565,7 +540,7 @@ class ExaoneMoEModel(nn.Module):
         else:
             self.embed_tokens = PPMissingLayer()
 
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
+        self.layers, self.start_layer, self.end_layer = make_layers(
             config.num_hidden_layers,
             lambda idx, prefix: ExaoneMoEDecoderLayer(
                 layer_id=idx,
@@ -574,8 +549,9 @@ class ExaoneMoEModel(nn.Module):
                 prefix=prefix,
                 alt_stream=alt_stream,
             ),
+            pp_rank=self.pp_group.rank_in_group,
+            pp_size=self.pp_group.world_size,
             prefix=add_prefix("layers", prefix),
-            stage_facts=lambda idx: ExaoneMoEDecoderLayer.stage_facts(config, idx),
         )
 
         if self.pp_group.is_last_rank:
@@ -599,29 +575,34 @@ class ExaoneMoEModel(nn.Module):
                 hidden_states = self.embed_tokens(input_ids)
             else:
                 hidden_states = input_embeds
-            residual_batch.start(forward_batch)
+            residual = None
         else:
             assert pp_proxy_tensors is not None
-            hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
-                pp_proxy_tensors, forward_batch
-            )
+            hidden_states = pp_proxy_tensors["hidden_states"]
+            residual = pp_proxy_tensors["residual"]
 
-        aux_hidden_states = AuxHiddenStateList()
+        aux_hidden_states = []
         for i in range(self.start_layer, self.end_layer):
             with get_global_expert_distribution_recorder().with_current_layer(i):
-                hidden_states = self.layers[i](
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    capture_output=aux_hidden_states.capture
-                    if i in self.layers_to_capture
-                    else None,
+                if i in self.layers_to_capture:
+                    aux_hidden_states.append(hidden_states + residual)
+                layer = self.layers[i]
+                hidden_states, residual = layer(
+                    positions, hidden_states, forward_batch, residual
                 )
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
-        hidden_states = residual_batch.final_norm(
-            hidden_states, forward_batch, self.norm, skip_empty=True
-        )
+            return PPProxyTensors(
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                }
+            )
+        else:
+            if hidden_states.shape[0] != 0:
+                if residual is None:
+                    hidden_states = self.norm(hidden_states)
+                else:
+                    hidden_states, _ = self.norm(hidden_states, residual)
         if len(aux_hidden_states) == 0:
             return hidden_states
 
@@ -704,6 +685,47 @@ class ExaoneMoEForCausalLM(nn.Module):
         else:
             return hidden_states
 
+    @torch.no_grad()
+    def forward_split_prefill(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        split_interval: Tuple[int, int],  # [start, end) 0-based
+        input_embeds: torch.Tensor = None,
+    ):
+        start, end = split_interval
+        # embed
+        if start == 0:
+            if input_embeds is None:
+                forward_batch.hidden_states = self.model.embed_tokens(input_ids)
+            else:
+                forward_batch.hidden_states = input_embeds
+        # decoder layer
+        for i in range(start, end):
+            layer = self.model.layers[i]
+            forward_batch.hidden_states, forward_batch.residual = layer(
+                positions,
+                forward_batch.hidden_states,
+                forward_batch,
+                forward_batch.residual,
+            )
+
+        if end == self.model.config.num_hidden_layers:
+            # norm
+            hidden_states, _ = self.model.norm(
+                forward_batch.hidden_states, forward_batch.residual
+            )
+            forward_batch.hidden_states = hidden_states
+            # logits process
+            result = self.logits_processor(
+                input_ids, forward_batch.hidden_states, self.lm_head, forward_batch
+            )
+        else:
+            result = None
+
+        return result
+
     @property
     def start_layer(self):
         return self.model.start_layer
@@ -769,7 +791,6 @@ class ExaoneMoEForCausalLM(nn.Module):
             if name.startswith("model.vision_tower") and name not in params_dict:
                 continue
 
-            is_expert_weight = False
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
                     continue
@@ -791,11 +812,7 @@ class ExaoneMoEForCausalLM(nn.Module):
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
                         continue
-                    is_expert_weight = True
                     name = name.replace(weight_name, param_name)
-                    if name not in params_dict:
-                        # The expert's layer lives on another pipeline rank.
-                        continue
                     param = params_dict[name]
                     weight_loader = param.weight_loader
                     weight_loader(
@@ -807,8 +824,6 @@ class ExaoneMoEForCausalLM(nn.Module):
                     )
                     break
                 else:
-                    if is_expert_weight:
-                        continue
                     # Skip loading extra bias for GPTQ models.
                     if name.endswith(".bias") and name not in params_dict:
                         continue
@@ -849,8 +864,4 @@ class ExaoneMoEForCausalLM(nn.Module):
             self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
 
-class ExaoneMoeForCausalLM(ExaoneMoEForCausalLM):
-    pass
-
-
-EntryClass = [ExaoneMoEForCausalLM, ExaoneMoeForCausalLM]
+EntryClass = ExaoneMoEForCausalLM

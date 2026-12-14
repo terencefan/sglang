@@ -5,37 +5,35 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
+    EvictParams,
     IncLockRefResult,
     InsertParams,
     InsertResult,
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.common import free_swa_out_of_window_slots
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
     PoolTransferResult,
 )
-from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
-from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
     FreeDeviceKVFullOnly,
     RebuildFullToSWAMapping,
-    RecoverEvictedSWA,
     RecoverSWAWithLockedFull,
     SWARebuild,
 )
-from sglang.srt.mem_cache.unified_cache.component_type import (
-    BASE_COMPONENT_TYPE,
-    ComponentType,
-)
 from sglang.srt.mem_cache.unified_cache.components.base import (
+    BASE_COMPONENT_TYPE,
     CacheTransferPhase,
+    ComponentType,
     EvictLayer,
     ExternalLinkerLoadPhase,
     InternalStateBackup,
@@ -44,20 +42,20 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
     PreparePrefetchResult,
     TreeComponent,
     next_component_uuid,
-    windows_stand_alone,
 )
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-    from sglang.srt.mem_cache.kv.plan import TreeSlot
     from sglang.srt.mem_cache.unified_cache.cache_action import (
         CacheAction,
         ComponentAction,
     )
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
-    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.mem_cache.unified_radix_cache import (
+        NodeId,
+        UnifiedRadixCache,
+        UnifiedTreeNode,
+    )
 
 
 class SWAComponent(TreeComponent):
@@ -70,58 +68,28 @@ class SWAComponent(TreeComponent):
     value stays intact.
     """
 
-    family = TREE_WINDOW
+    def __init__(self, cache: UnifiedRadixCache, params: CacheInitParams):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 
-    @property
-    def window_sub_pool(self) -> str:
-        """The window sub-pool this slot keeps: the name a request's cursor
-        for this window goes by."""
-        name = self.__dict__.get("_window_sub_pool")
-        if name is None:
-            name = self.storage_and_sub_pool()[1]
-            self.__dict__["_window_sub_pool"] = name
-        return name
-
-    def __init__(
-        self, cache: UnifiedRadixCache, params: CacheInitParams, slot: TreeSlot
-    ):
-        # DeepSeek V4 HiSparse forces --disable-radix-cache, where this component
-        # only frees through free_swa_segment / free / free_group_*, which the
-        # HiSparse allocator defines.
-        assert params.token_to_kv_pool_allocator.has_window_pool, (
-            f"SWAComponent requires an SWA allocator, got {type(params.token_to_kv_pool_allocator)}"
+        assert isinstance(
+            params.token_to_kv_pool_allocator, SWATokenToKVPoolAllocator
+        ), (
+            f"SWAComponent requires SWATokenToKVPoolAllocator, got {type(params.token_to_kv_pool_allocator)}"
         )
-        if slot.window is None or slot.window <= 0:
-            raise ValueError("SWAComponent requires a positive window in its slot")
+        if params.sliding_window_size is None or params.sliding_window_size <= 0:
+            raise ValueError("SWAComponent requires a positive sliding_window_size")
 
-        super().__init__(cache, params, slot)
-        # The host pool of the slot's HiCache copies: the window sub-pool's
-        # own under unified memory, else the window host pool.
-        self.pool_name = PoolName.SWA if slot.host_pool is None else slot.host_pool
-        self._independent = windows_stand_alone(params.tree_slots)
+        super().__init__(cache, params)
         self._session_leaf_covered_len: dict[str, dict[UnifiedTreeNode, int]] = {}
-        # The history a prefix keeps, which every reader of the window needs
-        # (a fused draft's reads included); not the model's attention window.
-        self.sliding_window_size = slot.window
-        self.gates_prefix_match = params.swa_gates_prefix_match
+        self.sliding_window_size = params.sliding_window_size
         self.full_window_pages = (
             self.sliding_window_size + params.page_size - 1
         ) // params.page_size
         # HiCache state: set to host SWA pool when HiCache enabled
         self._swa_kv_pool_host = None
-        # The running device-eviction walk's leaf-collapse mode.
-        self._evict_device_collapse_leaves = True
 
     component_type = ComponentType.SWA
-    pool_name = PoolName.SWA
     _independent = False
-
-    def restore_buffer_mapping(self, full_indices, window_indices):
-        self.cache._apply_cache_action(
-            RebuildFullToSWAMapping(
-                [full_indices], [window_indices], component_type=self.component_type
-            )
-        )
 
     def _collect_unbacked_swa_nodes(
         self, node: UnifiedTreeNode
@@ -148,12 +116,7 @@ class SWAComponent(TreeComponent):
         while (
             cur is not self.tree_core.root_node and covered < self.sliding_window_size
         ):
-            # A copy in the same write-back batch already committed this SWA
-            # host value.
-            if (
-                cur.write_through_pending_id is not None
-                and not self.tree_core._is_round_write_pending(cur)
-            ):
+            if cur.write_through_pending_id is not None:
                 break
 
             cd = cur.component_data[ct]
@@ -258,23 +221,77 @@ class SWAComponent(TreeComponent):
                     )
 
     def _translate_full_to_swa(self, full_indices: torch.Tensor) -> torch.Tensor:
-        # Tree component values use int64 indices; the storage hands them so.
-        storage, sub_pool = self.storage_and_sub_pool()
-        return storage.window_ids(sub_pool, full_indices)
+        return self.cache.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
+            full_indices
+        )
 
     def _unified_allocator(self):
-        """The unified pool's allocator, or None when running on the static pool."""
+        """The unified SWA composite, or None when running on the static pool."""
+        from sglang.srt.mem_cache.allocator.unified_hybrid_swa import (
+            UnifiedSWAAllocatorBase,
+        )
+
         allocator = self.cache.token_to_kv_pool_allocator
-        if allocator.hands_out_virtual_ids:
+        if isinstance(allocator, UnifiedSWAAllocatorBase):
             return allocator
         return None
 
-    def _set_swa(
-        self, kept_full: torch.Tensor, incoming_full: torch.Tensor
-    ) -> torch.Tensor:
-        """Move incoming SWA rows to kept Full IDs and return their SWA indices."""
-        storage, sub_pool = self.storage_and_sub_pool()
-        return storage.rehome_window(sub_pool, kept_full, incoming_full)
+    def _page_pairs(
+        self, full_value: torch.Tensor, incoming_full_value: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Page ids of two token ranges that address the SAME logical tokens.
+
+        Dedupes by FIRST OCCURRENCE with one shared mask rather than
+        `torch.unique`: unique sorts by id value, and allocation hands out
+        virtual ids in no particular order, so sorting would pair page k of one
+        range with an unrelated page of the other. One mask keeps the pairing
+        positional, hence logical.
+        """
+        page_size = self.tree_core.page_size
+        kept = full_value.detach().to(torch.int64) // page_size
+        incoming = incoming_full_value.detach().to(torch.int64) // page_size
+        assert kept.numel() == incoming.numel(), (
+            f"locked-full recovery needs a 1:1 token correspondence, got "
+            f"{kept.numel()} kept vs {incoming.numel()} incoming"
+        )
+        starts = torch.ones_like(kept, dtype=torch.bool)
+        starts[1:] = kept[1:] != kept[:-1]
+        incoming_starts = torch.ones_like(incoming, dtype=torch.bool)
+        incoming_starts[1:] = incoming[1:] != incoming[:-1]
+        assert torch.equal(starts, incoming_starts), (
+            "the two ranges break into pages at different offsets, so no "
+            "page-granular ownership transfer expresses the token mapping"
+        )
+        return kept[starts], incoming[starts]
+
+    def _transfer_swa_pages(
+        self,
+        allocator,
+        full_value: torch.Tensor,
+        incoming_full_value: torch.Tensor,
+    ) -> None:
+        """Move swa page OWNERSHIP from the incoming ids onto the node's ids.
+
+        The static recipe re-points the node's locked full ids at the incoming
+        swa pages through `full_to_swa_index_mapping`. Under the unified pool
+        the swa sub-pool's v2p IS that mapping, so the same move is a rebind:
+        give the node's virtual pages the incoming pages' physical pages, then
+        tombstone the incoming ones. No page is allocated or freed, so no
+        capacity changes — only ownership does.
+        """
+        swa = allocator.swa_attn_allocator
+        kept_pages, incoming_pages = self._page_pairs(full_value, incoming_full_value)
+        physical = swa.virtual_to_physical[incoming_pages]
+        # `> 0` strict: -1 = tombstoned, 0 = the padding sink. The incoming ids
+        # were just allocated by the in-flight request, so every page must be
+        # live; a violation means we would hand the node the sink and serve
+        # zeros, which is worth a hard failure rather than silent corruption.
+        assert bool((physical > 0).all()), (
+            f"incoming swa pages must all be live, got {physical.tolist()}"
+        )
+        swa.bind(kept_pages, physical)
+        swa.virtual_to_physical.index_fill_(0, incoming_pages, -1)
+        swa.clear_inverse_history()
 
     def refresh_lru(
         self,
@@ -290,7 +307,6 @@ class SWAComponent(TreeComponent):
                 # MATCH_END / INSERT_END instead.
                 return
             case LRURefreshPhase.MATCH_END | LRURefreshPhase.INSERT_END:
-                joint_lru = self.tree_core.joint_lru
                 self.tree_core.lru_lists[
                     self.component_type
                 ].reset_node_and_window_ancestors_mru(
@@ -298,14 +314,7 @@ class SWAComponent(TreeComponent):
                     root_node,
                     self.sliding_window_size + self.tree_core.page_size,
                     self.node_has_component_data,
-                    on_refresh=(
-                        joint_lru.window_stamper()
-                        if joint_lru is not None
-                        and self.component_type == self.tree_core.joint_window_type
-                        else None
-                    ),
                 )
-
             case _:
                 raise ValueError(f"Unknown LRURefreshPhase: {phase}")
 
@@ -315,7 +324,10 @@ class SWAComponent(TreeComponent):
         sliding_window_size = self.sliding_window_size
         ct = self.component_type
         state = {"len": float("inf")}
-        gates_prefix_match = self.gates_prefix_match
+
+        # A per-request SWA ring is not stored in tree nodes, so its bookkeeping
+        # must not gate prefix matching.
+        swa_req_ring = is_swa_req_ring(self.cache.token_to_kv_pool_allocator)
 
         def validator(node: UnifiedTreeNode) -> bool:
             cd = node.component_data[ct]
@@ -323,7 +335,7 @@ class SWAComponent(TreeComponent):
             # — load_back will restore SWA from host before use.
             if cd.value is None and (match_device_only or cd.host_value is None):
                 state["len"] = 0
-                if not gates_prefix_match and (node.backuped or not node.evicted):
+                if swa_req_ring and (node.backuped or not node.evicted):
                     return True
                 return False
             state["len"] += len(node.key)
@@ -339,7 +351,7 @@ class SWAComponent(TreeComponent):
         best_value_len: int,
     ) -> MatchResult:
         ct = self.component_type
-        swa_boundary_len = result.device_prefix_len + result.host_hit_length
+        swa_boundary_len = len(result.device_indices) + result.host_hit_length
 
         # Full KV may extend beyond the latest reusable SWA window. The branching
         # point is the last page-aligned position within the Full-KV hit that lies
@@ -370,11 +382,8 @@ class SWAComponent(TreeComponent):
                 break
             node = node.parent
 
-        window_host_hit_lengths = {**result.window_host_hit_lengths, ct: swa_host_hit}
-        # The branch point reads only the match's joint lengths, which no
-        # window's finalizer changes, so every window gives the same one.
         return result._replace(
-            window_host_hit_lengths=window_host_hit_lengths,
+            swa_host_hit_length=max(result.swa_host_hit_length, swa_host_hit),
             swa_branching_seqlen=branching_seqlen,
         )
 
@@ -406,11 +415,7 @@ class SWAComponent(TreeComponent):
 
     def _publish_window(self, *, node, cache_actions):
         cache_actions.append(
-            SWARebuild(
-                node.id,
-                node.component_data[BASE_COMPONENT_TYPE].value,
-                component_type=self.component_type,
-            )
+            SWARebuild(node.id, node.component_data[BASE_COMPONENT_TYPE].value)
         )
 
     def _recover_from_incoming(
@@ -418,28 +423,16 @@ class SWAComponent(TreeComponent):
     ):
         full_cd = node.component_data[BASE_COMPONENT_TYPE]
         old_full = full_cd.value
-        if self._independent:
-            cache_actions.append(
-                RecoverEvictedSWA(
-                    component_type=self.component_type,
-                    kept_full=old_full,
-                    incoming_full=incoming_full,
-                )
-            )
-            self._publish_window(node=node, cache_actions=cache_actions)
-            return
         # A locked SWA tombstone also has Full locked, so only an unlocked
         # Full value can be replaced by the incoming ids.
         if full_cd.lock_ref > 0:
             cache_actions.append(
-                RecoverSWAWithLockedFull(
-                    node.id, old_full, incoming_full, component_type=self.component_type
-                )
+                RecoverSWAWithLockedFull(node.id, old_full, incoming_full)
             )
             return
         result.record_adopted_range(BASE_COMPONENT_TYPE, start, end)
         full_cd.value = incoming_full.clone()
-        cache_actions.append(FreeDeviceKVFullOnly([old_full], tree_owned=True))
+        cache_actions.append(FreeDeviceKVFullOnly([old_full]))
         self._publish_window(node=node, cache_actions=cache_actions)
 
     def update_component_on_insert_overlap(
@@ -455,14 +448,10 @@ class SWAComponent(TreeComponent):
         if params.prev_prefix_len >= total_prefix_len + prefix_len:
             return prefix_len
 
-        # Never recover below the request's protected prefix: the incoming row
-        # there holds the node's own canonical ids, so a lower window cursor
-        # would free pages the node keeps (mirrors the Rust core).
-        window_start = max(
-            params.get_evicted_seqlen(self.component_type), params.prev_prefix_len
-        )
+        window_start = params.get_evicted_seqlen(self.component_type)
+        if self._independent:
+            window_start = max(window_start, params.prev_prefix_len)
         consumed_from = prefix_len
-        duplicate_windows = []
         for fragment, start, end in self._segments(
             node=node, start=total_prefix_len, end=total_prefix_len + prefix_len
         ):
@@ -474,13 +463,6 @@ class SWAComponent(TreeComponent):
                 cache_actions=cache_actions,
             )
             if live_start is None:
-                duplicate_start = max(start, window_start)
-                if self._independent and duplicate_start < end:
-                    duplicate_windows.append(
-                        value_slice[
-                            duplicate_start - total_prefix_len : end - total_prefix_len
-                        ]
-                    )
                 continue
             result.record_adopted_range(self.component_type, live_start, end)
             self._recover_from_incoming(
@@ -495,12 +477,6 @@ class SWAComponent(TreeComponent):
             )
             if not self._independent:
                 consumed_from = min(consumed_from, live_start - total_prefix_len)
-        if duplicate_windows:
-            cache_actions.append(
-                FreeComponentDeviceSlot(
-                    duplicate_windows, component_type=self.component_type
-                )
-            )
         return consumed_from
 
     def _populate_range(
@@ -516,11 +492,7 @@ class SWAComponent(TreeComponent):
             )
             if live_start is None:
                 continue
-            parent = (
-                self._maybe_split_leaf_for_swa_lock(fragment, cache_actions)
-                if cap_leaf
-                else None
-            )
+            parent = self._maybe_split_leaf_for_swa_lock(fragment) if cap_leaf else None
             # Older fragments publish first so the tail remains more-MRU.
             if parent is not None:
                 self._publish_window(node=parent, cache_actions=cache_actions)
@@ -582,9 +554,7 @@ class SWAComponent(TreeComponent):
         )
 
     def _maybe_split_leaf_for_swa_lock(
-        self,
-        leaf: UnifiedTreeNode,
-        cache_actions: list[CacheAction | ComponentAction],
+        self, leaf: UnifiedTreeNode
     ) -> Optional[UnifiedTreeNode]:
         """Cap a fresh in-window SWA leaf at one page-aligned window so locking it pins
         only one window of SWA pool, not the whole (long chunked-prefill) leaf; return
@@ -607,11 +577,7 @@ class SWAComponent(TreeComponent):
             return None
 
         new_parent, action = self.tree_core._split_node(leaf.key, leaf, split_at)
-        assert action is None or action.ack_id is None, (
-            "fresh SWA leaf cannot be write-through-pending"
-        )
-        if action is not None:
-            cache_actions.append(action)
+        assert action is None, "fresh SWA leaf cannot be write-through-pending"
         return new_parent
 
     def redistribute_on_node_split(
@@ -687,7 +653,6 @@ class SWAComponent(TreeComponent):
         node: UnifiedTreeNode,
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
-        cache_actions: list[CacheAction | ComponentAction],
         target: EvictLayer = EvictLayer.DEVICE,
     ) -> tuple[int, int]:
         ct = self.component_type
@@ -703,7 +668,7 @@ class SWAComponent(TreeComponent):
             device_frees[self.component_type].append(
                 node.component_data[BASE_COMPONENT_TYPE].value
             )
-            freed = self.reclaimable_value_len(node)
+            freed = len(cd.value)
             self.tree_core.component_evictable_size_[ct] -= freed
             cd.value = None
 
@@ -730,17 +695,6 @@ class SWAComponent(TreeComponent):
     def eviction_priority(self, is_leaf: bool) -> int:
         return 0 if is_leaf else 1
 
-    def evict_device_start(
-        self, request_cnt: int, *, collapse_leaves: bool = True
-    ) -> None:
-        """Begin a device-eviction walk. Without ``collapse_leaves``, evicting an
-        entry on a device leaf strips this component only, leaving Full."""
-        super().evict_device_start(request_cnt)
-        self._evict_device_collapse_leaves = collapse_leaves
-
-    def collapses_leaves(self) -> bool:
-        return self._evict_device_collapse_leaves
-
     def _evict_device_start(self, request_cnt: int) -> None:
         """Begin the device-eviction walk from this component's LRU cursor."""
         self._evict_device_request_cnt = request_cnt
@@ -758,7 +712,6 @@ class SWAComponent(TreeComponent):
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
-        cache_actions: list[CacheAction | ComponentAction],
     ) -> NodeId | InternalStateBackup | None:
         """Advance one device-eviction step and return a leaf, if selected.
 
@@ -786,10 +739,8 @@ class SWAComponent(TreeComponent):
 
         x = self._evict_device_cursor
         assert x.component_data[ct].value is not None
-        if (
-            self._evict_device_collapse_leaves
-            and x in self.tree_core.evictable_device_leaves
-            and (not enabled or self._can_evict_leaf_atomically(x))
+        if x in self.tree_core.evictable_device_leaves and (
+            not enabled or self._can_evict_leaf_atomically(x)
         ):
             self._evict_device_cursor = (
                 lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
@@ -813,12 +764,10 @@ class SWAComponent(TreeComponent):
                 for node in self._collect_unbacked_swa_nodes(x)
             )
             if needed:
-                if not self._independent and ct == self.tree_core.slot_id(TREE_WINDOW):
-                    # The tree's one window defers its backup to the controller
-                    # and resumes the tombstone after it, as the native core
-                    # does.
+                if ct == ComponentType.SWA:
                     return InternalStateBackup(node_id=x.id, num_tokens=needed)
-                # Stand-alone windows back up inline, each alike.
+                # Custom SWA component types use Python's inherited inline
+                # path; the shared finish hook is for built-in SWA only.
                 if (
                     self._swa_kv_pool_host is not None
                     and self._swa_kv_pool_host.available_size() < needed
@@ -832,15 +781,9 @@ class SWAComponent(TreeComponent):
             tracker=tracker,
             device_frees=device_frees,
             host_frees=host_frees,
-            cache_actions=cache_actions,
         )
         self.tree_core._cascade_evict(
-            x,
-            self,
-            tracker,
-            device_frees=device_frees,
-            host_frees=host_frees,
-            cache_actions=cache_actions,
+            x, self, tracker, device_frees=device_frees, host_frees=host_frees
         )
         if enabled:
             self._evict_device_cursor = lru.cursor_next()
@@ -851,7 +794,6 @@ class SWAComponent(TreeComponent):
         if self.tree_core.enable_session_radix_cache:
             self.tree_core.lru_lists[self.component_type].cursor_end()
         self._evict_device_cursor = None
-        self._evict_device_collapse_leaves = True
 
     def acquire_component_lock(
         self,
@@ -891,7 +833,7 @@ class SWAComponent(TreeComponent):
                     if lru.in_list(cur):
                         lru.remove_node(cur)
                 else:
-                    key_len = self.reclaimable_value_len(cur)
+                    key_len = len(value)
                     self.tree_core.component_evictable_size_[ct] -= key_len
                     self.tree_core.component_protected_size_[ct] += key_len
             if lock_host:
@@ -901,7 +843,7 @@ class SWAComponent(TreeComponent):
             covered += len(cur.key)
             if covered >= sliding_window_size:
                 if comp.metadata.get(uuid_key) is None:
-                    comp.metadata[uuid_key] = next_component_uuid(ct)
+                    comp.metadata[uuid_key] = next_component_uuid()
                 swa_uuid = comp.metadata[uuid_key]
             cur = cur.parent
 
@@ -940,7 +882,7 @@ class SWAComponent(TreeComponent):
                         if not host_lru.in_list(cur):
                             host_lru.insert_mru(cur)
                 else:
-                    key_len = self.reclaimable_value_len(cur)
+                    key_len = len(value)
                     self.tree_core.component_evictable_size_[ct] += key_len
                     self.tree_core.component_protected_size_[ct] -= key_len
             if lock_host:
@@ -962,7 +904,6 @@ class SWAComponent(TreeComponent):
         swa_uuid_for_lock: Optional[int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
-        cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
         """Early-release the SWA lock along [node, swa_uuid_for_lock]; this
         method touches only SWA state. The wrapping ``dec_swa_lock_only`` also
@@ -986,7 +927,7 @@ class SWAComponent(TreeComponent):
             if cd.lock_ref == 0:
                 self.tree_core._update_evictable_leaf_sets(cur)
             if cd.lock_ref == 0 and cd.value is not None:
-                value_len = self.reclaimable_value_len(cur)
+                value_len = len(cd.value)
                 self.tree_core.component_protected_size_[ct] -= value_len
                 self.tree_core.component_evictable_size_[ct] += value_len
                 if self.tree_core._is_device_leaf(cur):
@@ -996,7 +937,6 @@ class SWAComponent(TreeComponent):
                         target=EvictLayer.DEVICE,
                         device_frees=device_frees,
                         host_frees=host_frees,
-                        cache_actions=cache_actions,
                     )
 
             if swa_uuid_for_lock and cd.metadata.get("uuid") == swa_uuid_for_lock:
@@ -1013,7 +953,7 @@ class SWAComponent(TreeComponent):
         # Unfinished requests can already have an SWA-evicted prefix; preserve
         # that boundary so insertion creates a tombstone instead of live SWA KV.
         insert_params.set_evicted_seqlen(
-            self.component_type, req.kv.get_evicted_seqlen(self.window_sub_pool)
+            self.component_type, req.kv.get_evicted_seqlen(self.component_type)
         )
 
         # A recurrent checkpoint must stay attached to its exact token prefix.
@@ -1035,15 +975,16 @@ class SWAComponent(TreeComponent):
         return effective_cache_len
 
     def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
-        self.cache.kv_storage().advance(
+        if self.sliding_window_size is None:
+            return
+        free_swa_out_of_window_slots(
             req,
             pre_len,
-            window=self.sliding_window_size,
-            retain_floor=self.cache.swa_retain_floor(
-                req, window=self.sliding_window_size
-            ),
-            window_sub_pool=self.window_sub_pool,
-            shares_prefixes=True,
+            sliding_window_size=self.sliding_window_size,
+            page_size=self.cache.page_size,
+            req_to_token_pool=self.cache.req_to_token_pool,
+            token_to_kv_pool_allocator=self.cache.token_to_kv_pool_allocator,
+            retain_floor=self.cache.swa_retain_floor(req),
         )
 
     def free_out_of_window_slots(
@@ -1051,7 +992,7 @@ class SWAComponent(TreeComponent):
     ) -> None:
         self._free_out_of_window_slots(req, pre_len)
         insert_params.set_evicted_seqlen(
-            self.component_type, req.kv.get_evicted_seqlen(self.window_sub_pool)
+            self.component_type, req.kv.get_evicted_seqlen(self.component_type)
         )
 
     def cleanup_after_caching_req(
@@ -1085,36 +1026,29 @@ class SWAComponent(TreeComponent):
         # unified_kv keeps SWA as a device-only ring -- nothing to prefetch into.
         if self._swa_kv_pool_host is None:
             return PreparePrefetchResult()
-        num_pages = min(prefetch_tokens // self.cache.page_size, self.full_window_pages)
+        sw_pages = self.full_window_pages
+        if sw_pages == 0:
+            return PreparePrefetchResult()
+        prefetch_pages = prefetch_tokens // self.cache.page_size
+        if prefetch_pages >= sw_pages:
+            num_pages = sw_pages
+        elif prefetch_pages > 0 and self.tree_core.is_root(node_id):
+            # At root the sequence is shorter than the window, so its whole
+            # SWA is the window -- complete, not a partial fetch.
+            num_pages = prefetch_pages
+        else:
+            # Mid-tree short span: the window head would have to come from the
+            # device prefix, which the match validator does not promise.
+            return PreparePrefetchResult()
         return PreparePrefetchResult(staging_tokens=num_pages * self.cache.page_size)
 
     def alloc_prefetch_staging(self, num_tokens: int) -> Optional[torch.Tensor]:
         assert self._swa_kv_pool_host is not None
         host_indices = self._swa_kv_pool_host.alloc(num_tokens)
         if host_indices is None:
-            self.cache.evict_host(num_tokens, self.component_type)
+            self.cache.evict_host(num_tokens, ComponentType.SWA)
             host_indices = self._swa_kv_pool_host.alloc(num_tokens)
         return host_indices
-
-    def buffer_backup_keys(
-        self, node: UnifiedTreeNode, hash_values: list[str]
-    ) -> dict[PoolName, list[str]]:
-        # Buffer mode stages the node's own SWA rows, one key per page from
-        # the chain's tail, so admission needs no transfer (and no device op).
-        if not self.tree_core.is_host_memory_buffer_only:
-            return {}
-        cd = node.component_data[self.component_type]
-        if not self.tree_core.has_swa_host_pool or cd.value is None:
-            return {self.pool_name: []}
-        rows = (
-            node.component_data[BASE_COMPONENT_TYPE].value
-            if self._unified_allocator() is not None
-            else cd.value
-        )
-        num_pages = len(rows) // self._swa_kv_pool_host.page_size
-        if num_pages == 0 or num_pages > len(hash_values):
-            return {self.pool_name: []}
-        return {self.pool_name: list(hash_values[-num_pages:])}
 
     def build_hicache_transfers(
         self,
@@ -1139,16 +1073,22 @@ class SWAComponent(TreeComponent):
             if not unbacked_swa_nodes:
                 return None
             unbacked_swa_nodes.reverse()
-            # The unified pool names window rows by the owner's token ids; the
-            # transfer translates them when it is submitted, after any move.
-            value_type = (
-                BASE_COMPONENT_TYPE if self._unified_allocator() is not None else ct
-            )
             return [
                 PoolTransfer(
-                    name=self.pool_name,
-                    device_indices=torch.cat(
-                        [n.component_data[value_type].value for n in unbacked_swa_nodes]
+                    name=PoolName.SWA,
+                    device_indices=(
+                        self._translate_full_to_swa(
+                            torch.cat(
+                                [
+                                    n.component_data[BASE_COMPONENT_TYPE].value
+                                    for n in unbacked_swa_nodes
+                                ]
+                            )
+                        )
+                        if self._unified_allocator() is not None
+                        else torch.cat(
+                            [n.component_data[ct].value for n in unbacked_swa_nodes]
+                        )
                     ).to(torch.int64),
                     nodes_to_load=[n.id for n in unbacked_swa_nodes],
                 )
@@ -1184,7 +1124,7 @@ class SWAComponent(TreeComponent):
 
             return [
                 PoolTransfer(
-                    name=self.pool_name,
+                    name=PoolName.SWA,
                     host_indices=torch.cat(backed_up),
                     device_indices=None,
                     nodes_to_load=[n.id for n in nodes],
@@ -1200,7 +1140,7 @@ class SWAComponent(TreeComponent):
                 return None
             return [
                 PoolTransfer(
-                    name=self.pool_name,
+                    name=PoolName.SWA,
                     host_indices=cd.host_value[-num_pages * self.tree_core.page_size :],
                     keys=node.hash_value[-num_pages:],
                     hit_policy=PoolHitPolicy.TRAILING_PAGES,
@@ -1215,7 +1155,7 @@ class SWAComponent(TreeComponent):
                 return None
             return [
                 PoolTransfer(
-                    name=self.pool_name,
+                    name=PoolName.SWA,
                     keys=["__placeholder__"] * num_pages,
                     hit_policy=PoolHitPolicy.TRAILING_PAGES,
                 )
@@ -1241,7 +1181,7 @@ class SWAComponent(TreeComponent):
 
             num_pages = len(value) // page
             return PoolTransfer(
-                name=self.pool_name,
+                name=PoolName.SWA,
                 device_indices=value[-num_pages * page :].to(torch.int64),
                 keys=node.hash_value[-num_pages:],
                 hit_policy=PoolHitPolicy.TRAILING_PAGES,
@@ -1257,18 +1197,17 @@ class SWAComponent(TreeComponent):
             return None
 
         transfer = PoolTransfer(
-            name=self.pool_name,
+            name=PoolName.SWA,
             keys=tail_keys,
             hit_policy=PoolHitPolicy.TRAILING_PAGES,
         )
         if phase == LinkerTransferPhase.LOAD:
             num_tokens = len(tail_keys) * page
-            storage, sub_pool = self.storage_and_sub_pool()
-            if not storage.units_fit(sub_pool, num_tokens):
-                self.cache.evict_for_alloc(
-                    KVDemand(window_tokens={sub_pool: num_tokens})
-                )
-            transfer.device_indices = storage.take_units(sub_pool, num_tokens)
+            allocator = self.cache.token_to_kv_pool_allocator.swa_attn_allocator
+            shortfall = max(0, num_tokens - allocator.available_size())
+            if shortfall:
+                self.cache.evict(EvictParams(swa_num_tokens=shortfall))
+            transfer.device_indices = allocator.alloc(num_tokens)
             if transfer.device_indices is None:
                 return None
             transfer.device_indices = transfer.device_indices.to(torch.int64)
@@ -1281,26 +1220,39 @@ class SWAComponent(TreeComponent):
         full_transfer: PoolTransfer,
         transfer: PoolTransfer,
         prefix_len: int,
+        *,
+        insert_result: Optional[InsertResult] = None,
+        canonical_full: Optional[torch.Tensor] = None,
     ) -> Optional[PoolTransfer]:
-        storage, sub_pool = self.storage_and_sub_pool()
         if phase == ExternalLinkerLoadPhase.ABORT:
-            storage.release_taken(sub_pool, transfer.device_indices)
+            self.cache.token_to_kv_pool_allocator.swa_attn_allocator.free(
+                transfer.device_indices
+            )
             return None
 
+        allocator = self.cache.token_to_kv_pool_allocator
         if phase == ExternalLinkerLoadPhase.PREPARE:
             swa_len = len(transfer.device_indices)
-            storage.bind_window(
-                sub_pool,
-                full_transfer.device_indices[-swa_len:],
-                transfer.device_indices,
+            allocator.set_full_to_swa_mapping(
+                full_transfer.device_indices[-swa_len:], transfer.device_indices
             )
             page = self.cache.page_size
             window = ((self.sliding_window_size + page - 1) // page) * page
             boundary = max(0, prefix_len - window)
+            if req.kv is None:
+                from sglang.srt.managers.schedule_batch import ReqKvInfo
+
+                req.kv = ReqKvInfo(kv_allocated_len=prefix_len)
             req.kv.set_evicted_seqlen(
-                self.window_sub_pool,
-                max(req.kv.get_evicted_seqlen(self.window_sub_pool), boundary),
+                self.component_type,
+                max(req.kv.get_evicted_seqlen(self.component_type), boundary),
             )
+            return transfer
+
+        assert phase == ExternalLinkerLoadPhase.COMMIT
+        assert insert_result is not None and canonical_full is not None
+        assert len(canonical_full) == len(transfer.device_indices)
+        allocator.set_full_to_swa_mapping(canonical_full, transfer.device_indices)
         return transfer
 
     def commit_hicache_transfer(
@@ -1354,11 +1306,7 @@ class SWAComponent(TreeComponent):
             assert offset == len(xfer.host_indices)
             # rebuild the mapping for the loaded SWA chunk, defer to orchestrator level
             if full_chunks:
-                cache_actions.append(
-                    RebuildFullToSWAMapping(
-                        full_chunks, swa_chunks, component_type=self.component_type
-                    )
-                )
+                cache_actions.append(RebuildFullToSWAMapping(full_chunks, swa_chunks))
             return
 
         if phase == CacheTransferPhase.PREFETCH:
@@ -1378,9 +1326,7 @@ class SWAComponent(TreeComponent):
     ) -> None:
         if host_indices is not None and host_indices.numel() > 0:
             cache_actions.append(
-                FreeComponentHostSlot(
-                    [host_indices], component_type=self.component_type
-                )
+                FreeComponentHostSlot([host_indices], component_type=ComponentType.SWA)
             )
 
     def _attach_swa_host_value(
@@ -1408,7 +1354,7 @@ class SWAComponent(TreeComponent):
     ) -> None:
         """Fill the prefetched SWA window onto the leaf→anchor path.
 
-        All-or-nothing over the staged window: ``loaded_pages`` is the cross-rank
+        All-or-nothing over one full window: ``loaded_pages`` is the cross-rank
         MIN, so ``loaded_pages < window_pages`` drops the whole window (keeps the
         tree identical across TP ranks). Otherwise map the buffer to token range
         ``[loaded_start, total_len)`` and walk leaf→anchor, filling SWA
@@ -1423,7 +1369,7 @@ class SWAComponent(TreeComponent):
             host_indices.numel() // page_size if host_indices is not None else 0
         )
         loaded_pages = (
-            pool_storage_result.extra_pool_hit_pages.get(self.pool_name, 0)
+            pool_storage_result.extra_pool_hit_pages.get(PoolName.SWA, 0)
             if pool_storage_result
             else 0
         )
@@ -1433,6 +1379,13 @@ class SWAComponent(TreeComponent):
             and insert_result.inserted_host_node is not None
             else None
         )
+        if anchor is not self.tree_core.root_node:
+            # Cache-mode graft commit only (buffer fills never reach here):
+            # a hit-shrunk window mid-tree is missing its head — drop it.
+            # Root anchors are complete windows of their own.
+            if window_require_pages < self.full_window_pages:
+                self._release_swa_host(host_indices, cache_actions)
+                return
         if (
             target is None
             or window_require_pages == 0
@@ -1481,7 +1434,6 @@ class SWAComponent(TreeComponent):
         tracker: dict[ComponentType, int],
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
-        cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
         """Evict SWA host resources.
         Internal nodes: private tombstone (free SWA host only).
@@ -1501,9 +1453,7 @@ class SWAComponent(TreeComponent):
             if x in self.tree_core.evictable_host_leaves and (
                 not enabled or self._can_evict_leaf_atomically(x)
             ):
-                self.tree_core._evict_host_leaf(
-                    x, tracker, device_frees, host_frees, cache_actions=cache_actions
-                )
+                self.tree_core._evict_host_leaf(x, tracker, device_frees, host_frees)
             else:
                 assert cd.host_value is not None
                 self.tree_core._evict_component_and_detach_lru(
@@ -1513,7 +1463,6 @@ class SWAComponent(TreeComponent):
                     tracker=tracker,
                     device_frees=device_frees,
                     host_frees=host_frees,
-                    cache_actions=cache_actions,
                 )
                 self.tree_core._cascade_evict(
                     x,
@@ -1522,7 +1471,6 @@ class SWAComponent(TreeComponent):
                     device_frees=device_frees,
                     host_frees=host_frees,
                     target=EvictLayer.HOST,
-                    cache_actions=cache_actions,
                 )
             if enabled:
                 x = host_lru.cursor_next(host_lock=True)
@@ -1535,62 +1483,62 @@ class SWAComponent(TreeComponent):
         if self._swa_kv_pool_host is None:
             return
         for host_value in host_values:
-            self.cache.host_pool_group.free(host_value, pool=self.pool_name)
+            self.cache.host_pool_group.free(host_value, pool=PoolName.SWA)
 
     def apply_component_action(self, action: ComponentAction) -> None:
-        storage, sub_pool = self.storage_and_sub_pool()
+        alloc = self.cache.token_to_kv_pool_allocator
         if isinstance(action, FreeComponentDeviceSlot):
             for indices in action.indices:
                 # Component values are page-aligned copies of a kv row.
-                storage.free_units(sub_pool, indices)
+                alloc.free_swa_segment(indices, start_pos=0)
             return
         if isinstance(action, FreeComponentHostSlot):
             for host_indices in action.host_indices:
                 if host_indices is not None and host_indices.numel() > 0:
                     self.cache.cache_controller.append_host_mem_release(
                         extra_pools=[
-                            PoolTransfer(name=self.pool_name, host_indices=host_indices)
+                            PoolTransfer(name=PoolName.SWA, host_indices=host_indices)
                         ]
                     )
             return
         if isinstance(action, RebuildFullToSWAMapping):
             assert len(action.full_indices) == len(action.swa_indices)
             for full, swa in zip(action.full_indices, action.swa_indices):
-                storage.bind_window(sub_pool, full, swa)
-            return
-        if isinstance(action, RecoverEvictedSWA):
-            self._set_swa(action.kept_full, action.incoming_full)
+                alloc.set_full_to_swa_mapping(full, swa)
             return
         if isinstance(action, RecoverSWAWithLockedFull):
             # Keep the locked full; hand the node the INCOMING ids' swa pages,
             # freeing only the incoming full, then store the swa on the node.
-            swa_value = self._set_swa(action.kept_full, action.incoming_full)
-            storage.release_rehomed_owner_rows(action.incoming_full)
+            unified = self._unified_allocator()
+            if unified is not None:
+                # No `full_to_swa_index_mapping` here: the swa sub-pool's v2p IS
+                # the mapping. Rebind page ownership, then free through the
+                # composite -- its `swa_v2p_pages > 0` filter skips the
+                # just-tombstoned swa side, releasing only the full one.
+                self._transfer_swa_pages(
+                    unified, action.kept_full, action.incoming_full
+                )
+                unified.free(action.incoming_full)
+                self.tree_core.set_component_device_value(
+                    action.node_id,
+                    self.component_type,
+                    self._translate_full_to_swa(action.kept_full),
+                )
+                return
+            swa_value = self._translate_full_to_swa(action.incoming_full)
+            alloc.set_full_to_swa_mapping(action.kept_full, swa_value)
+            alloc.clear_full_to_swa_mapping(action.incoming_full)
+            alloc.free_full_segment(action.incoming_full, start_pos=0)
             self.tree_core.set_component_device_value(
                 action.node_id, self.component_type, swa_value
             )
             return
         if isinstance(action, SWARebuild):
-            if not self._independent:
-                self.tree_core.set_component_device_value(
-                    action.node_id,
-                    self.component_type,
-                    self._translate_full_to_swa(action.source_value),
-                )
-                return
-            # A later window hook may split this span before actions execute.
-            # Publish every resulting fragment, including the new ancestors.
-            node = self.tree_core.node_by_id(action.node_id)
-            remaining = action.source_value.numel()
-            while remaining:
-                count = len(node.key)
-                assert 0 < count <= remaining
-                source = action.source_value[remaining - count : remaining]
-                self.tree_core.set_component_device_value(
-                    node.id, self.component_type, self._translate_full_to_swa(source)
-                )
-                remaining -= count
-                node = node.parent
+            # Translate the node's source full value to SWA and store it on the node.
+            swa_value = self._translate_full_to_swa(action.source_value)
+            self.tree_core.set_component_device_value(
+                action.node_id, self.component_type, swa_value
+            )
             return
         raise AssertionError(
             f"SWAComponent: unhandled ComponentAction {type(action).__name__}"

@@ -12,13 +12,7 @@ import inspect
 import torch
 
 from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
-from sglang.multimodal_gen.configs.pipeline_configs.base import (
-    PipelineConfig,
-    TextConditioningOutput,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.kandinsky6 import (
-    Kandinsky6TI2VAPipelineConfig,
-)
+from sglang.multimodal_gen.configs.pipeline_configs.base import TextConditioningOutput
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
     prefer_conditioning_cache,
@@ -50,7 +44,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     VerificationResult,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.common import upload_without_sync
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision_override,
@@ -111,26 +104,6 @@ def _data_parallel_text_encode(forward_fn, forward_kwargs: dict, group):
         attentions=_gather_seq(local_out.attentions),
         attention_mask=_gather(local_out.attention_mask),
     )
-
-
-def _text_encoder_max_length_is_fixed(
-    pipeline_config: PipelineConfig, encoder_index: int
-) -> bool:
-    """True when ``encoder_index``'s tokenizer ``max_length`` is
-    architecturally fixed and must never be overridden by a request's
-    ``max_sequence_length``.
-
-    Flux v1's encoder 0 and Kandinsky6 TI2VA's encoder 1 are both CLIP with
-    a fixed 77-token pooled-embedding context; overriding it corrupts CLIP
-    tokenization. Every other encoder (Flux v1's encoder 1 T5, Kandinsky6's
-    encoder 0 Reason1/Qwen, and every other pipeline's encoders) is meant to
-    take the request's override, so this returns False for them.
-    """
-    if pipeline_config.is_flux_v1():
-        return encoder_index == 0
-    if isinstance(pipeline_config, Kandinsky6TI2VAPipelineConfig):
-        return encoder_index == 1
-    return False
 
 
 def stack_tensors(name: str, tensors: list[torch.Tensor]) -> torch.Tensor:
@@ -412,7 +385,11 @@ class TextEncodingStage(ConditionEncodingStage):
         result.add_check(
             "negative_prompt",
             batch.negative_prompt,
-            lambda x: not batch.do_classifier_free_guidance or isinstance(x, str),
+            lambda x: (
+                not batch.do_classifier_free_guidance
+                or V.string_not_none(x)
+                or isinstance(x, str)
+            ),
         )
         result.add_check(
             "do_classifier_free_guidance",
@@ -510,6 +487,8 @@ class TextEncodingStage(ConditionEncodingStage):
         max_length: int | None = None,
         truncation: bool | None = None,
         padding: bool | str | None = None,
+        return_overflowing_tokens=None,
+        return_length=None,
     ):
         """
         Encode plain text using selected text encoder(s) and return embeddings.
@@ -614,17 +593,11 @@ class TextEncodingStage(ConditionEncodingStage):
                 encoder_config.tokenizer_kwargs,
                 **text_encoder_extra_arg,
             )
-            # Pass max_length to tokenizer if specified in the request, except
-            # for a text encoder whose context is architecturally fixed (see
-            # _text_encoder_max_length_is_fixed).
-            if max_length is not None and not _text_encoder_max_length_is_fixed(
-                server_args.pipeline_config, i
-            ):
+            # Pass max_length to tokenizer if specified in the request. Flux v1 encoder 0
+            # is CLIP with a fixed 77-token context; overriding breaks tokenization.
+            is_flux_v1 = server_args.pipeline_config.is_flux_v1()
+            if max_length is not None and not (is_flux_v1 and i == 0):
                 tok_kwargs["max_length"] = max_length
-            if truncation is not None:
-                tok_kwargs["truncation"] = truncation
-            if padding is not None:
-                tok_kwargs["padding"] = padding
 
             text_inputs: dict = server_args.pipeline_config.tokenize_prompt(
                 processed_text_list, tokenizer, tok_kwargs
@@ -640,7 +613,7 @@ class TextEncodingStage(ConditionEncodingStage):
             )
 
             def encode_conditioning():
-                text_inputs = upload_without_sync(host_inputs, target_device)
+                text_inputs = host_inputs.to(target_device, non_blocking=True)
 
                 input_ids = text_inputs["input_ids"]
                 attention_mask = (
@@ -654,6 +627,10 @@ class TextEncodingStage(ConditionEncodingStage):
                 }
                 if attention_mask is not None:
                     encoder_forward_kwargs["attention_mask"] = attention_mask
+                # Text encoding consumes the complete prompt in one pass, so an
+                # autoregressive KV cache is unnecessary. Pass the flag only when
+                # the encoder exposes it to remain compatible with encoders whose
+                # forward signature does not accept ``use_cache``.
                 if "use_cache" in inspect.signature(text_encoder.forward).parameters:
                     encoder_forward_kwargs["use_cache"] = False
                 self._begin_text_encoder_use(i)

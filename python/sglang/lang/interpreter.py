@@ -6,7 +6,6 @@ import copy
 import multiprocessing
 import queue
 import threading
-import traceback
 import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +32,11 @@ from sglang.lang.ir import (
     SglVarScopeEnd,
     SglVideo,
 )
-from sglang.utils import encode_image_base64, encode_video_base64
+from sglang.utils import (
+    encode_image_base64,
+    encode_video_base64,
+    get_exception_traceback,
+)
 
 
 def run_internal(state, program, func_args, func_kwargs, sync):
@@ -428,7 +431,7 @@ class StreamExecutor:
             try:
                 self._execute(expr)
             except Exception as e:
-                warnings.warn(f"Error in stream_executor: {traceback.format_exc()}")
+                warnings.warn(f"Error in stream_executor: {get_exception_traceback()}")
                 error = e
                 break
             self.queue.task_done()

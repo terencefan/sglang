@@ -2,8 +2,9 @@
 Run few-shot GSM-8K evaluation.
 
 .. deprecated::
-    This module is deprecated. Use ``sgl-eval run gsm8k`` or
-    ``sglang.test.sgl_eval_utils.run_sgl_eval`` instead.
+    This module is deprecated. Use ``sglang.test.run_eval`` with
+    ``eval_name="gsm8k"`` instead, which routes through the unified
+    Chat API evaluation framework with dump_metric support.
 
 Usage:
 python3 -m sglang.test.few_shot_gsm8k --num-questions 200
@@ -57,7 +58,7 @@ def get_answer_value(answer_str):
 def run_eval(args):
     warnings.warn(
         "sglang.test.few_shot_gsm8k is deprecated. "
-        "Use `sgl-eval run gsm8k` or sglang.test.sgl_eval_utils.run_sgl_eval instead.",
+        "Use sglang.test.run_eval with eval_name='gsm8k' instead.",
         DeprecationWarning,
         stacklevel=2,
     )
@@ -117,25 +118,9 @@ def run_eval(args):
     )
     latency = time.perf_counter() - tic
 
-    # Request errors are fatal unless the caller opts into a bounded tolerance;
-    # tolerated failures are scored as invalid.
-    max_request_errors = getattr(args, "max_request_errors", 0)
-    errors = [s.error() for s in states if s.error() is not None]
-    num_errors = len(errors)
-    if num_errors > max_request_errors:
-        raise RuntimeError(
-            f"{num_errors}/{len(states)} requests failed "
-            f"(max_request_errors={max_request_errors}): {errors[0]}"
-        ) from errors[0]
-    if num_errors:
-        warnings.warn(f"{num_errors}/{len(states)} requests failed; scored as invalid")
-
     preds = []
-    for s in states:
-        if s.error() is not None:
-            preds.append(INVALID)
-        else:
-            preds.append(get_answer_value(s["answer"]))
+    for i in range(len(states)):
+        preds.append(get_answer_value(states[i]["answer"]))
 
     # print(f"{preds=}")
     # print(f"{labels=}")
@@ -146,9 +131,7 @@ def run_eval(args):
 
     # Compute speed
     num_output_tokens = sum(
-        s.get_meta_info("answer")["completion_tokens"]
-        for s in states
-        if s.error() is None
+        s.get_meta_info("answer")["completion_tokens"] for s in states
     )
     output_throughput = num_output_tokens / latency
 
@@ -164,7 +147,6 @@ def run_eval(args):
     return {
         "accuracy": acc,
         "invalid": invalid,
-        "num_errors": num_errors,
         "latency": latency,
         "output_throughput": output_throughput,
     }

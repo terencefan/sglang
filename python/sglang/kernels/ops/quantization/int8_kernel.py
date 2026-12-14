@@ -6,12 +6,10 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_xpu
+from sglang.srt.utils import is_cuda, is_hip
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
-_is_cpu = is_cpu()
-_is_xpu = is_xpu()
 if _is_cuda:
     from sglang.kernels.ops.quantization.per_token_group_quant import (
         per_token_group_quant,
@@ -31,7 +29,7 @@ def _per_token_quant_int8(
     N,
     CAL_SUM: tl.constexpr,
     BLOCK: tl.constexpr,
-    GENERIC_LIBDEVICE: tl.constexpr,
+    IS_HIP: tl.constexpr,
 ):
     # Adapted from https://github.com/InternLM/lmdeploy/blob/086481ed84b59bee3b8e4274e5fc69620040c048/lmdeploy/pytorch/kernels/cuda/w8a8_triton_kernels.py#L282
     row_id = tl.program_id(0)
@@ -43,9 +41,9 @@ def _per_token_quant_int8(
     absmax = tl.maximum(tl.max(tl.abs(x)), 1e-10)
     scale_x = absmax / 127
     x_q = x * (127 / absmax)
-    if GENERIC_LIBDEVICE:
-        # `tl.extra.cuda.libdevice.round` lowers to `__nv_roundf`, which ROCm
-        # Triton dropped and XPU cannot link; use the backend-agnostic libdevice.
+    if IS_HIP:
+        # ROCm Triton dropped the CUDA `tl.extra.cuda.libdevice.*` shim
+        # (`__nv_roundf`); use the backend-agnostic libdevice instead.
         x_q = libdevice.round(x_q).to(tl.int8)
     else:
         x_q = tl.extra.cuda.libdevice.round(x_q).to(tl.int8)
@@ -57,17 +55,65 @@ def _per_token_quant_int8(
     tl.store(scale_ptr + row_id, scale_x.to(scale_ptr.dtype.element_ty))
 
 
-def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
-    if _is_cpu:
-        # Not on the CPU hot path (AMX GEMMs quantize activations internally).
-        x_f = x.float()
-        absmax = x_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
-        x_q = torch.round(x_f * (127.0 / absmax)).to(torch.int8)
-        scales = (absmax / 127.0).to(scale_dtype)
-        if cal_sum:
-            return x_q, scales, x_f.sum(dim=-1).to(x.dtype)
-        return x_q, scales
+@triton.jit
+def _per_token_quant_int8_multirow(
+    x_ptr,
+    xq_ptr,
+    scale_ptr,
+    x_sum_ptr,
+    stride_x,
+    stride_xq,
+    n_rows,
+    n_cols,
+    CAL_SUM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    IS_HIP: tl.constexpr,
+):
+    """Quantize several token rows in one program to amortize launch overhead."""
+    row_start = tl.program_id(0) * BLOCK_M
+    rows = row_start + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, BLOCK_N)
+    mask = (rows[:, None] < n_rows) & (cols[None, :] < n_cols)
 
+    x_offsets = rows[:, None] * stride_x + cols[None, :]
+    x = tl.load(x_ptr + x_offsets, mask=mask, other=0.0).to(tl.float32)
+    absmax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-10)
+    scale_x = absmax / 127.0
+    x_q = x * (127.0 / absmax[:, None])
+    if IS_HIP:
+        x_q = libdevice.round(x_q).to(tl.int8)
+    else:
+        x_q = tl.extra.cuda.libdevice.round(x_q).to(tl.int8)
+
+    if CAL_SUM:
+        x_sum = tl.sum(x, axis=1)
+        tl.store(
+            x_sum_ptr + rows,
+            x_sum.to(x_sum_ptr.dtype.element_ty),
+            mask=rows < n_rows,
+        )
+
+    xq_offsets = rows[:, None] * stride_xq + cols[None, :]
+    tl.store(xq_ptr + xq_offsets, x_q, mask=mask)
+    tl.store(
+        scale_ptr + rows,
+        scale_x.to(scale_ptr.dtype.element_ty),
+        mask=rows < n_rows,
+    )
+
+
+def _get_per_token_quant_rows_per_program(n_rows: int, n_cols: int) -> int:
+    block_n = triton.next_power_of_2(n_cols)
+    # Bound the tile working set while retaining enough programs to saturate
+    # the device. These limits cover the C600 prefill shapes without tuning.
+    max_rows_by_work = max(1, 4096 // block_n)
+    rows_by_grid = max(1, n_rows // 512)
+    rows_by_grid = 1 << (rows_by_grid.bit_length() - 1)
+    return min(16, max_rows_by_work, rows_by_grid)
+
+
+def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
     M = x.numel() // x.shape[-1]
     N = x.shape[-1]
     x_q = torch.empty_like(x, device=x.device, dtype=torch.int8)
@@ -77,32 +123,82 @@ def per_token_quant_int8(x, scale_dtype=torch.float32, cal_sum=False):
     else:
         x_sum = None
     BLOCK = triton.next_power_of_2(N)
-    # heuristics for number of warps
-    num_warps = min(max(BLOCK // 256, 1), 8)
+    rows_per_program = _get_per_token_quant_rows_per_program(M, N)
+    num_warps = min(max(BLOCK * rows_per_program // 256, 1), 8)
 
     assert x.is_contiguous()
-    _per_token_quant_int8[(M,)](
-        x,
-        x_q,
-        scales,
-        x_sum,
-        stride_x=x.stride(-2),
-        stride_xq=x_q.stride(-2),
-        N=N,
-        CAL_SUM=cal_sum,
-        BLOCK=BLOCK,
-        GENERIC_LIBDEVICE=_is_hip or _is_xpu,
-        num_warps=num_warps,
-        num_stages=1,
-    )
+    if rows_per_program > 1:
+        _per_token_quant_int8_multirow[(triton.cdiv(M, rows_per_program),)](
+            x,
+            x_q,
+            scales,
+            x_sum,
+            stride_x=x.stride(-2),
+            stride_xq=x_q.stride(-2),
+            n_rows=M,
+            n_cols=N,
+            CAL_SUM=cal_sum,
+            BLOCK_M=rows_per_program,
+            BLOCK_N=BLOCK,
+            IS_HIP=_is_hip,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+    else:
+        _per_token_quant_int8[(M,)](
+            x,
+            x_q,
+            scales,
+            x_sum,
+            stride_x=x.stride(-2),
+            stride_xq=x_q.stride(-2),
+            N=N,
+            CAL_SUM=cal_sum,
+            BLOCK=BLOCK,
+            IS_HIP=_is_hip,
+            num_warps=num_warps,
+            num_stages=1,
+        )
     if cal_sum:
         return x_q, scales, x_sum
     else:
         return x_q, scales
 
 
-# Not fp8_kernel._per_token_group_quant_8bit: that kernel multiplies by 1 / scale and
-# clamps int8 to -127 on ROCm, the non-CUDA platforms this path serves.
+def per_token_quant_int8_pack(routed_input: torch.Tensor) -> torch.Tensor:
+    """Quantize BF16 tokens to INT8 and append each raw FP32 scale.
+
+    The BF16 result is a byte carrier.  Each row contains ``D`` INT8 values,
+    four scale bytes, and padding up to the alignment required by W4A8
+    MaskedGroupedGEMM.
+    """
+    if routed_input.dtype != torch.bfloat16:
+        raise TypeError(f"routed_input must be BF16, got {routed_input.dtype}")
+    if routed_input.dim() != 2:
+        raise ValueError(
+            "routed_input must have shape [T, D], "
+            f"got {tuple(routed_input.shape)}"
+        )
+    if not routed_input.is_contiguous():
+        raise ValueError("routed_input must be contiguous")
+
+    hidden_size = routed_input.shape[1]
+    packed_size = (hidden_size // 2 + 257) // 256 * 256
+    output = torch.empty(
+        (routed_input.shape[0], packed_size),
+        dtype=torch.bfloat16,
+        device=routed_input.device,
+    )
+
+    if routed_input.shape[0] == 0:
+        return output
+
+    from mcoplib import op as mcoplib_op
+
+    mcoplib_op.per_token_quant_int8_pack(output, routed_input)
+    return output
+
+
 @triton.jit
 def _per_token_group_quant_int8(
     # Pointers to inputs and output
@@ -120,7 +216,6 @@ def _per_token_group_quant_int8(
     int8_max,
     # Meta-parameters
     BLOCK: tl.constexpr,
-    USE_INT64_OFFSETS: tl.constexpr = False,
 ):
     """A Triton-accelerated function to perform per-token-group quantization on a
     tensor.
@@ -129,9 +224,6 @@ def _per_token_group_quant_int8(
     """
     # Map the program id to the row of X and Y it should compute.
     g_id = tl.program_id(0)
-    # int64 only when x has >= 2^31 elements; other shapes keep int32 offsets
-    if USE_INT64_OFFSETS:
-        g_id = g_id.to(tl.int64)
     y_ptr += g_id * y_stride
     y_q_ptr += g_id * y_stride
     y_s_ptr += g_id
@@ -201,7 +293,6 @@ def per_token_group_quant_int8(
         int8_min=int8_min,
         int8_max=int8_max,
         BLOCK=BLOCK,
-        USE_INT64_OFFSETS=x.numel() >= 2**31,
         num_warps=num_warps,
         num_stages=num_stages,
     )

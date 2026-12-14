@@ -20,15 +20,15 @@ Method status annotations:
 
 - ``[Active]``  — SGLang core calls this method through ``current_platform``.
   OOT implementations take effect immediately.
-- ``[Planned]`` — Reserved interface. SGLang core does not call it yet, so
-  OOT implementations will NOT take effect until the core is migrated.
+- ``[Planned]`` — Reserved interface. SGLang core still uses hardcoded calls
+  (e.g. ``torch.cuda.empty_cache()``). OOT implementations will NOT take
+  effect until the core is migrated in a future PR.
 """
 
 import enum
 import random
 from collections.abc import Iterator
 from contextlib import contextmanager
-from functools import cached_property
 from typing import NamedTuple, Optional
 
 import numpy as np
@@ -50,10 +50,8 @@ class PlatformEnum(enum.Enum):
     XPU = enum.auto()
     MUSA = enum.auto()
     NPU = enum.auto()
-    MLU = enum.auto()
     TPU = enum.auto()
     MPS = enum.auto()
-    SAIL = enum.auto()
     OOT = enum.auto()  # Out-of-tree (external plugin)
     UNSPECIFIED = enum.auto()
 
@@ -92,7 +90,6 @@ _DEVICE_TO_DISTRIBUTED_BACKEND: dict[str, str] = {
     "cpu": "gloo",
     "npu": "hccl" if not envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() > 0 else "zbal",
     "musa": "mccl",
-    "mlu": "cncl",
 }
 
 
@@ -131,25 +128,18 @@ class DeviceMixin:
     def is_npu(self) -> bool:
         return self._enum == PlatformEnum.NPU
 
-    def is_mlu(self) -> bool:
-        return self._enum == PlatformEnum.MLU
-
     def is_tpu(self) -> bool:
         return self._enum == PlatformEnum.TPU
 
     def is_mps(self) -> bool:
         return self._enum == PlatformEnum.MPS
 
-    def is_sail(self) -> bool:
-        return self._enum == PlatformEnum.SAIL
-
     def is_cuda_alike(self) -> bool:
-        """True for CUDA, ROCm, MUSA, or SAIL (all expose CUDA-like APIs)."""
+        """True for CUDA, ROCm, or MUSA (all expose CUDA-like APIs)."""
         return self._enum in (
             PlatformEnum.CUDA,
             PlatformEnum.ROCM,
             PlatformEnum.MUSA,
-            PlatformEnum.SAIL,
         )
 
     def is_out_of_tree(self) -> bool:
@@ -181,18 +171,19 @@ class DeviceMixin:
         yield device_id
 
     # ------------------------------------------------------------------
-    # Device operations.  The ones still marked [Planned] are reserved:
-    # core does not call them yet.
+    # Planned methods — reserved interface.  Core still uses hardcoded
+    # calls (e.g. torch.cuda.*).  OOT implementations will NOT take
+    # effect until the core is migrated in a future PR.
     # ------------------------------------------------------------------
 
     # ---- Device management ----
 
     def get_device(self, device_id: int = 0) -> str:
-        """[Active] Return ``torch.device`` for the given device id."""
+        """[Planned] Return ``torch.device`` for the given device id."""
         raise NotImplementedError
 
     def set_device(self, device: "torch.device") -> None:
-        """[Active] Set the current device."""
+        """[Planned] Set the current device."""
         raise NotImplementedError
 
     def get_device_name(self, device_id: int = 0) -> str:
@@ -200,19 +191,19 @@ class DeviceMixin:
         raise NotImplementedError
 
     def get_device_uuid(self, device_id: int = 0) -> str:
-        """[Active] Get unique device identifier string."""
+        """[Planned] Get unique device identifier string."""
         raise NotImplementedError
 
     def get_device_capability(self, device_id: int = 0) -> Optional["DeviceCapability"]:
-        """[Active] Get device compute capability. None if N/A."""
+        """[Planned] Get device compute capability. None if N/A."""
         raise NotImplementedError
 
     def empty_cache(self) -> None:
-        """[Active] Release cached device memory. No-op for CPU-like platforms."""
+        """[Planned] Release cached device memory. No-op for CPU-like platforms."""
         pass
 
     def synchronize(self) -> None:
-        """[Active] Synchronize device operations. No-op for CPU-like platforms."""
+        """[Planned] Synchronize device operations. No-op for CPU-like platforms."""
         pass
 
     # ---- Memory ----
@@ -255,10 +246,6 @@ class DeviceMixin:
         """[Planned] Validate that a quantization method is supported. No-op by default."""
         pass
 
-    @cached_property
-    def cpu_arch(self) -> "CpuArchEnum":
-        return self.get_cpu_architecture()
-
     @classmethod
     def get_cpu_architecture(cls) -> "CpuArchEnum":
         """[Planned] Detect CPU architecture."""
@@ -272,11 +259,11 @@ class DeviceMixin:
         return CpuArchEnum.UNSPECIFIED
 
     def get_torch_profiler_activity_str(self) -> str:
-        """[Active] Return the torch profiler activity string."""
+        """[Planned] Return the torch profiler activity string."""
         raise NotImplementedError
 
     def get_torch_profiler_activity(self) -> torch.profiler.ProfilerActivity:
-        """[Active] Return the torch profiler activity."""
+        """[Planned] Return the torch profiler activity."""
         raise NotImplementedError
 
     # ------------------------------------------------------------------

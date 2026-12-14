@@ -2,9 +2,9 @@ import math
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
+import attentions  # noqa: F401
 import torch
 from einops import rearrange
-from sgl_kernel_npu.operators.attention import rain_fusion_attention
 
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionBackend,
@@ -22,6 +22,8 @@ logger = init_logger(__name__)
 
 
 class RainFusionAttentionBackend(AttentionBackend):
+    accept_output_buffer: bool = True
+
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
         return [32, 64, 96, 128]
@@ -33,6 +35,10 @@ class RainFusionAttentionBackend(AttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["RainFusionAttentionImpl"]:
         return RainFusionAttentionImpl
+
+    @staticmethod
+    def get_metadata_cls() -> type["RainFusionAttentionMetadata"]:
+        return RainFusionAttentionMetadata
 
     @staticmethod
     def get_builder_cls() -> type["RainFusionAttentionMetadataBuilder"]:
@@ -48,6 +54,12 @@ class RainFusionAttentionMetadata(AttentionMetadata):
 
 
 class RainFusionAttentionMetadataBuilder(AttentionMetadataBuilder):
+    def __init__(self) -> None:
+        pass
+
+    def prepare(self) -> None:
+        pass
+
     def build(
         self,
         current_timestep: int,
@@ -306,7 +318,7 @@ class RainFusionAttentionImpl(AttentionImpl):
         actual_seq_lengths=Optional[torch.Tensor],
         actual_seq_lengths_kv=Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return rain_fusion_attention(
+        return torch.ops.attentions.rainfusionattention(
             query=query,
             key=key,
             value=value,

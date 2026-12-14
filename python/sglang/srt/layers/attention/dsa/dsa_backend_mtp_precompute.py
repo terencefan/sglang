@@ -11,12 +11,13 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.ops.attention.pad import seqlens_expand_triton
+from sglang.kernels.ops.attention.utils import seqlens_expand_triton
 from sglang.srt.layers.attention.dsa.utils import compute_dsa_seqlens
 from sglang.srt.utils import is_cuda, is_hip
 
 if TYPE_CHECKING:
-    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.layers.attention.dsa_backend import DSAFlashMLAMetadata
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -51,8 +52,9 @@ class PrecomputedMetadata:
     max_len: int  # for decode/draft_extend
     max_seqlen_k: int  # for target_verify
 
-    # FlashMLA (optional)
-    flashmla_metadata: Optional[torch.Tensor] = None
+    # MACA does not use FlashMLA scheduler metadata, but replay consumers
+    # share this optional field with the CUDA backend.
+    flashmla_metadata: Optional[DSAFlashMLAMetadata] = None
 
 
 def compute_cu_seqlens(seqlens: torch.Tensor) -> torch.Tensor:
@@ -134,10 +136,8 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
             dsa_cu_seqlens_k = torch.empty(
                 bs + 1, dtype=torch.int32, device=self.device
             )
-            if self.physical_page_size > 1:
-                real_cols = (
-                    max_len + self.physical_page_size - 1
-                ) // self.physical_page_size
+            if self.real_page_size > 1:
+                real_cols = (max_len + self.real_page_size - 1) // self.real_page_size
                 real_page_table = torch.empty(
                     (bs, real_cols), dtype=torch.int32, device=self.device
                 )
@@ -159,7 +159,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
                 bs=bs,
                 max_len=max_len,
                 dsa_index_topk=self.dsa_index_topk,
-                physical_page_size=self.real_page_span,
+                real_page_size=self.real_page_size,
             )
             seqlens_expanded = cache_seqlens
             seqlens_expanded_size = bs
@@ -206,12 +206,11 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens)
 
         # Transform page table if needed
-        if self.physical_page_size > 1:
+        if self.real_page_size > 1:
             real_page_table = self._transform_table_1_to_real(page_indices)
         else:
             real_page_table = None  # Will use page_indices directly
 
-        # Compute FlashMLA metadata if needed
         flashmla_metadata = None
         if self.dsa_decode_impl == "flashmla_kv":
             flashmla_metadata = self._compute_flashmla_metadata(
@@ -266,10 +265,10 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
                 dtype=torch.int32,
                 device=self.device,
             )
-            if self.physical_page_size > 1:
+            if self.real_page_size > 1:
                 real_cols = (
-                    max_seqlen_k + self.physical_page_size - 1
-                ) // self.physical_page_size
+                    max_seqlen_k + self.real_page_size - 1
+                ) // self.real_page_size
                 real_page_table = torch.empty(
                     (seqlens_expanded_size, real_cols),
                     dtype=torch.int32,
@@ -294,7 +293,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
                 bs=bs,
                 max_seqlen_k=max_seqlen_k,
                 dsa_index_topk=self.dsa_index_topk,
-                physical_page_size=self.real_page_span,
+                real_page_size=self.real_page_size,
                 next_n=self.speculative_num_draft_tokens,
             )
 
@@ -357,12 +356,11 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         dsa_cu_seqlens_k = compute_cu_seqlens(dsa_cache_seqlens)
 
         # Transform page table
-        if self.physical_page_size > 1:
+        if self.real_page_size > 1:
             real_page_table = self._transform_table_1_to_real(page_indices)
         else:
             real_page_table = None
 
-        # FlashMLA metadata
         flashmla_metadata = None
         if self.dsa_decode_impl == "flashmla_kv":
             flashmla_metadata = self._compute_flashmla_metadata(

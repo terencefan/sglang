@@ -4,7 +4,6 @@ import logging
 from dataclasses import dataclass
 from typing import (
     List,
-    Optional,
     Tuple,
 )
 
@@ -13,7 +12,7 @@ import torch
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.io_struct import build_flat_top_logprobs_arrays
+from sglang.srt.managers.io_struct import build_flat_input_top_logprobs_arrays
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.runtime_context import get_exec
 
@@ -52,7 +51,7 @@ class SchedulerLogprobResultProcessor:
 
         # Clip padded hash values from image tokens to prevent detokenization errors
         req.logprob.input_token_logprobs_idx = [
-            x if x < self.model_config.token_id_vocab_size - 1 else 0
+            x if x < self.model_config.vocab_size - 1 else 0
             for x in input_token_logprobs_idx
         ]
 
@@ -81,17 +80,9 @@ class SchedulerLogprobResultProcessor:
             req.logprob.input_top_logprobs_val.pop()
             req.logprob.input_top_logprobs_idx.pop()
 
-        if req.temp_input_top_logprobs_weights:
-            # The same rows as above: one per input position after the first,
-            # without the sampling token's.
-            req.logprob.input_top_logprobs_weights = torch.cat(
-                req.temp_input_top_logprobs_weights
-            )[:-1].numpy()
-
         # Clean up temp storage
         req.temp_input_top_logprobs_idx = None
         req.temp_input_top_logprobs_val = None
-        req.temp_input_top_logprobs_weights = None
 
     def _flatten_input_top_logprobs(self, req: Req) -> None:
         """Replace the nested input top logprob rows with flat arrays for
@@ -105,7 +96,7 @@ class SchedulerLogprobResultProcessor:
                 req.logprob.input_top_logprobs_val_flat,
                 req.logprob.input_top_logprobs_idx_flat,
                 req.logprob.input_top_logprobs_flat_null_prefix,
-            ) = build_flat_top_logprobs_arrays(
+            ) = build_flat_input_top_logprobs_arrays(
                 req.logprob.input_top_logprobs_val,
                 req.logprob.input_top_logprobs_idx,
                 req.logprob.top_logprobs_num,
@@ -124,7 +115,7 @@ class SchedulerLogprobResultProcessor:
 
     def _process_input_token_ids_logprobs(self, req: Req) -> None:
         """Process input token IDs logprobs."""
-        if not req.logprob.scores_input_token_ids:
+        if req.logprob.token_ids_logprob is None:
             return
 
         uses_scoring_positions = self._uses_scoring_positions(req)
@@ -254,8 +245,6 @@ class SchedulerLogprobResultProcessor:
             req.temp_input_top_logprobs_val = []
         if req.temp_input_top_logprobs_idx is None:
             req.temp_input_top_logprobs_idx = []
-        if req.temp_input_top_logprobs_weights is None:
-            req.temp_input_top_logprobs_weights = []
         if req.temp_input_token_ids_logprobs_val is None:
             req.temp_input_token_ids_logprobs_val = []
         if req.temp_input_token_ids_logprobs_idx is None:
@@ -279,18 +268,8 @@ class SchedulerLogprobResultProcessor:
         if req.logprob.top_logprobs_num > 0:
             req.temp_input_top_logprobs_val.append(output.input_top_logprobs_val[i])
             req.temp_input_top_logprobs_idx.append(output.input_top_logprobs_idx[i])
-            if req.logprob.input_candidate_selector is not None:
-                if output.input_top_logprobs_weights is None:
-                    # The forward lost the selectors: these rows are the top-k.
-                    raise RuntimeError(
-                        "The forward returned no candidate weights for a request "
-                        "with an input candidate selector"
-                    )
-                req.temp_input_top_logprobs_weights.extend(
-                    output.input_top_logprobs_weights[i]
-                )
 
-        if req.logprob.scores_input_token_ids:
+        if req.logprob.token_ids_logprob is not None:
             req.temp_input_token_ids_logprobs_val.append(
                 output.input_token_ids_logprobs_val[i]
             )
@@ -323,10 +302,7 @@ class SchedulerLogprobResultProcessor:
                     assert (
                         len(req.logprob.input_top_logprobs_idx) == relevant_tokens_len
                     )
-                    # A selector's weights have no entry for the leading None.
-                    weights = req.logprob.input_top_logprobs_weights
-                    assert weights is None or len(weights) == relevant_tokens_len - 1
-                if req.logprob.scores_input_token_ids:
+                if req.logprob.token_ids_logprob is not None:
                     assert (
                         len(req.logprob.input_token_ids_logprobs_val)
                         == relevant_tokens_len
@@ -350,20 +326,9 @@ class SchedulerLogprobResultProcessor:
         output: LogitsProcessorOutput,
     ):
         """Attach logprobs to the return values."""
-        self.append_output_token_logprobs(
-            req,
-            next_token_ids[i],
-            (
-                output.next_token_logprobs[i]
-                if output.next_token_logprobs is not None
-                else None
-            ),
-            row=i,
-            top_logprobs_val=output.next_token_top_logprobs_val,
-            top_logprobs_idx=output.next_token_top_logprobs_idx,
-            token_ids_logprobs_val=output.next_token_token_ids_logprobs_val,
-            token_ids_logprobs_idx=output.next_token_token_ids_logprobs_idx,
-        )
+        if output.next_token_logprobs is not None:
+            req.logprob.output_token_logprobs_val.append(output.next_token_logprobs[i])
+            req.logprob.output_token_logprobs_idx.append(next_token_ids[i])
 
         # Only add input logprobs if there are input tokens to process
         # Note: For prefill-only requests with default logprob_start_len, this will be 0,
@@ -380,39 +345,34 @@ class SchedulerLogprobResultProcessor:
         else:
             self._initialize_empty_logprob_containers(req)
 
-        return num_input_logprobs
+        if (
+            req.logprob.top_logprobs_num > 0
+            and output.next_token_top_logprobs_val is not None
+        ):
+            # Guarded like next_token_logprobs above: a backend may leave the
+            # top-logprob fields unset even for a request that asked for them
+            # (indexing None raises TypeError).
+            req.logprob.output_top_logprobs_val.append(
+                output.next_token_top_logprobs_val[i]
+            )
+            req.logprob.output_top_logprobs_idx.append(
+                output.next_token_top_logprobs_idx[i]
+            )
 
-    @staticmethod
-    def append_output_token_logprobs(
-        req: Req,
-        token_id: int,
-        logprob: Optional[float],
-        *,
-        row: int = 0,
-        top_logprobs_val: Optional[list] = None,
-        top_logprobs_idx: Optional[list] = None,
-        token_ids_logprobs_val: Optional[list] = None,
-        token_ids_logprobs_idx: Optional[list] = None,
-    ) -> None:
-        """Append one output token's logprobs; list arguments are read at `row`,
-        and None (a backend may leave a field unset) appends nothing."""
-        if logprob is not None:
-            req.logprob.output_token_logprobs_val.append(logprob)
-            req.logprob.output_token_logprobs_idx.append(token_id)
-        if req.logprob.top_logprobs_num > 0 and top_logprobs_val is not None:
-            req.logprob.output_top_logprobs_val.append(top_logprobs_val[row])
-            req.logprob.output_top_logprobs_idx.append(top_logprobs_idx[row])
         if (
             req.logprob.token_ids_logprob is not None
-            and token_ids_logprobs_val is not None
+            and output.next_token_token_ids_logprobs_val is not None
         ):
-            logprobs_val = token_ids_logprobs_val[row]
+            # Convert GPU tensor to list if needed
+            logprobs_val = output.next_token_token_ids_logprobs_val[i]
             if isinstance(logprobs_val, torch.Tensor):
                 logprobs_val = logprobs_val.tolist()
             req.logprob.output_token_ids_logprobs_val.append(logprobs_val)
             req.logprob.output_token_ids_logprobs_idx.append(
-                token_ids_logprobs_idx[row]
+                output.next_token_token_ids_logprobs_idx[i]
             )
+
+        return num_input_logprobs
 
     def _initialize_empty_logprob_containers(self, req: Req) -> None:
         """

@@ -18,22 +18,36 @@ from typing import Callable, Optional, Union
 import msgspec
 import torch
 
+from sglang.srt.distributed import GroupCoordinator
 from sglang.srt.layers.layer_boundary.layout import SumGroup, _sum_group
-from sglang.srt.layers.layer_boundary.output import DeferredFinalize, UnreducedOutput
-from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
+from sglang.srt.layers.layer_boundary.output import HandoffOutput, UnreducedOutput
+from sglang.srt.layers.layer_boundary.residual import StageUpdate
+
+
+class CarriedSum(msgspec.Struct, frozen=True):
+    """Runtime reduction left by an exit decision.
+
+    Fields:
+        group: All-reduce group when no redistribution callable is supplied.
+        reduce_and_redistribute: Optional callable(value) returning a reduced
+            value on destination rows; takes precedence over group.
+    """
+
+    group: Optional[GroupCoordinator] = None
+    reduce_and_redistribute: Optional[Callable] = None
+
+    def complete(self, value):
+        if self.reduce_and_redistribute is not None:
+            return self.reduce_and_redistribute(value)
+        return self.group.all_reduce(value)
 
 
 class DeclaredSum(msgspec.Struct, frozen=True):
-    """A sum every output owes to its declared input edge. complete_sum is
-    the producer's custom implementation bound to this invocation, or None
-    for the ordinary group all-reduce."""
+    """A sum every output of this producer owes to its declared input edge."""
 
     group: SumGroup
-    complete_sum: Optional[Callable] = None
 
     def complete(self, value):
-        if self.complete_sum is not None:
-            return self.complete_sum(value)
         return _sum_group(self.group).all_reduce(value)
 
 
@@ -41,40 +55,36 @@ class Contribution(msgspec.Struct):
     """Own a producer's output, residual update and outstanding completion.
 
     Fields:
-        value: Contribution tensor (an unreduced output's partial), or None
-            for an opaque finalize handoff.
+        value: Contribution tensor, or None for an opaque finalize handoff.
         update: Producer operation to apply before the consumer reads input.
-        owed: The exit's unreduced output, a declared sum, a producer-specific
-            finalize, or None.
+        owed: Runtime sum, declared sum, producer-specific finalize, or None.
 
     Completing owed work clears owed but does not apply the residual update.
     """
 
     value: Optional[torch.Tensor]
-    update: Optional[ResidualUpdate]
-    owed: Union[UnreducedOutput, DeclaredSum, DeferredFinalize, None] = None
+    update: StageUpdate
+    owed: Union[CarriedSum, DeclaredSum, HandoffOutput, None] = None
 
     def for_boundary(self):
         # These forms are private inputs to the existing fused-kernel adapters.
-        if isinstance(self.owed, (UnreducedOutput, DeferredFinalize)):
+        if isinstance(self.owed, CarriedSum):
+            return UnreducedOutput(
+                self.value, self.owed.group, self.owed.reduce_and_redistribute
+            )
+        if isinstance(self.owed, HandoffOutput):
             return self.owed
         return self.value
 
     def complete(self):
-        if isinstance(self.owed, DeclaredSum):
+        if isinstance(self.owed, (CarriedSum, DeclaredSum)):
             value = self.owed.complete(self.value)
-        elif self.owed is not None:
+        elif isinstance(self.owed, HandoffOutput):
             value = self.owed.complete()
         else:
             return self.value
         self.value, self.owed = value, None
         return value
-
-    def release(self):
-        """Drop a consumed contribution and its per-invocation update state."""
-        self.value = None
-        self.owed = None
-        self.update = None
 
 
 class OwedOutput(msgspec.Struct, frozen=True):
@@ -95,28 +105,27 @@ class ResidualStream:
             field separately records incomplete reduction/finalize work.
 
     The states are initial (both None), written (residual only), and pending.
-    Prepare consumes pending once and writes the resulting residual, which
-    releases the consumed contribution's tensors. Completing
+    Prepare consumes pending once and writes the resulting residual. Completing
     communication for capture leaves the update pending. Layouts and batch-path
     selection live on the bound stage, not on tensor values.
     """
 
-    __slots__ = ("residual", "pending", "transport")
+    __slots__ = ("residual", "pending")
 
     def __init__(self, residual=None):
         self.residual = residual
         self.pending = None
-        self.transport = None
 
     @classmethod
-    def from_handoff(cls, hidden, residual, update):
+    def arrive(cls, hidden, residual, update, *, declared_sum=None):
         """Reconstruct a stream from a tensor handoff, including a TBO microbatch.
 
         Args:
-            hidden: Received output, complete, or already-written residual tensor.
+            hidden: Received output or already-written residual tensor.
             residual: Separate residual tensor. None means hidden already holds
                 the written residual, rather than an uninitialized stack.
             update: Producer operation for a separate contribution/residual pair.
+            declared_sum: Static sum owed by hidden when residual is separate.
 
         Returns:
             (handle, stream). Use start() for a fresh, uninitialized stack instead.
@@ -124,25 +133,20 @@ class ResidualStream:
         stream = cls(residual)
         if residual is None:
             return stream.write(hidden), stream
-        return stream.record(hidden, update), stream
+        return stream.leave(hidden, update, declared_sum=declared_sum), stream
 
     def write(self, residual):
-        if self.pending is not None:
-            # The written residual consumes the pending contribution. Handles
-            # to it are now stale and must not keep its tensors alive.
-            self.pending.release()
         self.residual = residual
         self.pending = None
         return residual
 
-    def record(self, output, update, *, declared_sum=None):
+    def leave(self, output, update, *, declared_sum=None):
         """Record one producer contribution without applying its residual update.
 
         Args:
-            output: Complete tensor, UnreducedOutput, or producer-specific DeferredFinalize.
+            output: Complete tensor, UnreducedOutput, or producer-specific HandoffOutput.
             update: Producer operation that the next boundary must apply.
-            declared_sum: The producer's outstanding sum contract,
-                statically owed by a raw tensor; None when complete. Cannot
+            declared_sum: SumGroup statically owed by a raw tensor, or None. Cannot
                 be combined with another output wrapper's completion contract.
 
         Returns:
@@ -154,23 +158,17 @@ class ResidualStream:
         if declared_sum is not None:
             if not isinstance(output, torch.Tensor):
                 raise RuntimeError("a declared sum cannot carry another completion")
-            owed = (
-                declared_sum
-                if isinstance(declared_sum, DeclaredSum)
-                else DeclaredSum(declared_sum)
-            )
-            contribution = Contribution(output, update, owed)
+            contribution = Contribution(output, update, DeclaredSum(declared_sum))
         elif isinstance(output, UnreducedOutput):
-            contribution = Contribution(output.partial, update, output)
-        elif isinstance(output, DeferredFinalize):
+            contribution = Contribution(
+                output.partial,
+                update,
+                CarriedSum(output.group, output.reduce_and_redistribute),
+            )
+        elif isinstance(output, HandoffOutput):
             contribution = Contribution(None, update, output)
         else:
             contribution = Contribution(output, update)
-        bind = update.bind
-        if bind is not None:
-            raise RuntimeError(
-                "bind an invocation update at the stage before recording it"
-            )
         self.pending = contribution
         return OwedOutput(contribution) if contribution.owed is not None else output
 
@@ -199,7 +197,7 @@ class ResidualStream:
         if self.pending is not None:
             return self.pending.for_boundary(), self.residual
         # An initialized, written stream needs read only. An uninitialized
-        # stream still uses the first stage's init_residual.
+        # stream still uses the first stage's enter operation.
         return hidden, None
 
     def complete(self, hidden):
@@ -211,35 +209,35 @@ class ResidualStream:
         pending = self.pending
         if pending is None:
             return hidden.clone()
-        if not pending.update.is_plain_add:
+        if not pending.update.adds_plainly:
             raise NotImplementedError("snapshot requires a plain residual update")
         if pending.owed is None:
             value = pending.value
-        elif isinstance(pending.owed, DeclaredSum):
+        elif isinstance(pending.owed, (CarriedSum, DeclaredSum)):
             value = pending.owed.complete(pending.value.clone())
-        elif isinstance(pending.owed, UnreducedOutput):
-            value = msgspec.structs.replace(
-                pending.owed, partial=pending.value.clone()
-            ).complete()
         else:
             raise NotImplementedError("a finalize handoff requires main-output capture")
         return value.clone() if self.residual is None else value + self.residual
 
-    def export(self, hidden, *, takes_handoff=False):
+    def finish(self, hidden, *, takes_handoff=False, preserve_declared=False):
         """Export the output/residual pair without closing or consuming the stream.
 
         Args:
             hidden: Current stream tensor or opaque owed handle.
             takes_handoff: Pass a producer-specific finalize handoff through for a
                 terminal adapter that can consume it; otherwise complete it here.
+            preserve_declared: Export a raw declared partial sum for a receiver
+                whose incoming contract reconstructs that sum (for example PP).
 
         Returns:
-            (output, residual), completing outstanding work. Does not apply the
-            pending residual update.
+            (output, residual), completing outstanding work unless explicitly
+            preserved. Does not apply the pending residual update.
         """
         self.check(hidden)
         if self.pending is None:
             return hidden, None
-        if takes_handoff and isinstance(self.pending.owed, DeferredFinalize):
+        if preserve_declared and isinstance(self.pending.owed, DeclaredSum):
+            return self.pending.value, self.residual
+        if takes_handoff and isinstance(self.pending.owed, HandoffOutput):
             return self.pending.owed, self.residual
         return self.pending.complete(), self.residual

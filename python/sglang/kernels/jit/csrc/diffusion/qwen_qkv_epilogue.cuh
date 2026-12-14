@@ -187,7 +187,7 @@ struct QwenQKVEpilogueKernel {
     auto D = SymbolicSize{"head_dim"};
     auto device = SymbolicDevice{};
     D.set_value(kHeadDim);
-    device.set_options<kDLGPU>();
+    device.set_options<kDLCUDA>();
 
     TensorMatcher({NI, H, D})
         .with_strides({-1, D, 1})

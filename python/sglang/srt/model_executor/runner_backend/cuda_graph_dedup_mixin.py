@@ -21,6 +21,7 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
 )
+from sglang.srt.utils import get_bool_env_var, is_maca
 
 logger = logging.getLogger(__name__)
 
@@ -92,27 +93,16 @@ def kernel_attrs(node) -> tuple[tuple[str, object], ...]:
 def kernel_node_payload(node):
     assert cuda_drv is not None
     params = checkCudaErrors(cuda_drv.cuGraphKernelNodeGetParams(node))
-    attrs = kernel_attrs(node)
-    attr_values = dict(attrs)
-    # Some drivers cannot read preferredClusterDim and silently retain its old
-    # value after cudaGraphExecUpdate. Even identical kernel handles and grids
-    # can have different preferred clusters (e.g. Blackwell cuBLAS TF32 GEMMs).
-    # Keep these captures separate rather than updating an executable with an
-    # unknown cluster layout. Ordinary, non-clustered kernels still deduplicate.
-    # Verified on B300: driver 590.48.01 needs this fallback; user-space driver
-    # 595.58.03 reads preferredClusterDim via the driver API and updates correctly,
-    # so matching captures still share executables without a version check.
-    opaque_cluster = (
-        any(attr_values.get("clusterDim", (0, 0, 0)))
-        and "preferredClusterDim" not in attr_values
-    )
     # Grid dimensions vary across buckets and are validated by the exec update.
+    # The handles subsume the kernel name; they are here because
+    # cuGraphKernelNodeGetAttribute cannot read preferred cluster dimension back
+    # and cudaGraphExecUpdate reports success when it changes (sgl-project/sglang#37657).
+    # Once the driver reports that mismatch, the handles can go too.
     return (
         (int(params.kern), int(params.func)),
         (int(params.blockDimX), int(params.blockDimY), int(params.blockDimZ)),
         int(params.sharedMemBytes),
-        attrs,
-        int(node) if opaque_cluster else None,
+        kernel_attrs(node),
     )
 
 
@@ -186,7 +176,6 @@ class GraphExecGroup:
     graph_exec: int
     current_raw_graph: int
     graphs: list[DedupedCudaGraph] = field(default_factory=list)
-    uploaded: bool = False
 
 
 @dataclass(eq=False, slots=True)
@@ -206,8 +195,6 @@ class DedupedCudaGraphRegistry:
     def __init__(self):
         self.groups: dict[tuple, GraphExecGroup] = {}
         self.sealed = False
-        self.upload_stream: int | None = None
-        self.upload_event: int | None = None
 
     def instantiate(self, raw_graph: int) -> int:
         assert cuda_rt is not None
@@ -215,23 +202,6 @@ class DedupedCudaGraphRegistry:
             cuda_rt.cudaGraphInstantiateWithFlags(raw_graph, 0)
         )
         return graph_exec
-
-    def upload(self, group: GraphExecGroup, stream: int) -> None:
-        assert cuda_rt is not None
-        # A first launch would upload through `stream`, and that upload can
-        # block the host behind the stream's running work. A private idle
-        # stream uploads at once; `stream` waits on it.
-        if self.upload_stream is None:
-            self.upload_stream = checkCudaErrors(
-                cuda_rt.cudaStreamCreateWithFlags(cuda_rt.cudaStreamNonBlocking)
-            )
-            self.upload_event = checkCudaErrors(
-                cuda_rt.cudaEventCreateWithFlags(cuda_rt.cudaEventDisableTiming)
-            )
-        checkCudaErrors(cuda_rt.cudaGraphUpload(group.graph_exec, self.upload_stream))
-        checkCudaErrors(cuda_rt.cudaEventRecord(self.upload_event, self.upload_stream))
-        checkCudaErrors(cuda_rt.cudaStreamWaitEvent(stream, self.upload_event, 0))
-        group.uploaded = True
 
     def destroy_exec(self, graph_exec: int) -> None:
         assert cuda_rt is not None
@@ -287,8 +257,6 @@ class DedupedCudaGraphRegistry:
             )
             group.current_raw_graph = raw_graph
 
-        if not group.uploaded:
-            self.upload(group, stream)
         checkCudaErrors(cuda_rt.cudaGraphLaunch(graph_exec, stream))
 
     def close(self) -> None:
@@ -304,10 +272,6 @@ class DedupedCudaGraphRegistry:
             group.graphs.clear()
 
         self.groups.clear()
-        if self.upload_stream is not None:
-            checkCudaErrors(cuda_rt.cudaEventDestroy(self.upload_event))
-            checkCudaErrors(cuda_rt.cudaStreamDestroy(self.upload_stream))
-            self.upload_stream = self.upload_event = None
 
 
 class DedupedCudaGraphMixin:
@@ -332,10 +296,14 @@ class DedupedCudaGraphMixin:
         return bool(
             server_args is not None
             and get_exec().features.enable_memory_saver
-            and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+            and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
         )
 
     def build_deduped_cuda_graph(self):
+        # Dedup queries and replays raw graphs through NVIDIA CUDA bindings.
+        # MACA graph capture/replay must stay within its PyTorch runtime.
+        if is_maca():
+            return None
         if not envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP.get():
             return None
         if cuda_drv is None or cuda_rt is None:

@@ -20,7 +20,7 @@ limitations under the License.
 //   out[:, h, 512:576] = fp8_e4m3(q_rope[:, h, :])
 //
 // This is the CUDA replacement for the Triton absorbed_bmm_concat_cast_q_fp8
-// kernel (attention/mla_qk_prep.py).  The epilogue keeps the exact rounding
+// kernel (triton_ops/cache_ops.py).  The epilogue keeps the exact rounding
 // chain of the Triton variants: fp32 WGMMA accumulate -> bf16 round-to-nearest
 // (cublas-equivalent output rounding) -> fp8_e4m3 rn/satfinite on store.  The
 // K dimension is consumed as one in-order chain of k=16 WGMMA steps into a
@@ -146,7 +146,7 @@ __device__ __forceinline__ uint16_t f32x2_to_bf16x2_to_e4m3x2(float f0, float f1
 // ---------------------------------------------------------------------------
 
 template <typename Kernel>
-__global__ void qprep_bf16_fp8_kernel(__grid_constant__ const QprepBf16Fp8Sm90Params params);
+__global__ void qprep_bf16_fp8_kernel(  const QprepBf16Fp8Sm90Params params);
 
 template <int K_DIM>
 struct QprepBf16Fp8Kernel {
@@ -506,7 +506,7 @@ struct QprepBf16Fp8Kernel {
 
 template <typename Kernel>
 __global__ void __launch_bounds__(Kernel::NUM_THREADS, Kernel::MIN_CTAS)
-    qprep_bf16_fp8_kernel(__grid_constant__ const QprepBf16Fp8Sm90Params params) {
+    qprep_bf16_fp8_kernel(  const QprepBf16Fp8Sm90Params params) {
   Kernel::devfunc(params);
 }
 

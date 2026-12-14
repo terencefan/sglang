@@ -1,3 +1,4 @@
+import logging
 from functools import lru_cache
 from typing import Optional, Tuple
 
@@ -6,6 +7,14 @@ import triton
 
 from sglang.srt.environ import envs
 from sglang.srt.utils import ceil_div, is_cuda, is_musa
+
+from sgl_kernel import scaled_int8_quant
+from typing import Optional, List
+
+from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
+
+logger = logging.getLogger(__name__)
+
 
 _is_cuda = is_cuda()
 _is_musa = is_musa()
@@ -17,6 +26,13 @@ if _is_cuda or _is_musa:
 
 import triton.language as tl
 
+import os
+from mctlassEx import MaskedGroupedGEMM, ContinuousGroupedGEMM
+import mcoplib
+
+enable_maca_sglang_grouped_gemm_mctlass_int8 = bool(
+    int(os.getenv("ENABLE_MACA_SGLANG_GROUPED_GEMM_MCTLASS_INT8", "1"))
+)
 
 def _get_launch_config_1d(device, numel):
     MAX_THREADS_PER_BLOCK = 1024
@@ -102,6 +118,37 @@ def deepep_permute_triton_kernel(
                 dst_ptr = gateup_input_ptr + dst_idx * hidden_size
                 tl.store(dst_ptr + offset, in_data, mask=mask)
 
+@triton.jit
+def deepep_permute_triton_kernel_opt(
+    input_ptr,
+    gateup_input_ptr,
+    src2dst_ptr,
+    topk_ids_ptr,
+    a1_scales_ptr,
+    topk,
+    hidden_size,
+    BLOCK_SIZE: tl.constexpr,
+    K: tl.constexpr
+):
+    OutDtype = gateup_input_ptr.dtype.element_ty
+    pid = tl.program_id(0)
+    offset_topk = tl.arange(0, K)
+    mask_topk = offset_topk < topk
+
+    src2dst_ptr = src2dst_ptr + pid * topk
+    input_ptr = input_ptr + pid * hidden_size
+
+    dst_idx = tl.load(src2dst_ptr + offset_topk, mask=mask_topk, other=-1)
+    dst_mask = dst_idx >= 0 and mask_topk
+
+    out_ptrs = gateup_input_ptr + dst_idx * hidden_size
+
+    for start_offset in tl.range(0, hidden_size, BLOCK_SIZE):
+        offset_block = start_offset + tl.arange(0, BLOCK_SIZE)
+        mask_block = offset_block < hidden_size
+
+        input_data = tl.load(input_ptr + offset_block[None, :], mask=mask_block[None, :]).to(OutDtype)
+        tl.store((out_ptrs[:, None] + offset_block[None, :]), input_data, mask=(mask_block[None, :] and dst_mask[:, None]))
 
 @triton.jit
 def deepep_post_reorder_triton_kernel(
@@ -141,27 +188,13 @@ def deepep_post_reorder_triton_kernel(
 
 @triton.jit
 def compute_src2dst_triton_kernel(
-    sorted_topk_ids, reorder_ids, src2dst, num_toks, BLOCK_SIZE: tl.constexpr
+    reorder_ids, src2dst, num_toks, BLOCK_SIZE: tl.constexpr
 ):
-    first_nonnegative = 0
-    if tl.load(sorted_topk_ids) < 0:
-        left, right = 0, num_toks
-        while left < right:
-            middle = left + (right - left) // 2
-            expert_id = tl.load(sorted_topk_ids + middle)
-            if expert_id < 0:
-                left = middle + 1
-            else:
-                right = middle
-        first_nonnegative = left
-
     pid = tl.program_id(axis=0)
     dst_id = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = dst_id < num_toks
     src_id = tl.load(reorder_ids + dst_id, mask=mask)
-    # Native expert offsets omit negative IDs, so packed rows must omit that prefix.
-    packed_id = tl.where(dst_id >= first_nonnegative, dst_id - first_nonnegative, -1)
-    tl.store(src2dst + src_id, packed_id, mask=mask)
+    tl.store(src2dst + src_id, dst_id, mask=mask)
 
 
 @triton.jit
@@ -176,14 +209,14 @@ def deepep_compute_src2dst_triton_kernel(
     tl.store(src2dst + src_id, dst_id - num_invalid, mask=mask)
 
 
-def deepep_run_moe_deep_preprocess(topk_ids: torch.Tensor, num_experts: int):
+def deepep_run_moe_deep_preprocess(topk_ids: torch.Tensor, num_local_experts: int):
     reorder_topk_ids, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
-    seg_indptr = torch.empty(num_experts + 1, device=topk_ids.device, dtype=torch.int64)
+    seg_indptr = torch.empty(num_local_experts + 1, device=topk_ids.device, dtype=torch.int64)
     src2dst = torch.empty(topk_ids.numel(), device=topk_ids.device, dtype=torch.int64)
 
     # Find offset
     expert_ids = torch.arange(
-        num_experts + 1, device=topk_ids.device, dtype=reorder_topk_ids.dtype
+        num_local_experts + 1, device=topk_ids.device, dtype=reorder_topk_ids.dtype
     )
     torch.searchsorted(reorder_topk_ids, expert_ids, out=seg_indptr)
     num_minus_one = seg_indptr[0]
@@ -199,93 +232,16 @@ def deepep_run_moe_deep_preprocess(topk_ids: torch.Tensor, num_experts: int):
 
 
 def cutlass_w4_run_moe_ep_preproess(topk_ids: torch.Tensor):
-    src2dst = torch.empty(topk_ids.numel(), device=topk_ids.device, dtype=torch.int32)
-    if topk_ids.numel() == 0:
-        return src2dst
-    sorted_topk_ids, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
+    _, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
 
-    BLOCK_SIZE = 512
+    BLOCK_SIZE = 256
     grid = (triton.cdiv(topk_ids.numel(), BLOCK_SIZE),)
+    src2dst = torch.empty(topk_ids.numel(), device=topk_ids.device, dtype=torch.int32)
     compute_src2dst_triton_kernel[grid](
-        sorted_topk_ids, reorder_ids, src2dst, topk_ids.numel(), BLOCK_SIZE
+        reorder_ids, src2dst, topk_ids.numel(), BLOCK_SIZE
     )
 
     return src2dst
-
-
-@triton.jit
-def _compute_cutlass_w4a8_moe_input_scale_kernel(
-    input_ptr,
-    topk_ids_ptr,
-    output_s_ptr,
-    stride_input_row,
-    stride_input_col,
-    stride_ids_row,
-    stride_ids_col,
-    hidden_size: tl.constexpr,
-    topk: tl.constexpr,
-    num_local_experts: tl.constexpr,
-    FP8_MAX: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    BLOCK_TOPK: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    routes = tl.arange(0, BLOCK_TOPK)
-    expert_ids = tl.load(
-        topk_ids_ptr + row * stride_ids_row + routes * stride_ids_col,
-        mask=routes < topk,
-        other=-1,
-    )
-    local_route = (expert_ids >= 0) & (expert_ids < num_local_experts)
-    active = tl.sum(local_route.to(tl.int32), 0) > 0
-    columns = tl.arange(0, BLOCK_SIZE)
-    values = tl.load(
-        input_ptr + row * stride_input_row + columns * stride_input_col,
-        mask=(columns < hidden_size) & active,
-        other=0.0,
-    ).to(tl.float32)
-    absmax = tl.max(tl.abs(values), 0)
-    tl.atomic_max(output_s_ptr, absmax / FP8_MAX, sem="relaxed")
-
-
-def compute_cutlass_w4a8_moe_input_scale(
-    input: torch.Tensor,
-    topk_ids: torch.Tensor,
-    output_s: torch.Tensor,
-    num_local_experts: int,
-):
-    """Accumulate the FP8 scale from rows with a local expert route.
-
-    The caller initializes output_s to its minimum finite scale. Inputs and IDs
-    are preserved, and fully inactive rows never load activations, including NaNs.
-    """
-    assert input.ndim == 2
-    assert input.dtype in (torch.float16, torch.bfloat16, torch.float32)
-    assert topk_ids.ndim == 2 and topk_ids.shape[0] == input.shape[0]
-    assert topk_ids.dtype in (torch.int32, torch.int64)
-    assert output_s.numel() == 1 and output_s.dtype == torch.float32
-    assert input.is_cuda
-    assert input.device == topk_ids.device == output_s.device
-    if input.numel() == 0 or topk_ids.shape[1] == 0:
-        return
-    hidden_size = input.shape[1]
-    block_size = triton.next_power_of_2(max(1, hidden_size))
-    _compute_cutlass_w4a8_moe_input_scale_kernel[(input.shape[0],)](
-        input,
-        topk_ids,
-        output_s,
-        input.stride(0),
-        input.stride(1),
-        topk_ids.stride(0),
-        topk_ids.stride(1),
-        hidden_size=hidden_size,
-        topk=topk_ids.shape[1],
-        num_local_experts=num_local_experts,
-        FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
-        BLOCK_SIZE=block_size,
-        BLOCK_TOPK=triton.next_power_of_2(topk_ids.shape[1]),
-        num_warps=4 if block_size < 4096 else 8,
-    )
 
 
 @triton.jit
@@ -328,7 +284,7 @@ def pre_reorder_triton_kernel_for_cutlass_moe(
         out_data = (in_data * a1_scale).to(OutDtype)
         for idx in range(topk):
             expert_id = tl.load(token_topk_ids_ptr + idx)
-            if (expert_id >= 0) & (expert_id < num_local_experts):
+            if expert_id != num_local_experts:
                 dst_idx = tl.load(token_src2dst_ptr + idx).to(tl.int64)
                 tl.store(dst_ptr_offs + dst_idx * hidden_size, out_data, mask=mask)
 
@@ -942,9 +898,10 @@ def post_reorder_triton_kernel_for_cutlass_moe(
         sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
         for idx in range(topk):
             expert_id = tl.load(token_topk_ids_ptr + idx)
-            if (expert_id >= 0) & (expert_id < num_local_experts):
+            if expert_id != num_local_experts:
                 dst_idx_int32 = tl.load(token_src2dst_ptr + idx)
                 dst_idx = dst_idx_int32.to(tl.int64)
+                dst_idx = dst_idx
                 weight_scale = tl.load(token_topk_weights_ptr + idx).to(tl.float32)
                 load_ptr_offs = down_output_ptr_offs + dst_idx * hidden_size
                 in_data = tl.load(load_ptr_offs, mask=mask).to(tl.float32)
@@ -984,22 +941,9 @@ def post_reorder_for_cutlass_moe(
     )
 
 
-def _check_out_buffer(tensor, shape, device, name: str) -> None:
-    if (
-        tuple(tensor.shape) != tuple(shape)
-        or tensor.device != device
-        or not tensor.is_contiguous()
-    ):
-        raise ValueError(
-            f"{name} must be contiguous {tuple(shape)} on {device}; got "
-            f"{tensor.dtype} {tuple(tensor.shape)} on {tensor.device}"
-        )
-
-
 @triton.jit
 def post_reorder_deepgemm_triton_kernel(
     down_output_ptr,
-    lora_delta_ptr,
     output_ptr,
     src2dst_ptr,
     topk_ids_ptr,
@@ -1008,13 +952,10 @@ def post_reorder_deepgemm_triton_kernel(
     num_tokens,
     hidden_size,
     routed_scaling_factor: float,
-    HAS_LORA_DELTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     NUM_STAGES: tl.constexpr,
 ):
-    """Sum weight * (base + delta) over valid pairs, then apply routed scaling.
-    Delta is unweighted and indexed by [token, top-k, hidden].
-    """
+    """Accumulate valid permuted rows; routed_scaling_factor is folded into the store."""
     OutDtype = output_ptr.dtype.element_ty
 
     offset = BLOCK_SIZE * tl.program_id(1) + tl.arange(0, BLOCK_SIZE)
@@ -1031,6 +972,7 @@ def post_reorder_deepgemm_triton_kernel(
     ):
         src_idx = src_idx_int32.to(tl.int64)
         token_src2dst_ptr = src2dst_ptr + src_idx * topk
+        token_topk_ids_ptr = topk_ids_ptr + src_idx * topk
         token_topk_weights_ptr = topk_weights_ptr + src_idx * topk
 
         sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
@@ -1040,10 +982,6 @@ def post_reorder_deepgemm_triton_kernel(
                 weight_scale = tl.load(token_topk_weights_ptr + idx).to(tl.float32)
                 load_ptr_offs = down_output_ptr_offs + dst_idx * hidden_size
                 in_data = tl.load(load_ptr_offs, mask=mask).to(tl.float32)
-                if HAS_LORA_DELTA:
-                    slot_idx = src_idx * topk + idx
-                    delta_ptr_offs = lora_delta_ptr + slot_idx * hidden_size + offset
-                    in_data += tl.load(delta_ptr_offs, mask=mask).to(tl.float32)
                 sum_vec += in_data * weight_scale
         sum_vec *= routed_scaling_factor
         store_ptr_offs = output_ptr_offs + src_idx * hidden_size
@@ -1060,19 +998,10 @@ def post_reorder_deepgemm(
     num_tokens,
     hidden_size,
     routed_scaling_factor: float,
-    lora_delta=None,
 ):
-    if lora_delta is not None:
-        _check_out_buffer(
-            lora_delta,
-            (num_tokens, topk, hidden_size),
-            down_output.device,
-            "lora_delta",
-        )
     grid, block_dim = _get_launch_config_2d(down_output.device, num_tokens, hidden_size)
     post_reorder_deepgemm_triton_kernel[grid](
         down_output,
-        down_output if lora_delta is None else lora_delta,
         output,
         src2dst,
         topk_ids,
@@ -1081,10 +1010,51 @@ def post_reorder_deepgemm(
         num_tokens,
         hidden_size,
         float(routed_scaling_factor),
-        HAS_LORA_DELTA=lora_delta is not None,
         BLOCK_SIZE=block_dim,
         NUM_STAGES=3,
     )
+
+
+@triton.jit
+def post_reorder_triton_kernel(
+    down_output_ptr,
+    output_ptr,
+    src2dst_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    topk,
+    hidden_size,
+    BLOCK_SIZE: tl.constexpr,
+):
+    InDtype = down_output_ptr.dtype.element_ty
+
+    src_idx_int32 = tl.program_id(0)
+    src_idx = src_idx_int32.to(tl.int64)
+    src2dst_ptr = src2dst_ptr + src_idx * topk
+    topk_ids_ptr = topk_ids_ptr + src_idx * topk
+    topk_weights_ptr = topk_weights_ptr + src_idx * topk
+
+    store_ptr = output_ptr + src_idx * hidden_size
+
+    vec = tl.arange(0, BLOCK_SIZE)
+
+    for start_offset in tl.range(0, hidden_size, BLOCK_SIZE):
+        offset = start_offset + vec
+        mask = offset < hidden_size
+
+        sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+        for idx in range(topk):
+            expert_id = tl.load(topk_ids_ptr + idx)
+            if expert_id >= 0:
+                dst_idx_int32 = tl.load(src2dst_ptr + idx)
+                dst_idx = dst_idx_int32.to(tl.int64)
+                weigh_scale = tl.load(topk_weights_ptr + idx).to(tl.float32)
+                load_ptr = down_output_ptr + dst_idx * hidden_size
+                # accumulate expert outputs in fp32 for better precision
+                # before casting to the final output dtype.
+                in_data = tl.load(load_ptr + offset, mask=mask).to(tl.float32)
+                sum_vec += in_data * weigh_scale
+        tl.store(store_ptr + offset, sum_vec.to(InDtype), mask=mask)
 
 
 @triton.jit
@@ -1105,12 +1075,10 @@ def _fwd_kernel_ep_scatter_1(
         mask=offset_cumsum < num_experts,
         other=0,
     )
-    # Compute the prefix locally instead of reading back a cross-warp store.
-    cur_expert_start = tl.sum(
-        tl.where(offset_cumsum < cur_expert, tokens_per_expert, 0), axis=0
-    )
-    # Each program owns one entry, consumed by the subsequent scatter kernel.
-    tl.store(expert_start_loc + cur_expert, cur_expert_start)
+    cumsum = tl.cumsum(tokens_per_expert) - tokens_per_expert
+    tl.store(expert_start_loc + offset_cumsum, cumsum, mask=offset_cumsum < num_experts)
+
+    cur_expert_start = tl.load(expert_start_loc + cur_expert)
     cur_expert_padded_token_num = tl.load(num_recv_tokens_per_expert + cur_expert)
     cur_expert_valid_token_num = tl.load(num_valid_tokens_per_expert + cur_expert)
 
@@ -1408,6 +1376,46 @@ def ep_scatter_from_psum(
         SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
         ATOMIC_ADD_SEM=None if not _is_musa else "relaxed",
         IS_FP8=is_fp8,
+    )
+    return
+
+
+@triton.jit
+def _fwd_kernel_ep_expand_m_indices_init(
+    psum_num_recv_tokens_per_expert,
+    m_indices,
+    BLOCK_E: tl.constexpr,
+):
+    cur_expert = tl.program_id(0)
+    cur_end = tl.load(psum_num_recv_tokens_per_expert + cur_expert)
+    prev_end = tl.load(
+        psum_num_recv_tokens_per_expert + cur_expert - 1,
+        mask=cur_expert > 0,
+        other=0,
+    )
+    cur_start = ((prev_end + BLOCK_E - 1) // BLOCK_E) * BLOCK_E
+    aligned_end = ((cur_end + BLOCK_E - 1) // BLOCK_E) * BLOCK_E
+
+    off_expert = tl.arange(0, BLOCK_E)
+    for start_m in tl.range(0, aligned_end - cur_start, BLOCK_E, num_stages=4):
+        idx = cur_start + start_m + off_expert
+        tl.store(m_indices + idx, cur_expert, mask=idx < aligned_end)
+
+
+@torch.no_grad()
+def ep_expand_init_m_indices_from_psum(
+    psum_num_recv_tokens_per_expert: torch.Tensor,
+    m_indices: torch.Tensor,
+):
+    BLOCK_E = 128
+    num_warps = 8
+    num_experts = psum_num_recv_tokens_per_expert.shape[0]
+    assert m_indices.shape[0] % BLOCK_E == 0
+    _fwd_kernel_ep_expand_m_indices_init[(num_experts,)](
+        psum_num_recv_tokens_per_expert,
+        m_indices,
+        num_warps=num_warps,
+        BLOCK_E=BLOCK_E,
     )
     return
 
@@ -1779,14 +1787,14 @@ def moe_ep_deepgemm_preprocess(
     if block_shape is None:
         block_shape = [128, 128]
     assert len(block_shape) == 2
-    block_k = block_shape[1]
+    block_n, block_k = block_shape[0], block_shape[1]
     is_fp8 = output_dtype == torch.float8_e4m3fn
     # Quantize FP8 values with the UE8M0 scale directly. Rounding only the
     # scale afterward can change the represented activation by up to 2x.
     from sglang.srt.layers import deep_gemm_wrapper
 
     if is_fp8 and (use_mxfp8 or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0):
-        from sglang.kernels.ops.moe.minimax_quant_ue8m0 import (
+        from sglang.kernels.ops.quantization.minimax_quant_ue8m0 import (
             per_token_quant_fp8_ue8m0_scatter,
         )
 
@@ -1903,7 +1911,9 @@ def compute_identity_kernel(
 def zero_experts_compute_triton(
     expert_indices, expert_scales, num_experts, zero_expert_type, hidden_states
 ):
+    N = expert_indices.numel()
     top_k = expert_indices.size(-1)
+    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
 
     if zero_expert_type == "identity":
         zero_expert_mask = expert_indices < num_experts
@@ -2518,8 +2528,7 @@ def expand_to_masked_slab(
         NUM_WORKERS=num_workers,
         num_warps=4,
     )
-    # Capture relies on max_m covering every source token that could route to
-    # one expert; eager also checks the actual counts.
+    # Capture relies on max_m = cap * ep_group_size; eager also checks counts.
     if check_overflow and int(overflow.item()) != 0:
         raise RuntimeError(
             f"DeepEP v2 masked slab overflow: an expert received more than max_m="
@@ -2610,95 +2619,6 @@ def masked_slab_to_expand(
         num_warps=4,
     )
     return output_tensor
-
-
-@triton.jit
-def _fwd_kernel_fill_m_indices_from_psum(
-    psum_ptr,
-    m_indices_ptr,
-    total_rows,
-    ALIGN: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-):
-    # psum is DeepEP's inclusive per-expert count: psum[i] = align(psum[i-1]) +
-    # count_i (only earlier experts aligned), so both start and seg_end round up.
-    # Each expert's whole aligned segment gets its id, padding rows included --
-    # combine ignores them, so the junk the GEMM computes there is discarded.
-    # Only rows past the last segment keep the wrapper's -1 sentinel; with
-    # do_cpu_sync=True there are none, so that fill is pure insurance.
-    e = tl.program_id(0)
-    prev_end = tl.load(psum_ptr + e - 1, mask=e > 0, other=0)
-    start = ((prev_end + ALIGN - 1) // ALIGN) * ALIGN
-    end = tl.load(psum_ptr + e)
-    seg_end = ((end + ALIGN - 1) // ALIGN) * ALIGN
-    count = seg_end - start
-    off = tl.arange(0, BLOCK_M)
-    for base in tl.range(0, count, BLOCK_M):
-        idx = start + base + off
-        tl.store(m_indices_ptr + idx, e, mask=(base + off < count) & (idx < total_rows))
-
-
-@torch.no_grad()
-def fill_m_indices_from_psum(
-    psum_num_recv_tokens_per_expert: torch.Tensor,
-    num_local_experts: int,
-    total_rows: int,
-    expert_alignment: int,
-) -> torch.Tensor:
-    """Build contiguous-GEMM `m_indices` from the device psum (deepep_v2
-    `do_expand=True` prefill).
-
-    The psum from DeepEP is already the alignment-padded per-expert prefix sum,
-    so this only labels rows.
-    """
-    # do_cpu_sync=True sizes recv_x to align(psum[-1]); the last expert's segment
-    # therefore ends exactly at total_rows (no capacity tail to skip).
-    assert total_rows % expert_alignment == 0, (
-        f"total_rows {total_rows} not a multiple of expert_alignment {expert_alignment}"
-    )
-    # -1 is DeepGEMM's "empty token" sentinel: uncovered rows are zero-filled and
-    # skipped instead of indexing the weight tensor out of bounds.
-    m_indices = torch.full(
-        (total_rows,),
-        -1,
-        device=psum_num_recv_tokens_per_expert.device,
-        dtype=torch.int32,
-    )
-    _fwd_kernel_fill_m_indices_from_psum[(num_local_experts,)](
-        psum_num_recv_tokens_per_expert,
-        m_indices,
-        total_rows,
-        ALIGN=expert_alignment,
-        BLOCK_M=128,
-        num_warps=4,
-    )
-    return m_indices
-
-
-@torch.no_grad()
-def scale_expanded_rows_(
-    x: torch.Tensor,
-    row_weights: torch.Tensor,
-) -> torch.Tensor:
-    """In-place `x[r, :] *= row_weights[r]` for a 2D `x`, any strides.
-
-    deepep_v2 `do_expand=True` prefill folds the router weights into the
-    down-proj input scale here, because ElasticBuffer.combine ignores
-    topk_weights in expand mode. `row_weights` must be a 1-D `[rows]` tensor
-    (what DeepEP hands back). `x` must be fp32: a packed UE8M0 scale cannot
-    absorb the weight, and a lower-precision `x` would round it.
-    """
-    assert x.dim() == 2, f"expected 2D x, got {tuple(x.shape)}"
-    assert x.dtype == torch.float32, f"expected fp32 x, got {x.dtype}"
-    rows, _ = x.shape
-    assert row_weights.dim() == 1, (
-        f"expected 1-D row_weights, got {row_weights.dim()}-D {tuple(row_weights.shape)}"
-    )
-    assert row_weights.numel() == rows, (
-        f"row_weights has {row_weights.numel()} entries but x has {rows} rows"
-    )
-    x.mul_(row_weights.unsqueeze(1))
-    return x
 
 
 def _moe_permute_rows(
@@ -2807,3 +2727,523 @@ def moe_unpermute(
 
     assert outputs is not None
     return outputs
+
+def m_grouped_gemm_nt_masked(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    masked_m: torch.Tensor,
+    excepted_m: int,
+    scale_b: torch.Tensor = None,
+    use_triton_kernel: bool = True,
+    unpack_tensor: bool = False
+):
+    assert a.dim() == 3 and b.dim() == 3
+    num_groups, m, k = a.shape
+    _, n, _ = b.shape
+
+    a_quant_val, a_quant_scale, _ = scaled_int8_quant(a)
+    A_packed = torch.cat([a_quant_val, a_quant_scale.view(num_groups,m,-1).view(torch.int8)], dim=-1)
+    # a_quant_val, a_quant_scale = per_token_quant_int8(a)
+    # A_packed = torch.cat([a_quant_val, a_quant_scale.view(torch.int8)], dim=-1)
+    gemm = MaskedGroupedGEMM()
+    gemm([m, n, k],
+        A_packed,
+        b,
+        c,
+        masked_m,
+        scale_b = scale_b,
+        A_packed = True,
+        B_packed = False
+    )
+
+
+def silu_and_mul_masked_fwd_no_pack(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    masked_m: torch.Tensor,
+):
+    """
+    input shape [expert_num, token_num_padded, hidden_dim]
+    output shape [expert_num, token_num_padded, hidden_dim // 2], dtype bf16
+    masked_m shape [expert_num], indicates valid tokens per expert
+    """
+    assert input.is_contiguous()
+    assert output.dtype == torch.bfloat16
+    assert output.is_contiguous()
+    assert len(input.shape) == 3
+    assert input.shape[0] == masked_m.shape[0]
+    assert input.shape[-1] % 2 == 0
+
+    size_n = input.shape[-1] // 2
+    expert_num = len(masked_m)
+
+    # Tuning parameters
+    BLOCK_N = 128
+    if expert_num < 4:
+        block_num_per_expert = 64
+    else:
+        block_num_per_expert = 32
+
+    num_warps = 4
+    NUM_STAGES = 3
+    hidden_dim_split_block_num = triton.cdiv(size_n, BLOCK_N)
+
+    grid = (
+        hidden_dim_split_block_num,
+        block_num_per_expert,
+        expert_num,
+    )
+
+    _silu_and_mul_masked_kernel[grid](
+        input,
+        *input.stride(),
+        output,
+        *output.stride(),
+        masked_m,
+        size_n,
+        BLOCK_N=BLOCK_N,
+        NUM_STAGE=NUM_STAGES,
+        num_warps=num_warps,
+    )
+    return
+
+@triton.jit
+def _silu_and_mul_masked_kernel(
+    input_ptr,
+    stride_input_0,
+    stride_input_1,
+    stride_input_2,
+    output_ptr,
+    stride_output_0,
+    stride_output_1,
+    stride_output_2,
+    masked_m_ptr,
+    size_n,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGE: tl.constexpr,
+):
+    expert_id = tl.program_id(2)
+    token_id = tl.program_id(1)
+    hidden_dim_block_index = tl.program_id(0)
+
+    block_num_per_expert = tl.num_programs(1)
+    token_num_cur_expert = tl.load(masked_m_ptr + expert_id)
+
+    # Convert strides to int64 for address calculation
+    stride_input_0 = tl.cast(stride_input_0, dtype=tl.int64)
+    stride_output_0 = tl.cast(stride_output_0, dtype=tl.int64)
+    stride_input_1 = tl.cast(stride_input_1, dtype=tl.int64)
+    stride_output_1 = tl.cast(stride_output_1, dtype=tl.int64)
+
+    # Calculate base offsets
+    offs_in_d = hidden_dim_block_index * BLOCK_N + tl.arange(0, BLOCK_N)
+    input_ptr_offs = input_ptr + expert_id * stride_input_0 + offs_in_d
+    output_ptr_offs = output_ptr + expert_id * stride_output_0 + offs_in_d
+
+    # Main processing loop
+    for token_index in tl.range(
+        token_id, token_num_cur_expert, block_num_per_expert, num_stages=NUM_STAGE
+    ):
+        # Load gate and up values
+        gate = tl.load(
+            input_ptr_offs + token_index * stride_input_1,
+            mask=offs_in_d < size_n,
+            other=0.0,
+        ).to(tl.float32)
+        up = tl.load(
+            input_ptr_offs + token_index * stride_input_1 + size_n,
+            mask=offs_in_d < size_n,
+            other=0.0,
+        ).to(tl.float32)
+
+        # Compute SILU(gate) * up
+        sigmoid = 1.0 / (1.0 + tl.exp(-gate))
+        gate_up = up * (gate * sigmoid)
+
+        # Store BF16 result
+        tl.store(
+            output_ptr_offs + token_index * stride_output_1,
+            gate_up.to(tl.bfloat16),
+            mask=offs_in_d < size_n,
+        )
+
+def grouped_gemm_triton(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    batch_size: int,
+    weight_column_major: bool,
+    seg_indptr: Optional[torch.Tensor] = None,
+    weight_indices: Optional[torch.Tensor] = None,
+    use_fp8_w8a8: bool = False,
+    scale_a: torch.Tensor = None,
+    scale_b: torch.Tensor = None,
+    block_shape: Optional[List[int]] = None,
+    c_dtype=None,
+    use_per_token_if_dynamic: bool = True,
+):
+    assert weight_column_major == True  # TODO: more
+    if use_fp8_w8a8 and block_shape is None:
+        assert scale_a is not None and scale_b is not None
+
+    # if block_shape is not None:
+    #     a_original = a
+
+    #     assert len(block_shape) == 2
+    #     block_n, block_k = block_shape[0], block_shape[1]
+    #     a, scale_a = per_token_group_quant_fp8(a, block_k)
+
+    #     assert triton.cdiv(a.shape[-1], block_k) == scale_a.shape[-1]
+    #     assert triton.cdiv(b.shape[-2], block_n) == scale_b.shape[-2]
+    #     assert triton.cdiv(b.shape[-1], block_k) == scale_b.shape[-1]
+
+    #     dispose_tensor(a_original)
+
+    # TODO: adjust config or tune kernel
+    # Reduce block size to prevent L40 shared memory overflow.
+    config = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 128,
+        "num_warps": 4,
+        "num_stages": 4,
+        "pipeline": "cpasync",
+    }
+
+    m_num_tiles_indptr = torch.zeros(batch_size + 1, device=a.device, dtype=torch.int64)
+
+    if not enable_maca_sglang_grouped_gemm_mctlass_int8:
+        compute_m_num_tiles_indptr[(1,)](
+            m_num_tiles_indptr, seg_indptr, batch_size, config["BLOCK_SIZE_M"]
+        )
+
+    grid = lambda META: (
+        triton.cdiv(a.size(0), META["BLOCK_SIZE_M"]) + batch_size,
+        triton.cdiv(b.size(1), META["BLOCK_SIZE_N"]),
+    )
+
+    if c is None:
+        assert c_dtype is not None
+        c = torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=c_dtype)
+
+
+    if (b.dtype == torch.int8):
+        assert b.dim() == 3 and scale_b.dim() == 3, "Unexpected shape of b for grouped_gemm_int8 kernel"
+
+        if scale_a is None:
+            a_quant_val, a_quant_scale, _ = scaled_int8_quant(a)
+        else:
+            a_quant_val, a_quant_scale = a, scale_a
+
+
+        if enable_maca_sglang_grouped_gemm_mctlass_int8:
+            if a_quant_scale == None:
+                a_quant_scale = torch.ones(a.size(0), 1, dtype=torch.float32)
+            if scale_b == None:
+                scale_b = torch.ones(batch_size, b.size(1), 1, dtype=torch.float32)
+
+            M, N, K = a.size(0),b.size(1),b.size(2)
+            seg_indptr=seg_indptr.to(torch.int32)
+            weight_indices=weight_indices.to(torch.int32)
+            m_num_tiles_indptr=m_num_tiles_indptr.to(torch.int32)
+
+            gemm = ContinuousGroupedGEMM()
+            blocksizeM = gemm.get_blocksize_m(a_quant_val, b, c, a_quant_scale, scale_b)
+            gemm.compute_m_num_tiles_indptr(a_quant_val, b, c, seg_indptr, m_num_tiles_indptr, blocksizeM)
+            gemm([M, N, K], a_quant_val, b, c, a_quant_scale, scale_b, None, seg_indptr, weight_indices, m_num_tiles_indptr)
+        else:
+            grouped_gemm_triton_kernel_int8[grid](
+                a = a_quant_val,
+                b = b,
+                c = c,
+                batch_size = batch_size,
+                M = a.size(0),
+                N = b.size(1),
+                K = b.size(2),
+                seg_indptr = seg_indptr,
+                weight_indices = weight_indices,
+                m_num_tiles_indptr = m_num_tiles_indptr,
+                use_int8_w8a8 = True,
+                scale_a = a_quant_scale,
+                scale_b = scale_b,
+                a_stride_0 = a.stride(0),
+                a_stride_1 = a.stride(1),
+                b_stride_0 = b.stride(0),
+                b_stride_1 = b.stride(1),
+                b_stride_2 = b.stride(2),
+                a_s_stride_0 = a_quant_scale.stride(0),
+                a_s_stride_1 = a_quant_scale.stride(1),
+                b_s_stride_0 = scale_b.stride(0),
+                b_s_stride_2 = scale_b.stride(2),
+                b_s_stride_1 = scale_b.stride(1),
+                **config,
+            )
+    else:
+        grouped_gemm_triton_kernel[grid](
+            a,
+            b,
+            c,
+            batch_size,
+            b.size(1),
+            b.size(2),
+            seg_indptr,
+            weight_indices,
+            m_num_tiles_indptr,
+            scale_a,
+            scale_b,
+            use_fp8_w8a8,
+            0 if block_shape is None else block_shape[0],
+            0 if block_shape is None else block_shape[1],
+            a.stride(0),
+            b.stride(0),
+            b.stride(1),
+            scale_a.stride(0) if scale_a is not None and scale_a.ndim == 2 else 0,
+            scale_a.stride(1) if scale_a is not None and scale_a.ndim == 2 else 0,
+            scale_b.stride(0) if scale_b is not None and scale_b.ndim >= 2 else 0,
+            scale_b.stride(2) if scale_b is not None and scale_b.ndim == 3 else 0,
+            scale_b.stride(1) if scale_b is not None and scale_b.ndim >= 2 else 0,
+            use_per_token_if_dynamic,
+            **config,
+        )
+    return c
+
+@triton.jit
+def compute_m_num_tiles_indptr(
+    m_num_tiles_indptr, seg_indptr, batch_size: tl.constexpr, BLOCK_SIZE_M: tl.constexpr
+):
+    for bs in range(batch_size):
+        m = tl.load(seg_indptr + bs + 1) - tl.load(seg_indptr + bs)
+        cur_num_tiles = tl.cdiv(m, BLOCK_SIZE_M)
+        pre_num_tiles = tl.load(m_num_tiles_indptr + bs)
+        tl.store(m_num_tiles_indptr + bs + 1, pre_num_tiles + cur_num_tiles)
+
+@triton.jit
+def grouped_gemm_triton_kernel_int8(
+    a,
+    b,
+    c,
+    batch_size,
+    M,
+    N,
+    K,
+    seg_indptr,
+    weight_indices,
+    m_num_tiles_indptr,
+    use_int8_w8a8,
+    scale_a,
+    scale_b,
+    a_stride_0: tl.constexpr,
+    a_stride_1: tl.constexpr,
+    b_stride_0: tl.constexpr,
+    b_stride_1: tl.constexpr,
+    b_stride_2: tl.constexpr,
+    a_s_stride_0: tl.constexpr,
+    a_s_stride_1: tl.constexpr,
+    b_s_stride_0: tl.constexpr,
+    b_s_stride_2: tl.constexpr,
+    b_s_stride_1: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+):
+    c_dtype = c.dtype.element_ty
+
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    total_m_block = tl.load(m_num_tiles_indptr + batch_size)
+    if pid_m >= total_m_block:
+        return
+
+    m_range_start, m_range_end, expert_id = compute_m_range(
+        pid_m, batch_size, seg_indptr, weight_indices, m_num_tiles_indptr, BLOCK_SIZE_M
+    )
+    if m_range_end - m_range_start == 0:
+        return
+
+    n_range_start = pid_n * BLOCK_SIZE_N
+    n_range_end = min(n_range_start + BLOCK_SIZE_N, N)
+
+    offs_am = tl.arange(0, BLOCK_SIZE_M)
+    offs_bn = tl.arange(0, BLOCK_SIZE_N)
+
+    offs_am = tl.where(offs_am < m_range_end - m_range_start, offs_am, 0)
+    offs_bn = tl.where(offs_bn < n_range_end - n_range_start, offs_bn, 0)
+    offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_SIZE_M), BLOCK_SIZE_M)
+    offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+
+    a_ptr = a + (m_range_start + offs_am[:, None]) * a_stride_0 + offs_k[None, :]
+    b_ptr = b + (
+        (expert_id * b_stride_0)
+        + (n_range_start + offs_bn[:, None]) * b_stride_1
+        + offs_k[None, :]
+    )
+    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.int32)
+    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        a_tile = tl.load(
+            a_ptr, mask=offs_k[None, :] < (K - k * BLOCK_SIZE_K), other=0.0
+        )
+        b_tile = tl.load(
+            b_ptr, mask=offs_k[None, :] < (K - k * BLOCK_SIZE_K), other=0.0
+        )
+        accumulator = tl.dot(a_tile, b_tile.T, accumulator)
+        a_ptr += BLOCK_SIZE_K
+        b_ptr += BLOCK_SIZE_K
+
+    accumulator = accumulator.to(tl.float32)
+    if use_int8_w8a8:
+        # Load per-column scale for weights
+        b_scale_ptr = scale_b + expert_id * b_s_stride_0 + (n_range_start + offs_bn[None, :]) * b_s_stride_1
+        b_scale_value = tl.load(b_scale_ptr)
+
+        # Load per-token scale for activations
+        token_mask = (m_range_start + offs_am[:, None]) < M
+        a_scale_ptr = scale_a + (m_range_start + offs_am[:, None]) * a_s_stride_0
+        a_scale_value = tl.load(a_scale_ptr, mask = token_mask, other = 0.0)
+
+        # Dequantization
+        accumulator *= a_scale_value * b_scale_value
+    c_tile = accumulator.to(c_dtype)
+
+    offs_cm = m_range_start + tl.arange(0, BLOCK_SIZE_M)
+    offs_cn = n_range_start + tl.arange(0, BLOCK_SIZE_N)
+    c_ptr = c + offs_cm[:, None] * N + offs_cn[None, :]
+    c_mask = (offs_cm[:, None] < m_range_end) & (offs_cn[None, :] < n_range_end)
+    tl.store(c_ptr, c_tile, mask=c_mask)
+
+@triton.jit
+def compute_m_range(
+    pid,
+    batch_size,
+    seg_indptr,
+    weight_indices,
+    m_num_tiles_indptr,
+    BLOCK_SIZE_M: tl.constexpr,
+):
+    idx = 0
+    for bs in range(batch_size):
+        tiles = tl.load(m_num_tiles_indptr + bs)
+        if pid >= tiles:
+            idx = bs
+
+    idx_start = tl.load(m_num_tiles_indptr + idx)
+
+    m_range_start = tl.load(seg_indptr + idx) + (pid - idx_start) * BLOCK_SIZE_M
+    m_range_end = min(tl.load(seg_indptr + idx + 1), m_range_start + BLOCK_SIZE_M)
+    expert_id = tl.load(weight_indices + idx)
+    return m_range_start, m_range_end, expert_id
+
+@triton.jit
+def grouped_gemm_triton_kernel(
+    a,
+    b,
+    c,
+    batch_size,
+    N,
+    K,
+    seg_indptr,
+    weight_indices,
+    m_num_tiles_indptr,
+    scale_a,
+    scale_b,
+    use_fp8_w8a8: tl.constexpr,
+    group_n: tl.constexpr,
+    group_k: tl.constexpr,
+    a_stride_0: tl.constexpr,
+    b_stride_0: tl.constexpr,
+    b_stride_1: tl.constexpr,
+    as_stride_0: tl.constexpr,
+    as_stride_1: tl.constexpr,
+    bs_stride_0: tl.constexpr,
+    bs_stride_2: tl.constexpr,
+    bs_stride_1: tl.constexpr,
+    use_per_token_if_dynamic: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+):
+    c_dtype = c.dtype.element_ty
+
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    total_m_block = tl.load(m_num_tiles_indptr + batch_size)
+    if pid_m >= total_m_block:
+        return
+
+    m_range_start, m_range_end, expert_id = compute_m_range(
+        pid_m, batch_size, seg_indptr, weight_indices, m_num_tiles_indptr, BLOCK_SIZE_M
+    )
+    if m_range_end - m_range_start == 0:
+        return
+
+    n_range_start = pid_n * BLOCK_SIZE_N
+    n_range_end = min(n_range_start + BLOCK_SIZE_N, N)
+
+    offs_am = tl.arange(0, BLOCK_SIZE_M)
+    offs_bn = tl.arange(0, BLOCK_SIZE_N)
+
+    offs_am = tl.where(offs_am < m_range_end - m_range_start, offs_am, 0)
+    offs_bn = tl.where(offs_bn < n_range_end - n_range_start, offs_bn, 0)
+    offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_SIZE_M), BLOCK_SIZE_M)
+    offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+
+    a_ptr = a + (m_range_start + offs_am[:, None]) * a_stride_0 + offs_k[None, :]
+    b_ptr = b + (
+        (expert_id * b_stride_0)
+        + (n_range_start + offs_bn[:, None]) * b_stride_1
+        + offs_k[None, :]
+    )
+
+    if group_k > 0 and group_n > 0:
+        a_scale_ptrs = scale_a + (m_range_start + offs_am[:, None]) * as_stride_0
+        offs_bsn = (n_range_start + offs_bn) // group_n
+        b_scale_ptrs = scale_b + (expert_id * bs_stride_0) + offs_bsn * bs_stride_1
+
+    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        a_tile = tl.load(
+            a_ptr, mask=offs_k[None, :] < (K - k * BLOCK_SIZE_K), other=0.0
+        )
+        b_tile = tl.load(
+            b_ptr, mask=offs_k[None, :] < (K - k * BLOCK_SIZE_K), other=0.0
+        )
+
+        if group_k > 0 and group_n > 0:
+            k_start = k * BLOCK_SIZE_K
+            offs_ks = k_start // group_k
+            a_scale = tl.load(a_scale_ptrs + offs_ks * as_stride_1)
+            b_scale = tl.load(b_scale_ptrs + offs_ks * bs_stride_2)
+            accumulator += tl.dot(a_tile, b_tile.T) * a_scale * b_scale[None, :]
+        else:
+            accumulator = tl.dot(a_tile, b_tile.T, accumulator)
+        a_ptr += BLOCK_SIZE_K
+        b_ptr += BLOCK_SIZE_K
+
+    if use_fp8_w8a8 and not (group_k > 0 and group_n > 0):
+        if use_per_token_if_dynamic:
+            scale_a_value = tl.load(scale_a + (m_range_start + offs_am[:, None]))
+        else:
+            scale_a_value = tl.load(scale_a + expert_id)
+        scale_b_value = tl.load(scale_b + expert_id)
+        accumulator *= scale_a_value * scale_b_value
+
+    c_tile = accumulator.to(c_dtype)
+
+    offs_cm = m_range_start + tl.arange(0, BLOCK_SIZE_M)
+    offs_cn = n_range_start + tl.arange(0, BLOCK_SIZE_N)
+    c_ptr = c + offs_cm[:, None] * N + offs_cn[None, :]
+    c_mask = (offs_cm[:, None] < m_range_end) & (offs_cn[None, :] < n_range_end)
+    tl.store(c_ptr, c_tile, mask=c_mask)
+
+
+def silu_and_mul_masked(
+    input: torch.Tensor,
+    masked_m: torch.Tensor,
+    swiglu_limit: Optional[float] = None,
+):
+    out_stride = (input.shape[-1]//4 + 257) // 256 * 256
+    output = torch.empty((input.shape[0], input.shape[1], out_stride), device=input.device, dtype=input.dtype)
+    mcoplib.op.fused_silu_mul_dq_mask_quant(output, input, masked_m, swiglu_limit)
+    return output

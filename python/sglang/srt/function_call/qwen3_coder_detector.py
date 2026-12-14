@@ -11,7 +11,6 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import (
-    convert_string_union_value,
     get_schema_properties,
     infer_type_from_json_schema,
     safe_literal_eval,
@@ -64,10 +63,10 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
     def _get_arguments_config(
         self, func_name: str, tools: Optional[list[Tool]]
-    ) -> tuple[dict, dict]:
-        """Return argument properties and their enclosing schema."""
+    ) -> dict:
+        """Extract argument configuration for a function."""
         if tools is None:
-            return {}, {}
+            return {}
         for config in tools:
             try:
                 config_type = config.type
@@ -80,17 +79,17 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 try:
                     params = config_function.parameters
                 except AttributeError:
-                    return {}, {}
+                    return {}
 
                 if isinstance(params, dict):
                     properties = get_schema_properties(params)
                     if properties or "properties" in params:
-                        return properties, params
-                    return params, params
+                        return properties
+                    return params
                 else:
-                    return {}, {}
+                    return {}
         logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
-        return {}, {}
+        return {}
 
     def _get_param_type(self, param_schema: Any) -> str:
         """Infer the parser conversion type from a JSON schema parameter."""
@@ -100,12 +99,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
         return str(inferred_type).strip().lower()
 
     def _convert_param_value(
-        self,
-        param_value: str,
-        param_name: str,
-        param_config: dict,
-        func_name: str,
-        parameters: Optional[dict] = None,
+        self, param_value: str, param_name: str, param_config: dict, func_name: str
     ) -> Any:
         """Convert parameter value based on its type in the schema."""
         # Handle null value for any type
@@ -122,11 +116,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         param_type = self._get_param_type(param_config[param_name])
         if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
-            return convert_string_union_value(
-                value=param_value,
-                schema=param_config[param_name],
-                root_schema=parameters,
-            )
+            return param_value
         elif (
             param_type.startswith("int")
             or param_type.startswith("uint")
@@ -213,9 +203,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     func_name = func_body[:name_end]
                     params_str = func_body[name_end + 1 :]
 
-                    param_config, parameters = self._get_arguments_config(
-                        func_name, tools
-                    )
+                    param_config = self._get_arguments_config(func_name, tools)
                     parsed_params = {}
 
                     for p_match in self.tool_call_parameter_regex.findall(params_str):
@@ -231,7 +219,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             p_val = p_val[:-1]
 
                         parsed_params[p_name] = self._convert_param_value(
-                            p_val, p_name, param_config, func_name, parameters
+                            p_val, p_name, param_config, func_name
                         )
 
                     calls.append(
@@ -367,15 +355,11 @@ class Qwen3CoderDetector(BaseFormatDetector):
                             )
                             self.json_started = True
 
-                        param_config, parameters = self._get_arguments_config(
+                        param_config = self._get_arguments_config(
                             self.current_func_name, tools
                         )
                         converted_val = self._convert_param_value(
-                            raw_value,
-                            param_name,
-                            param_config,
-                            self.current_func_name,
-                            parameters,
+                            raw_value, param_name, param_config, self.current_func_name
                         )
 
                         # Construct JSON fragment: "key": value

@@ -42,7 +42,7 @@ struct Compress128OnlineDecodeParams {
 };
 
 template <int64_t kHeadDim, typename BufferFloat, bool kUsePDL>
-__global__ void flash_c128_online_decode_v2(const __grid_constant__ Compress128OnlineDecodeParams params) {
+__global__ void flash_c128_online_decode_v2(const Compress128OnlineDecodeParams params) {
   using namespace device;
   constexpr uint32_t kVecSize = 4;
   constexpr uint32_t kBlockSize = kHeadDim / kVecSize;
@@ -233,8 +233,8 @@ constexpr float kPadScore = -FLT_MAX;
 
   __syncthreads();
 
-  // Cross-warp reduction: each block-thread pair reduces a (tile_id, lane_id)
-  // slot using a kNumWarps-wide warp shuffle.
+  // Cross-warp reduction. Same recipe as c128_online.cuh: each block-thread
+  // pair reduces a (tile_id, lane_id) slot using a kNumWarps-wide warp shuffle.
   constexpr uint32_t kReductionCount = kTileElements * kWarpThreads * kNumWarps;
   constexpr uint32_t kIteration = kReductionCount / kPrefillBlockSize;
   static_assert(kTileElements * kNumWarps == kWarpThreads, "TODO: support other configs");
@@ -271,7 +271,7 @@ constexpr float kPadScore = -FLT_MAX;
 ///   `read_page_0`), writes new running state to `read_page_0`.
 template <int64_t kHeadDim, typename BufferFloat, bool kWrite, bool kUsePDL>
 __global__ __launch_bounds__(kPrefillBlockSize, 2)  //
-    void flash_c128_online_prefill_v2(const __grid_constant__ Compress128OnlinePrefillParams params) {
+    void flash_c128_online_prefill_v2(const  Compress128OnlinePrefillParams params) {
   using namespace device;
 
   constexpr int64_t kTileDim = kTileElements * kWarpThreads;  // 64
@@ -462,7 +462,7 @@ struct FlashCompress128OnlineKernel {
 
     auto B = SymbolicSize{"batch_size"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
 
     TensorMatcher({-1, 1, kHeadDim * 3})  // kv score buffer (max, sum, kv)
         .with_dtype<BufferFloat>()
@@ -509,7 +509,7 @@ struct FlashCompress128OnlineKernel {
     auto C = SymbolicSize{"num_c_plans"};
     auto W = SymbolicSize{"num_w_plans"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
 
     TensorMatcher({-1, 1, kHeadDim * 3})  // kv score buffer
         .with_dtype<BufferFloat>()
@@ -622,7 +622,7 @@ inline void plan_online_decode(
     const int32_t state_slot_offset) {
   auto B = SymbolicSize{"batch_size"};
   auto device_ = SymbolicDevice{};
-  device_.set_options<kDLGPU>();
+  device_.set_options<kDLCUDA>();
 
   auto seq_dtype = SymbolicDType{};
   TensorMatcher({B})  //
@@ -682,7 +682,10 @@ inline std::tuple<uint32_t, uint32_t> _plan_prefill_partial(const OnlinePrefillS
   for (const auto i : irange(p.batch_size)) {
     const uint32_t seq_len = static_cast<uint32_t>(p.seq_lens[i]);
     const uint32_t extend_len = static_cast<uint32_t>(p.extend_lens[i]);
-    RuntimeCheck(0 < extend_len && extend_len <= seq_len);
+    RuntimeCheck(extend_len <= seq_len, "extend_len ", extend_len, " exceeds seq_len ", seq_len, " at batch row ", i);
+    // Ragged CUDA-graph replay can pad the request dimension with empty rows.
+    // They own no query tokens and must not produce a state-pool plan.
+    if (extend_len == 0) continue;
     const uint32_t prefix_len = seq_len - extend_len;
     const uint32_t end_pos = prefix_len + extend_len;
 
@@ -768,8 +771,8 @@ inline OnlinePrefillPlan plan_online_prefill(
   auto N = SymbolicSize{"num_q_tokens"};
   auto cpu = SymbolicDevice{};
   auto device_ = SymbolicDevice{};
-  cpu.set_options<kDLCPU, kDLGPUHost>();
-  device_.set_options<kDLGPU>();
+  cpu.set_options<kDLCPU, kDLCUDAHost>();
+  device_.set_options<kDLCUDA>();
 
   TensorMatcher({B})  //
       .with_dtype<int64_t>()
@@ -923,7 +926,7 @@ inline OnlinePrefillPlan plan_online_prefill(
 
 }  // namespace host::compress
 
-[[maybe_unused]] constexpr auto& plan_compress_128_online_decode = host::compress::plan_online_decode;
-[[maybe_unused]] constexpr auto& plan_compress_128_online_prefill = host::compress::plan_online_prefill;
+[[maybe_unused]] inline constexpr auto& plan_compress_128_online_decode = host::compress::plan_online_decode;
+[[maybe_unused]] inline constexpr auto& plan_compress_128_online_prefill = host::compress::plan_online_prefill;
 
 }  // namespace sglang

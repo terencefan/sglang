@@ -21,6 +21,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils impo
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     PipelineStage,
+    StageParallelismType,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     StageValidators as V,
@@ -70,6 +71,10 @@ class TimestepPreparationStage(PipelineStage):
             prepare_extra_set_timesteps_kwargs or []
         )
 
+    @property
+    def parallelism_type(self) -> StageParallelismType:
+        return StageParallelismType.REPLICATED
+
     def forward(
         self,
         batch: Req,
@@ -98,13 +103,7 @@ class TimestepPreparationStage(PipelineStage):
         sigmas = batch.sigmas
         n_tokens = batch.n_tokens
 
-        use_uniform_sigmas = getattr(
-            getattr(scheduler, "config", None), "use_uniform_sigmas", False
-        )
-        if sigmas is not None or not use_uniform_sigmas:
-            sigmas = server_args.pipeline_config.prepare_sigmas(
-                sigmas, num_inference_steps
-            )
+        sigmas = server_args.pipeline_config.prepare_sigmas(sigmas, num_inference_steps)
         batch.sigmas = sigmas
 
         # Prepare extra kwargs for set_timesteps
@@ -223,6 +222,10 @@ class DMDTimestepPreparationStage(PipelineStage):
     def __init__(self, scheduler) -> None:
         super().__init__()
         self.scheduler = scheduler
+
+    @property
+    def parallelism_type(self) -> StageParallelismType:
+        return StageParallelismType.REPLICATED
 
     def forward(
         self,

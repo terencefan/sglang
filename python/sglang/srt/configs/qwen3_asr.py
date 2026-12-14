@@ -1,5 +1,3 @@
-import logging
-
 import torch
 from transformers import (
     AutoConfig,
@@ -13,8 +11,7 @@ from sglang.srt.configs.qwen3_omni import Qwen3OmniMoeAudioEncoderConfig
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
 )
-
-logger = logging.getLogger(__name__)
+from sglang.utils import logger
 
 
 class Qwen3ASRProcessor(ProcessorMixin):

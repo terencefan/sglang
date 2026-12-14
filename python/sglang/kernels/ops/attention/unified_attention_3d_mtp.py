@@ -42,37 +42,46 @@ import triton.language as tl
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 from aiter.ops.triton.utils.types import e4m3_dtype
 
-from sglang.kernels.arch import current_arch
+try:  # gfx950 assembly MTP-verify attention (in-tree .s, assembled at first use)
+    from sglang.kernels.ops.attention.vattn_asm_gfx950 import (
+        AsmKernelUnavailable as _AsmKernelUnavailable,
+    )
+    from sglang.kernels.ops.attention.vattn_asm_gfx950 import (
+        asm_kernel_available as _asm_kernel_available,
+    )
+    from sglang.kernels.ops.attention.vattn_asm_gfx950 import (
+        mtp_verify_attn_fwd_asm as _mtp_verify_attn_fwd_asm,
+    )
+    from sglang.kernels.ops.attention.vattn_asm_gfx950 import (
+        reset_seg_plan_cache as _reset_seg_plan_cache,
+    )
+except ImportError:
+    _mtp_verify_attn_fwd_asm = None
+    _AsmKernelUnavailable = RuntimeError
+    _reset_seg_plan_cache = None
 
-# gfx950 assembly MTP-verify attention (in-tree .s, assembled at first use)
-from sglang.kernels.ops.attention.vattn_asm_gfx950 import (
-    AsmKernelUnavailable as _AsmKernelUnavailable,
-)
-from sglang.kernels.ops.attention.vattn_asm_gfx950 import (
-    asm_kernel_available as _asm_kernel_available,
-)
-from sglang.kernels.ops.attention.vattn_asm_gfx950 import (
-    mtp_verify_attn_fwd_asm as _mtp_verify_attn_fwd_asm,
-)
-from sglang.kernels.ops.attention.vattn_asm_gfx950 import (
-    reset_seg_plan_cache as _reset_seg_plan_cache,
-)
+import os as _os
+
 from sglang.srt.utils import get_hip_version, is_gfx95_supported
 
 
 def reset_verify_attn_plan_cache() -> None:
     """Drop the per-forward split-KV segment plan of the asm kernel;
     the attention backend calls this at the start of every forward."""
-    _reset_seg_plan_cache()
+    if _reset_seg_plan_cache is not None:
+        _reset_seg_plan_cache()
 
 
 def asm_verify_attn_enabled() -> bool:
     """The in-tree gfx950 assembly attention kernel (vattn_asm_gfx950) is used
-    on gfx950 with ROCm 7.2 or newer when ROCm clang is available and the batch
-    shape is supported. A failed assembly or module load disables it for the
-    rest of the process."""
+    by default on gfx950 with ROCm 7.2 or newer when ROCm clang is available and
+    the batch shape is supported; SGLANG_ASM_VERIFY_ATTN=0 keeps everything on
+    the Triton path. A failed assembly or module load disables it for the rest
+    of the process."""
     return (
-        is_gfx95_supported()
+        _os.environ.get("SGLANG_ASM_VERIFY_ATTN", "1") == "1"
+        and _mtp_verify_attn_fwd_asm is not None
+        and is_gfx95_supported()
         and get_hip_version() >= (7, 2, 0)
         and _asm_kernel_available()
     )
@@ -741,7 +750,7 @@ def unified_attention_3d_mtp_func(
     total_num_q_blocks = num_tokens // block_q + num_seqs
     num_2d_programs = total_num_q_blocks * num_kv_heads
 
-    num_cus = current_arch().num_sms
+    num_cus = torch.cuda.get_device_properties(q.device).multi_processor_count
     max_segments = min(64, math.ceil(max_seqlen_k / tile_size))
     parallel_segments = math.ceil(num_cus * 2 / max(1, num_2d_programs))
     work_segments = math.ceil(max_seqlen_k / (tile_size * 32))

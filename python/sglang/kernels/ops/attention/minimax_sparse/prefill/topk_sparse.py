@@ -8,7 +8,6 @@ import triton.language as tl
 
 from sglang.srt.utils import is_gfx95_supported
 
-from ..common.tile_ptr import tile_ptrs_2d, tile_ptrs_3d
 from ..common.utils import (
     check_sparse_kv_fp8,
     get_cu_seqblocks,
@@ -20,6 +19,8 @@ from ..common.utils import (
 
 def _sparse_subk(block_size_k: int) -> int:
     """Sub-tile only the measured 128-token block; keep other widths unchanged."""
+    if "metax" in torch.__version__:
+        return min(64, block_size_k)
     return 64 if is_gfx95_supported() and block_size_k == 128 else 0
 
 
@@ -42,6 +43,7 @@ def _sparse_subk(block_size_k: int) -> int:
 @triton.autotune(
     # Keep the additional configs on gfx95; gfx942 retains the original set.
     configs=[
+        *([triton.Config({}, num_warps=nw, num_stages=ns) for nw in (2, 4, 8) for ns in (1, 2)] if "metax" in torch.__version__ else [
         # CDNA sub-tiled MFMA configs; NVIDIA's Triton rejects these launch kwargs.
         *(
             [
@@ -64,10 +66,11 @@ def _sparse_subk(block_size_k: int) -> int:
             for nw in (2, 4, 8)
             for ns in (2, 3, 4)
         ],
+        ]),
     ],
     key=[
-        "BLOCK_SIZE_Q",
-        "BLOCK_SIZE_K",
+        # "BLOCK_SIZE_Q",
+        # "BLOCK_SIZE_K",
         "qk_head_dim",
         "v_head_dim",
         "gqa_group_size",
@@ -133,6 +136,7 @@ def _gqa_share_sparse_fwd_kernel(
     SUB_K: tl.constexpr,  # CDNA KV sub-tile width (0 = disabled)
     # has sink
     HAS_SINK: tl.constexpr,
+    USE_TMA: tl.constexpr,
     IS_FP8: tl.constexpr,
     HAS_LOC_MAPPING: tl.constexpr,
 ):
@@ -156,18 +160,17 @@ def _gqa_share_sparse_fwd_kernel(
         return
     real_q_loop = min(num_q_loop, q_block_len - pid_q * num_q_loop)
     if HAS_SINK:
-        sink_ptrs, sink_ptrs_mask = tile_ptrs_2d(
-            sink_ptr + pid_h * stride_sh,
-            gqa_group_size,
-            qk_head_dim,
-            stride_sh,
-            stride_sd,
-            0,
-            0,
-            BLOCK_SIZE_H,
-            BLOCK_SIZE_KD,
+        sink_ptrs = tl.make_block_ptr(
+            base=sink_ptr + pid_h * stride_sh,
+            shape=(gqa_group_size, qk_head_dim),
+            strides=(stride_sh, stride_sd),
+            offsets=(0, 0),
+            block_shape=(BLOCK_SIZE_H, BLOCK_SIZE_KD),
+            order=(1, 0),
         )
-        sink = tl.load(sink_ptrs, mask=sink_ptrs_mask, other=0.0).to(tl.float32)
+        sink = tl.load(sink_ptrs, boundary_check=(0, 1), padding_option="zero").to(
+            tl.float32
+        )
     # offsets for paged K/V load
     off_n = tl.arange(0, BLOCK_SIZE_K)
     off_kd = tl.arange(0, BLOCK_SIZE_KD)
@@ -181,24 +184,19 @@ def _gqa_share_sparse_fwd_kernel(
         # we assume that the topk_idx is right padded with -1
         off_t = tl.arange(0, BLOCK_SIZE_T)
         topk_idx = tl.load(t_ptr_j + off_t * stride_tk, mask=off_t < max_topk, other=-1)
-        valid_idx = tl.where(topk_idx >= 0, off_t, -1)
-        real_topk = tl.sum(valid_idx != -1, axis=0)
+        valid_idx = tl.where(topk_idx >= 0, 1, 0)
+        real_topk = tl.sum(valid_idx, axis=0)
         # init qkv pointer
-        q_ptrs, q_ptrs_mask = tile_ptrs_3d(
-            q_ptr + q_start * stride_qn + pid_h * stride_qh,
-            q_len,
-            gqa_group_size,
-            qk_head_dim,
-            stride_qn,
-            stride_qh,
-            stride_qd,
-            pid_q_j * BLOCK_SIZE_Q,
-            BLOCK_SIZE_Q,
-            BLOCK_SIZE_H,
-            BLOCK_SIZE_KD,
+        q_ptrs = tl.make_block_ptr(
+            base=q_ptr + q_start * stride_qn + pid_h * stride_qh,
+            shape=(q_len, gqa_group_size, qk_head_dim),
+            strides=(stride_qn, stride_qh, stride_qd),
+            offsets=(pid_q_j * BLOCK_SIZE_Q, 0, 0),
+            block_shape=(BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_KD),
+            order=(2, 1, 0),
         )
         # load q, shape: [BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D] -> [BLOCK_SIZE_QH, BLOCK_SIZE_D]
-        q = tl.load(q_ptrs, mask=q_ptrs_mask, other=0.0)
+        q = tl.load(q_ptrs, boundary_check=(0, 1, 2), padding_option="zero")
         # init statistics
         off_q_k = (
             tl.arange(0, BLOCK_SIZE_Q)[:, None]
@@ -228,7 +226,9 @@ def _gqa_share_sparse_fwd_kernel(
             # path (flash-softmax reassociation).
             NUM_SUB: tl.constexpr = BLOCK_SIZE_K // SUB_K
             for i in range(real_topk):
-                c = tl.load(t_ptr_j).to(tl.int32) * BLOCK_SIZE_K
+                raw = tl.load(t_ptr_j).to(tl.int32)
+                num_blocks = (seq_len + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
+                c = tl.where((raw >= 0) & (raw < num_blocks), raw, 0) * BLOCK_SIZE_K
                 t_ptr_j = t_ptr_j + stride_tk
                 for sub_i in range(NUM_SUB):
                     off_sub = tl.arange(0, SUB_K) + sub_i * SUB_K
@@ -290,7 +290,9 @@ def _gqa_share_sparse_fwd_kernel(
         else:
             for i in range(real_topk):
                 # get current block start index (absolute K position)
-                c = tl.load(t_ptr_j).to(tl.int32) * BLOCK_SIZE_K
+                raw = tl.load(t_ptr_j).to(tl.int32)
+                num_blocks = (seq_len + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
+                c = tl.where((raw >= 0) & (raw < num_blocks), raw, 0) * BLOCK_SIZE_K
                 t_ptr_j = t_ptr_j + stride_tk
                 # paged load K via req_to_token: pos -> slot -> k_cache
                 pos = c + off_n
@@ -365,21 +367,15 @@ def _gqa_share_sparse_fwd_kernel(
         acc_o = acc_o * tl.exp2(m_i - lse_i)[:, None]
         # save output
         acc_o = tl.reshape(acc_o, BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_VD)
-        o_ptrs, o_ptrs_mask = tile_ptrs_3d(
-            o_ptr + q_start * stride_on + pid_h * stride_oh,
-            q_len,
-            gqa_group_size,
-            v_head_dim,
-            stride_on,
-            stride_oh,
-            stride_od,
-            pid_q_j * BLOCK_SIZE_Q,
-            BLOCK_SIZE_Q,
-            BLOCK_SIZE_H,
-            BLOCK_SIZE_VD,
+        o_ptrs = tl.make_block_ptr(
+            base=o_ptr + q_start * stride_on + pid_h * stride_oh,
+            shape=(q_len, gqa_group_size, v_head_dim),
+            strides=(stride_on, stride_oh, stride_od),
+            offsets=(pid_q_j * BLOCK_SIZE_Q, 0, 0),
+            block_shape=(BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_VD),
+            order=(2, 1, 0),
         )
-        tl.store(o_ptrs, acc_o.to(o_ptr.dtype.element_ty), mask=o_ptrs_mask)
-
+        tl.store(o_ptrs, acc_o.to(o_ptr.dtype.element_ty), boundary_check=(0, 1, 2))
 
 @torch.no_grad()
 def flash_prefill_with_gqa_share_sparse(
@@ -397,6 +393,7 @@ def flash_prefill_with_gqa_share_sparse(
     prefix_lens: torch.Tensor,
     max_seqlen_q: int,
     sm_scale: Optional[float] = None,
+    use_tma: bool = True,
     cu_seqblocks_q: Optional[torch.Tensor] = None,
     max_seqblock_q: Optional[int] = None,
     q_scale: Optional[float] = None,
@@ -404,7 +401,7 @@ def flash_prefill_with_gqa_share_sparse(
     v_scale: Optional[float] = None,
     loc_mapping: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    triton.set_allocator(robust_allocator)
+    # triton.set_allocator(robust_allocator)
     is_fp8 = check_sparse_kv_fp8(q, k_cache, v_cache, label="prefill")
     k_scale = unit_scale(k_scale)
     v_scale = unit_scale(v_scale)
@@ -446,6 +443,7 @@ def flash_prefill_with_gqa_share_sparse(
         num_k_heads,
         batch_size,
     )
+
     _gqa_share_sparse_fwd_kernel[grid](
         q,
         k_cache,
@@ -491,6 +489,7 @@ def flash_prefill_with_gqa_share_sparse(
         BLOCK_SIZE_Q=BLOCK_SIZE_Q,
         SUB_K=_sparse_subk(BLOCK_SIZE_K),
         BLOCK_SIZE_K=BLOCK_SIZE_K,
+        USE_TMA=use_tma,
         IS_FP8=is_fp8,
     )
     return o

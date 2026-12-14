@@ -5,17 +5,7 @@ import time
 import traceback
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Callable,
-    Dict,
-    Iterator,
-    List,
-    Optional,
-    Set,
-    Tuple,
-)
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import msgspec
 import torch
@@ -26,11 +16,7 @@ from sglang.srt.constants import (
     GPU_MEMORY_TYPE_KV_CACHE,
     GPU_MEMORY_TYPE_WEIGHTS,
 )
-from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.distributed.communication_op import (
-    control_request_all_gather_object,
-    control_request_barrier,
-)
+from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
@@ -45,8 +31,6 @@ from sglang.srt.managers.io_struct import (
     GetWeightsByNameReqOutput,
     InitWeightsUpdateGroupReqInput,
     InitWeightsUpdateGroupReqOutput,
-    PluginWeightUpdateReqInput,
-    PluginWeightUpdateReqOutput,
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     ResumeMemoryOccupationReqInput,
@@ -60,25 +44,10 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightsFromTensorReqOutput,
 )
-from sglang.srt.managers.scheduler_components.request_list import (
-    PD_KINDS,
-    ListKind,
-    assert_empty,
-)
-from sglang.srt.model_executor.model_runner_components.weight_updater import (
-    unwrap_local_serialized_tensors,
-)
-from sglang.srt.model_executor.weight_checker import overall_checksum
-from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
-
-if TYPE_CHECKING:
-    from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import get_model
+from sglang.srt.utils.weight_checker import overall_checksum
 
 logger = logging.getLogger(__name__)
-
-# The SchedulerWeightUpdaterManager methods Engine.collective_rpc may call.
-RPC_METHODS = ("save_remote_model", "save_sharded_model")
 
 
 def _merge_checksum_payloads(role_payloads: List[Tuple[str, Dict]]) -> Dict:
@@ -109,18 +78,6 @@ def _parse_runner_selector(selector: str) -> Set[str]:
     )
 
 
-class PluginWeightUpdateContext(msgspec.Struct, frozen=True):
-    """What a platform weight transport sees on one TP rank."""
-
-    # (role, model runner) of each runner the request selects: "target", then any "draft"
-    # runners; read-only, except a transport that writes parameters itself
-    runners: List[Tuple[str, ModelRunner]]
-    tp_rank: int
-    tp_size: int
-    # per-rank storage kept across calls (e.g. registered receive buffers)
-    state: Dict[str, Any]
-
-
 class _WeightUpdateSession(msgspec.Struct, frozen=True):
     # recorded at begin so end finalizes the same runners
     selector: str
@@ -131,6 +88,7 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
 class SchedulerWeightUpdaterManager:
     tp_worker: Any
     draft_worker: Any
+    tp_cpu_group: Any
     memory_saver_adapter: Any
     flush_cache: Callable[..., bool]
     is_fully_idle: Callable[..., bool]
@@ -140,11 +98,6 @@ class SchedulerWeightUpdaterManager:
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
-    _plugin_state: Dict[str, Any] = field(default_factory=dict)
-    tp_cpu_group: Any = field(init=False)
-
-    def __post_init__(self) -> None:
-        self.tp_cpu_group = get_parallel().tp_group.cpu_group
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -161,20 +114,12 @@ class SchedulerWeightUpdaterManager:
                     time.perf_counter() - t0, source
                 )
 
-    def flush_cache_after_weight_update(
-        self, recv_req, success: bool, message: str
-    ) -> Tuple[bool, str]:
-        """Flush the cache the old weights produced. A flush refused because
-        requests are still running or queued fails the update call."""
-        if recv_req.flush_cache and not self.flush_cache(
-            empty_cache=recv_req.torch_empty_cache
-        ):
-            return False, (
-                "Weights were updated, but the cache was not flushed because "
-                "requests are still running or queued. Retract or finish them, "
-                "then call /flush_cache."
+    def flush_cache_after_weight_update(self, recv_req) -> None:
+        if recv_req.flush_cache:
+            flush_cache_success = self.flush_cache(
+                empty_cache=recv_req.torch_empty_cache
             )
-        return success, message
+            assert flush_cache_success, "Cache flush failed after updating weights"
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
@@ -182,7 +127,6 @@ class SchedulerWeightUpdaterManager:
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
         with self._observe_weight_load("disk"):
-            self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             for role, runner in self._select_runners():
@@ -194,14 +138,12 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
-            if success:
-                self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
-            if not success:
+                self.flush_cache_after_weight_update(recv_req)
+            if success:
+                self.record_weight_version_after_update(recv_req.weight_version)
+            else:
                 logger.error(message)
             return UpdateWeightFromDiskReqOutput(
                 success=success, message=message, num_paused_requests=0
@@ -241,7 +183,6 @@ class SchedulerWeightUpdaterManager:
                 "begin_weight_update() and end_weight_update()",
             )
         with self._observe_weight_load("distributed"):
-            self.scheduler.wait_for_launched_forward()
             # only the target runner joined the update group; drafts load its receive
             target = self.tp_worker.model_runner.weight_updater
             try:
@@ -256,33 +197,22 @@ class SchedulerWeightUpdaterManager:
                 success, message = False, f"Failed to receive weights: {e}"
                 logger.error(message)
             else:
-                success, message = self._load_into_selected_runners(
-                    weights, recv_req.selector
-                )
+                success, message = True, "Succeeded to update parameter online."
+                for _, runner in self._select_runners(recv_req.selector):
+                    success, message = (
+                        runner.weight_updater.load_weights_from_distributed(weights)
+                    )
+                    if not success:
+                        break
             if success:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
                 )
+                self.flush_cache_after_weight_update(recv_req)
                 self.record_weight_version_after_update(recv_req.weight_version)
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
             return UpdateWeightsFromDistributedReqOutput(
                 success=success, message=message
             )
-
-    def _load_into_selected_runners(
-        self, weights: List[Tuple[str, torch.Tensor]], selector: str
-    ) -> Tuple[bool, str]:
-        """Load tensors the target runner received into every selected runner."""
-        success, message = True, "Succeeded to update parameter online."
-        for _, runner in self._select_runners(selector):
-            success, message = runner.weight_updater.load_weights_from_distributed(
-                weights
-            )
-            if not success:
-                break
-        return success, message
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
@@ -293,43 +223,31 @@ class SchedulerWeightUpdaterManager:
                 "begin_weight_update() and end_weight_update()",
             )
         with self._observe_weight_load("tensor"):
-            self.scheduler.wait_for_launched_forward()
             named_tensors = self.tp_worker.deserialize_own_rank(
                 recv_req.serialized_named_tensors
             )
-            runners = self._select_runners(recv_req.selector)
-            # A PP stage hosting none of the selected runners must not open the handles.
-            if runners and recv_req.load_format != "flattened_bucket":
-                named_tensors = unwrap_local_serialized_tensors(
-                    named_tensors, device=self.tp_worker.model_runner.device
-                )
             success, message = True, "Success"
-            for _, runner in runners:
+            for _, runner in self._select_runners(recv_req.selector):
                 success, message = runner.weight_updater.update_weights_from_tensor(
                     named_tensors=named_tensors,
                     load_format=recv_req.load_format,
                 )
                 if not success:
                     break
-            # Dropped before the flush, so torch_empty_cache can return their blocks.
-            del named_tensors
             if success:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
                 )
+                self.flush_cache_after_weight_update(recv_req)
                 self.record_weight_version_after_update(recv_req.weight_version)
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
-            if not success:
+            else:
                 logger.error(message)
-            control_request_barrier()
+            torch.distributed.barrier(group=self.tp_cpu_group)
             return UpdateWeightsFromTensorReqOutput(success=success, message=message)
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
         with self._observe_weight_load("ipc"):
-            self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
             for role, runner in self._select_runners():
@@ -339,16 +257,14 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
-            if success:
-                self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
             if target_updated:
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
-            if not success:
+                self.flush_cache_after_weight_update(recv_req)
+            if success:
+                self.record_weight_version_after_update(recv_req.weight_version)
+            else:
                 logger.error(message)
-            control_request_barrier()
+            torch.distributed.barrier(group=self.tp_cpu_group)
             return UpdateWeightsFromIPCReqOutput(success=success, message=message)
 
     def get_weights_by_name(self, recv_req: GetWeightsByNameReqInput):
@@ -379,25 +295,10 @@ class SchedulerWeightUpdaterManager:
                 message="a weight-update session is already open; "
                 "call end_weight_update() first",
             )
-        from sglang.srt.model_executor.model_runner_components.weight_updater import (
-            _unsupported_derived_weight_cache_error,
-        )
-
-        runners = self._select_runners(recv_req.selector)
-        # Restoring packed weights already mutates storage. Check every runner
-        # before touching any of them, including sessions used by P2P/RDMA
-        # writers which bypass update_weights_from_tensor/distributed.
-        for _, runner in runners:
-            error = _unsupported_derived_weight_cache_error(
-                runner.weight_updater.get_model()
-            )
-            if error is not None:
-                return BeginWeightUpdateReqOutput(success=False, message=error)
-        self.scheduler.wait_for_launched_forward()
-        for _, runner in runners:
+        for _, runner in self._select_runners(recv_req.selector):
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
-        control_request_barrier()
+        torch.distributed.barrier(group=self.tp_cpu_group)
         return BeginWeightUpdateReqOutput(success=True, message="Success")
 
     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
@@ -408,163 +309,57 @@ class SchedulerWeightUpdaterManager:
                 message="no weight-update session is open; call begin_weight_update() first",
             )
         run_post_load = not self._session.loaded_weights
-        self.scheduler.wait_for_launched_forward()
-        errors = []
-        for role, runner in self._select_runners(self._session.selector):
-            error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
-            if error is not None:
-                errors.append(f"{role}: {error}")
+        for _, runner in self._select_runners(self._session.selector):
+            runner.weight_updater.end_weight_update(run_post_load=run_post_load)
         self._session = None
-        error = " | ".join(errors) or None
-        if error is not None:
-            logger.error(error)
-        # each group's replying rank must carry the outcome of every rank in its group
-        group_errors = [
-            e for e in control_request_all_gather_object(error) if e is not None
-        ]
-        return EndWeightUpdateReqOutput(
-            success=not group_errors,
-            message=" | ".join(dict.fromkeys(group_errors)) or "Success",
-        )
-
-    def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
-        """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
-        if self._session is None:
-            return PluginWeightUpdateReqOutput(
-                success=False,
-                message="plugin_weight_update must run between "
-                "begin_weight_update() and end_weight_update()",
-            )
-        handler = current_platform.get_weight_update_handlers().get(recv_req.handler)
-        if handler is None:
-            return PluginWeightUpdateReqOutput(
-                success=False,
-                message=f"this platform has no weight-update handler {recv_req.handler!r}",
-            )
-        runners = self._select_runners(recv_req.selector)
-        # The load-side guards, before the transport runs: they are startup-determined and
-        # rank-uniform, and a transport that writes parameters itself never reaches a load.
-        for _, runner in runners:
-            rejection = runner.weight_updater.load_rejection("plugin_weight_update")
-            if rejection is not None:
-                return PluginWeightUpdateReqOutput(success=False, message=rejection)
-        context = PluginWeightUpdateContext(
-            runners=runners,
-            tp_rank=get_parallel().tp_rank,
-            tp_size=get_parallel().tp_size,
-            state=self._plugin_state,
-        )
-        with self._observe_weight_load("plugin"):
-            self.scheduler.wait_for_launched_forward()
-            try:
-                weights = handler(context=context, payload=recv_req.payload)
-                error = None
-            except Exception as e:
-                logger.exception("weight transport failed on this TP rank")
-                weights, error = [], f"TP rank {context.tp_rank}: {e}"
-            if error is None and weights:
-                loaded, message = self._load_into_selected_runners(
-                    weights, recv_req.selector
-                )
-                if not loaded:
-                    error = f"TP rank {context.tp_rank}: {message}"
-            # only TP rank 0 replies, so its reply must carry every rank's outcome
-            success, message, counts = self._agree_across_tp_ranks(
-                error=error, count=len(weights)
-            )
-            if success:
-                if any(counts):
-                    self._session = msgspec.structs.replace(
-                        self._session, loaded_weights=True
-                    )
-                self.record_weight_version_after_update(recv_req.weight_version)
-                success, message = self.flush_cache_after_weight_update(
-                    recv_req, success, message
-                )
-            else:
-                # each rank loads before the gather, so the ranks that did not fail already have
-                message += "; the other TP ranks have loaded the bucket, redo it or retire the engine"
-            return PluginWeightUpdateReqOutput(
-                success=success,
-                message=message,
-                received_tensor_counts=counts if success else [],
-            )
-
-    def _agree_across_tp_ranks(
-        self, *, error: Optional[str], count: int
-    ) -> Tuple[bool, str, List[int]]:
-        """Every rank reaches this gather, so one rank's failure fails all of them."""
-        outcomes: List[Tuple[int, Optional[str]]] = [(0, None)] * get_parallel().tp_size
-        torch.distributed.all_gather_object(
-            outcomes, (count, error), group=self.tp_cpu_group
-        )
-        # an error several ranks hit (the same missing half, say) shows once
-        errors = list(
-            dict.fromkeys(error for _, error in outcomes if error is not None)
-        )
-        return (
-            not errors,
-            " | ".join(errors) or "Success",
-            [count for count, _ in outcomes],
-        )
+        torch.distributed.barrier(group=self.tp_cpu_group)
+        return EndWeightUpdateReqOutput(success=True, message="Success")
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         scheduler = self.scheduler
-        idle = self.is_fully_idle(
-            ignore_waiting=scheduler is not None and scheduler.pause_state.paused
-        )
-        # A rank refusing alone would leave its peers in the barriers below.
-        if not all(control_request_all_gather_object(idle)):
-            return ReleaseMemoryOccupationReqOutput(
-                success=False,
-                message="Memory was not released because requests are still "
-                "running or queued. Finish them, or pause generation in retract "
-                "mode, then retry.",
-            )
+        assert self.is_fully_idle(
+            ignore_waiting=scheduler is not None and scheduler._engine_paused
+        ), "release_memory_occupation should be called only when server is idle."
 
         tags = recv_req.tags
 
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
 
-        # Only tags not yet released; each is recorded once its own release succeeds.
-        tags = set(tags) - self.offload_tags
+        for tag in tags:
+            self.offload_tags.add(tag)
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             if scheduler is not None:
-                # Held requests keep no KV and wait out the release.
-                assert_empty(scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD})
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-                    if queue is not None:
-                        queue.release_memory_occupation()
+                    for queue_name in (
+                        "disagg_decode_transfer_queue",
+                        "disagg_decode_prealloc_queue",
+                    ):
+                        queue = getattr(scheduler, queue_name, None)
+                        if queue is not None:
+                            queue.release_memory_occupation()
                 elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.release_memory_occupation()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-            # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
-            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             self._assert_weight_cache_inactive("release_memory_occupation")
             self.stashed_model_static_state = _export_static_state(
                 self.tp_worker.model_runner.model
             )
-            control_request_barrier()
+            torch.distributed.barrier(self.tp_cpu_group)
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
-            self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         torch.get_device_module().synchronize()
-        # The verdict leaves on return; every peer that received the request must have released by then.
-        control_request_barrier()
 
-        return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
+        return ReleaseMemoryOccupationReqOutput()
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
         tags = recv_req.tags
@@ -572,37 +367,38 @@ class SchedulerWeightUpdaterManager:
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
 
-        # Only released tags; each is cleared once its own resume succeeds.
-        tags = self.offload_tags.intersection(tags)
+        for tag in tags:
+            self.offload_tags.remove(tag)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_CUDA_GRAPH)
-            self.offload_tags.discard(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             self._assert_weight_cache_inactive("resume_memory_occupation")
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
-            control_request_barrier()
+            torch.distributed.barrier(self.tp_cpu_group)
             _import_static_state(
                 self.tp_worker.model_runner.model,
                 self.stashed_model_static_state,
             )
             del self.stashed_model_static_state
-            self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
             scheduler = self.scheduler
             if scheduler is not None:
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
-                    queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
-                    if queue is not None:
-                        queue.resume_memory_occupation()
+                    for queue_name in (
+                        "disagg_decode_transfer_queue",
+                        "disagg_decode_prealloc_queue",
+                    ):
+                        queue = getattr(scheduler, queue_name, None)
+                        if queue is not None:
+                            queue.resume_memory_occupation()
                 elif scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.resume_memory_occupation()
-            self.offload_tags.discard(GPU_MEMORY_TYPE_KV_CACHE)
 
         return ResumeMemoryOccupationReqOutput()
 
@@ -615,18 +411,23 @@ class SchedulerWeightUpdaterManager:
                     allow_quant_error=recv_req.allow_quant_error,
                     skip_tensor_list=recv_req.skip_tensor_list,
                     role=role,
-                    names=recv_req.names,
                 )
                 if p is not None:
                     role_payloads.append((role, p))
             payload = _merge_checksum_payloads(role_payloads) if role_payloads else None
 
+            tp_size = torch.distributed.get_world_size(group=self.tp_cpu_group)
+            if tp_size > 1 and payload is not None:
+                all_payloads = [None] * tp_size
+                torch.distributed.all_gather_object(
+                    all_payloads, payload, group=self.tp_cpu_group
+                )
+                payload = all_payloads
             if payload is not None:
-                # One ChecksumInfo per rank, so the wire shape is a uniform List[ChecksumInfo].
-                payload = [
-                    msgspec.convert(p, ChecksumInfo)
-                    for p in control_request_all_gather_object(payload)
-                ]
+                # Normalize to one ChecksumInfo per rank so the wire shape is a
+                # uniform List[ChecksumInfo] (tp==1 becomes a single-element list).
+                per_rank = payload if isinstance(payload, list) else [payload]
+                payload = [msgspec.convert(p, ChecksumInfo) for p in per_rank]
             return CheckWeightsReqOutput(
                 success=True, message="Success.", payload=payload
             )
@@ -636,8 +437,6 @@ class SchedulerWeightUpdaterManager:
             return CheckWeightsReqOutput(success=False, message=f"{e}")
 
     def save_remote_model(self, params):
-        if _is_later_dp_replica():
-            return
         url = params["url"]
 
         self.tp_worker.model_runner.weight_exporter.save_remote_model(url)
@@ -650,25 +449,11 @@ class SchedulerWeightUpdaterManager:
             self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
 
     def save_sharded_model(self, params):
-        if _is_later_dp_replica():
-            return
         self.tp_worker.model_runner.weight_exporter.save_sharded_model(
             path=params["path"],
             pattern=params["pattern"],
             max_size=params["max_size"],
         )
-
-
-def _is_later_dp_replica() -> bool:
-    """A plain-DP replica after the first. Every replica holds the same weights
-    under the same TP ranks, so only the first saves them; the others would
-    write the same files."""
-    parallel = get_parallel()
-    return (
-        parallel.num_dp_ranks > 1
-        and not parallel.attn_dp_enabled
-        and bool(parallel.dp_rank)
-    )
 
 
 def _export_static_state(model):

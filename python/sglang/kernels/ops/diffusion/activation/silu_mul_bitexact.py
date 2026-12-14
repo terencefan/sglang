@@ -20,8 +20,7 @@ import torch
 import triton  # type: ignore
 import triton.language as tl  # type: ignore
 
-from sglang.kernels.numerics import round_bf16_to_fp32
-from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+from sglang.kernels.ops.diffusion.common.numerics import round_bf16_to_fp32
 from sglang.srt.utils.custom_op import register_custom_op
 
 
@@ -47,7 +46,6 @@ def _packed_silu_mul_kernel(
     x_ptr,
     num_rows,
     row_stride,
-    out_row_stride,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -59,7 +57,21 @@ def _packed_silu_mul_kernel(
     a = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0).to(tl.float32)
     b = tl.load(x_ptr + row_base + D + cols, mask=mask, other=0.0).to(tl.float32)
     s = round_bf16_to_fp32(a * tl.sigmoid(a))
-    tl.store(out_ptr + row * out_row_stride + cols, s * b, mask=mask)
+    tl.store(out_ptr + row * D + cols, s * b, mask=mask)
+
+
+def can_use_fused_silu_mul(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return (
+        a.dtype is torch.bfloat16
+        and b.dtype is torch.bfloat16
+        and a.is_cuda
+        and b.is_cuda
+        and a.device == b.device
+        and a.shape == b.shape
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and a.numel() > 0
+    )
 
 
 def _fake_silu_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -71,21 +83,8 @@ def _fake_silu_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     mutates_args=[],
     fake_impl=_fake_silu_mul,
 )
-@replay_launches
 def fused_silu_mul_bitexact(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``silu(a) * b``, bit-exact vs the eager two-kernel chain."""
-    if not (
-        a.dtype is torch.bfloat16
-        and b.dtype is torch.bfloat16
-        and a.is_cuda
-        and b.is_cuda
-        and a.device == b.device
-        and a.shape == b.shape
-        and a.is_contiguous()
-        and b.is_contiguous()
-        and a.numel() > 0
-    ):
-        raise RuntimeError("invalid input for fused_silu_mul_bitexact")
     out = torch.empty_like(a)
     numel = a.numel()
     with torch.cuda.device(a.device):
@@ -99,17 +98,10 @@ def fused_silu_mul_bitexact(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@replay_launches
-def fused_packed_silu_mul_bitexact(
-    x: torch.Tensor, out: torch.Tensor | None = None
-) -> torch.Tensor:
-    """Bit-exact SwiGLU over a contiguous packed ``[..., 2 * D]`` input.
-
-    ``out`` may be a column slice of a wider buffer (row-strided ``[..., D]``),
-    so the result can land directly inside the next GEMM's input.
-    """
+def fused_packed_silu_mul_bitexact(x: torch.Tensor) -> torch.Tensor:
+    """Bit-exact SwiGLU over a contiguous packed ``[..., 2 * D]`` input."""
     if not (
-        (x.is_cuda or x.is_xpu)
+        x.is_cuda
         and x.dtype is torch.bfloat16
         and x.dim() == 3
         and x.stride(-1) == 1
@@ -122,23 +114,13 @@ def fused_packed_silu_mul_bitexact(
     hidden = x.shape[-1] // 2
     rows = x.numel() // x.shape[-1]
     row_stride = x.stride(-2)
-    if out is None:
-        out = torch.empty((*x.shape[:-1], hidden), dtype=x.dtype, device=x.device)
-    elif not (
-        out.shape == (*x.shape[:-1], hidden)
-        and out.dtype is x.dtype
-        and out.device == x.device
-        and out.stride(-1) == 1
-        and out.stride(0) == out.shape[1] * out.stride(1)
-    ):
-        raise RuntimeError("unsupported output for packed fused SiLU-mul")
-    with torch.get_device_module(x.device).device(x.device):
+    out = torch.empty((*x.shape[:-1], hidden), dtype=x.dtype, device=x.device)
+    with torch.cuda.device(x.device):
         _packed_silu_mul_kernel[(rows, triton.cdiv(hidden, 1024))](
             out,
             x,
             rows,
             row_stride,
-            out.stride(-2),
             D=hidden,
             BLOCK=1024,
         )

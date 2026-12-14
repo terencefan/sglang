@@ -38,11 +38,8 @@ import einops
 import torch
 import torch.distributed
 
-from sglang.kernels.ops.moe.eplb_map_record import record_physical_counts
 from sglang.srt.environ import envs
-from sglang.srt.eplb.expert_location import get_eplb_group
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_EXPERT_DISPATCH,
     ExpertDispatchCollector,
@@ -87,7 +84,10 @@ def should_record_forward_pass(forward_batch: ForwardBatch) -> bool:
         return True
     if _is_model_capture_mode():
         return False
-    if forward_batch.forward_mode != ForwardMode.EXTEND:
+    if forward_batch.forward_mode not in (
+        ForwardMode.EXTEND,
+        ForwardMode.SPLIT_PREFILL,
+    ):
         return False
     return int(forward_batch.extend_num_tokens or 0) > 0
 
@@ -142,10 +142,10 @@ class ExpertDistributionRecorder(ABC):
     ):
         if get_exec().moe.expert_distribution_recorder_mode is not None:
             assert expert_location_metadata is not None, (
-                "ExpertLocationMetadata is required for expert distribution recording. One possible "
-                "reason is that you are using a model that does not support expert distribution "
-                "recording. Try setting `get_model_config_for_expert_location` in your model."
+                "ExpertLocationMetadata is required for expert distribution recording. One possible"
             )
+            "reason is that you are using a model that does not support expert distribution"
+            "recording. Try setting `get_model_config_for_expert_location` in your model."
             return _ExpertDistributionRecorderReal(expert_location_metadata, rank)
         else:
             return _ExpertDistributionRecorderNoop()
@@ -169,12 +169,7 @@ class ExpertDistributionRecorder(ABC):
     def on_select_experts(self, topk_ids: torch.Tensor):
         pass
 
-    def get_current_pass_count_buffer(self):
-        return None
-
-    def get_current_pass_local_count_buffer(
-        self, *, num_experts: int, ep_rank: int, ep_size: int
-    ) -> Optional[torch.Tensor]:
+    def get_current_pass_count_buffer(self, layer_idx: int):
         return None
 
     def on_deepep_dispatch_normal(
@@ -249,11 +244,6 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     @contextmanager
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
-        # A disabled pass must not reset, collect, or publish target statistics.
-        if self._disable_all:
-            yield {}
-            return
-
         outputs = {}
         with self._current_forward_pass_id.with_value(forward_pass_id):
             self._on_forward_pass_start(forward_batch)
@@ -295,26 +285,13 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
     def on_select_experts(self, topk_ids: torch.Tensor):
         self._on_hook("on_select_experts", topk_ids=topk_ids)
 
-    def get_current_pass_count_buffer(self):
-        if not self._hook_enabled():
+    def get_current_pass_count_buffer(self, layer_idx: int):
+        if not self._recording or not self._record_current_pass:
             return None
         gatherer = self._single_pass_gatherers.get(_SINGLE_PASS_GATHERER_KEY_PRIMARY)
         if not isinstance(gatherer, _SelectExpertsSinglePassGatherer):
             return None
-        return gatherer._data[self._current_layer_idx.value]
-
-    def get_current_pass_local_count_buffer(
-        self, *, num_experts: int, ep_rank: int, ep_size: int
-    ) -> Optional[torch.Tensor]:
-        # Physical experts are rank-major, so this rank's experts are one slice of
-        # the layer's row. None without a current layer or on a width mismatch.
-        if self._current_layer_idx.value is None:
-            return None
-        counts = self.get_current_pass_count_buffer()
-        if counts is None or counts.numel() != num_experts:
-            return None
-        num_local = num_experts // ep_size
-        return counts[ep_rank * num_local : (ep_rank + 1) * num_local]
+        return gatherer._data[layer_idx]
 
     def on_deepep_dispatch_normal(
         self,
@@ -339,17 +316,14 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             local_physical_count_of_layer=local_physical_count_of_layer,
         )
 
-    def _hook_enabled(self) -> bool:
-        if self._disable_all:
-            return False
-        if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
-            return False
-        return (
-            self._recording or torch.get_device_module().is_current_stream_capturing()
-        )
-
     def _on_hook(self, hook_name: str, **kwargs):
-        if not self._hook_enabled():
+        if self._disable_all:
+            return
+        if megamoe_prefill_only_recorder_enabled() and not self._record_current_pass:
+            return
+        if not (
+            self._recording or torch.get_device_module().is_current_stream_capturing()
+        ):
             return
         gatherer = self._single_pass_gatherers[
             self._accumulator.get_single_pass_gatherer_key(
@@ -436,19 +410,19 @@ class _SinglePassGatherer(ABC):
                 raise NotImplementedError
 
         if get_exec().moe.moe_a2a_backend == "deepep":
-            # NPU dispatch retains expert IDs for graph-padding rows, so receive
-            # counts include padding. Use the separately masked TopK IDs to count
-            # valid routes in normal, low-latency, and auto modes.
-            if get_platform().is_npu or get_exec().moe.deepep_mode == "normal":
-                return _SelectExpertsSinglePassGatherer(expert_location_metadata, rank)
-            elif get_exec().moe.deepep_mode == "low_latency":
-                return _DeepepLowLatencySinglePassGatherer(
-                    expert_location_metadata,
-                    rank,
-                    elastic_ep_enabled=get_exec().moe.elastic_ep_backend is not None,
-                )
-            else:
-                raise NotImplementedError
+            return _DeepepLowLatencySinglePassGatherer(
+                expert_location_metadata, rank
+            )
+            # if get_exec().moe.deepep_mode == "normal":
+            #     return _SelectExpertsSinglePassGatherer(expert_location_metadata, rank)
+            # elif get_exec().moe.deepep_mode == "low_latency":
+            #     return _DeepepLowLatencySinglePassGatherer(
+            #         expert_location_metadata,
+            #         rank,
+            #         elastic_ep_enabled=get_exec().moe.elastic_ep_backend is not None,
+            #     )
+            # else:
+            #     raise NotImplementedError
 
         # Non-DeepEP a2a backends (flashinfer / nixl / mooncake / megamoe) and
         # no-a2a path dispatch through the standard topk select_experts.
@@ -644,10 +618,8 @@ class _SelectExpertsSinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs, enable_global_physical_experts=True)
 
+    # can optimize (e.g. fuse / compile)
     def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
-        if topk_ids.is_cuda:
-            record_physical_counts(topk_ids, self._data[layer_idx])
-            return
         topk_ids = topk_ids.flatten()
         mask = (topk_ids >= 0) & (
             topk_ids < self._expert_location_metadata.num_physical_experts
@@ -781,7 +753,6 @@ class _Accumulator(ABC):
     ):
         self._expert_location_metadata = expert_location_metadata
         self._rank = rank
-        self._communication_group = get_eplb_group()
 
     def get_single_pass_gatherer_keys(self):
         return [_SINGLE_PASS_GATHERER_KEY_PRIMARY]
@@ -856,10 +827,7 @@ class _UtilizationRateAccumulatorMixin(_Accumulator):
         )
         gpu_physical_count = gpu_physical_count.to(get_device_namespace().device)
         torch.distributed.reduce(
-            gpu_physical_count,
-            dst=0,
-            op=torch.distributed.ReduceOp.SUM,
-            group=self._communication_group,
+            gpu_physical_count, dst=0, op=torch.distributed.ReduceOp.SUM
         )
 
         if self._rank == 0:
@@ -932,6 +900,12 @@ class _DetailAccumulator(_UtilizationRateAccumulatorMixin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._records = []
+
+    def get_single_pass_gatherer_keys(self):
+        return super().get_single_pass_gatherer_keys()
+
+    def get_single_pass_gatherer_key(self, debug_name: Optional[str]):
+        return super().get_single_pass_gatherer_key(debug_name)
 
     def append(
         self,
@@ -1021,9 +995,7 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
             torch.get_device_module().empty_cache()
 
         torch.distributed.all_reduce(
-            logical_count_of_buffered_step,
-            op=torch.distributed.ReduceOp.SUM,
-            group=self._communication_group,
+            logical_count_of_buffered_step, op=torch.distributed.ReduceOp.SUM
         )
 
         output = dict(
@@ -1058,17 +1030,11 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
             avg_rate_tensor = torch.tensor(
                 [average_utilization_rate_over_window],
                 dtype=torch.float32,
-                device=get_device_namespace().device,
+                device="cuda",
             )
         else:
-            avg_rate_tensor = torch.empty(
-                1,
-                dtype=torch.float32,
-                device=get_device_namespace().device,
-            )
-        torch.distributed.broadcast(
-            avg_rate_tensor, src=0, group=self._communication_group
-        )
+            avg_rate_tensor = torch.empty(1, dtype=torch.float32, device="cuda")
+        torch.distributed.broadcast(avg_rate_tensor, src=0)
         return avg_rate_tensor.item()
 
 
@@ -1129,14 +1095,9 @@ class _InfiniteBuffer(_Buffer):
         device = self._buffer.device
 
         if self._size == curr_buffer_size:
-            # Growth can happen inside a caller's inference_mode (e.g. DSpark draft);
-            # an inference tensor buffer would reject later appends made outside it.
-            with torch.inference_mode(False):
-                new_buffer = torch.zeros(
-                    (2 * curr_buffer_size, *self._item_shape),
-                    dtype=dtype,
-                    device=device,
-                )
+            new_buffer = torch.zeros(
+                (2 * curr_buffer_size, *self._item_shape), dtype=dtype, device=device
+            )
             new_buffer[:curr_buffer_size] = self._buffer
             self._buffer = new_buffer
 

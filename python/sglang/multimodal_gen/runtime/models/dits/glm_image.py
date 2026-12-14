@@ -19,13 +19,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
-    FUSED_LINEAR_GELU,
     BitExactFusionGate,
+    can_use_fused_layernorm_modulate,
     can_use_fused_qk_head_layernorm,
     can_use_linear_gelu,
+    fused_gelu_active,
+    fused_layernorm_modulate,
     fused_linear_gelu_tanh,
     fused_qk_head_layernorm,
     is_plain_layer_norm,
+    mark_fused_gelu_site,
     residual_gate_add,
     tensors_equal,
 )
@@ -56,9 +59,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.models.dits.common import (
-    layernorm_modulate_bitexact,
-)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -67,10 +67,11 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.utils import is_maca
 
 logger = init_logger(__name__)
 
-_is_cuda = current_platform.is_cuda()
+_use_cuda_fusions = current_platform.is_cuda() and not is_maca()
 
 _GLM_LN_MOD = BitExactFusionGate("GLM fused LN+modulate")
 _GLM_QK_LN = BitExactFusionGate("GLM fused qk-LayerNorm")
@@ -99,15 +100,32 @@ def _glm_ln_modulate(
     the first call verifies ``torch.equal`` against the eager chain and
     disables the fast path permanently on any mismatch.
     """
-    if _is_cuda and dtype is x.dtype:
-        return layernorm_modulate_bitexact(
-            _GLM_LN_MOD,
-            norm,
-            x,
-            scale,
-            shift,
-            lambda: _eager_ln_modulate(norm, x, scale, shift, dtype),
-        )
+    verified = _GLM_LN_MOD.verified
+    if (
+        not _GLM_LN_MOD.disabled
+        and _use_cuda_fusions
+        and dtype is x.dtype
+        and is_plain_layer_norm(norm, x.shape[-1])
+        and can_use_fused_layernorm_modulate(x, scale, shift)
+        and (verified or _GLM_LN_MOD.can_attempt_once())
+    ):
+        try:
+            out = fused_layernorm_modulate(x, scale, shift, norm.eps)
+        except Exception as exc:
+            _GLM_LN_MOD.on_exception(exc, logger=logger)
+        else:
+            if verified:
+                return out
+            return _GLM_LN_MOD.accept_or_fallback(
+                out,
+                _eager_ln_modulate(norm, x, scale, shift, dtype),
+                logger=logger,
+                mismatch_msg=(
+                    "GLM fused LN+modulate fast path is not bit-exact against "
+                    "this platform's LayerNorm dispatch; falling back to eager"
+                ),
+            )
+
     return _eager_ln_modulate(norm, x, scale, shift, dtype)
 
 
@@ -123,22 +141,40 @@ def _glm_qk_layernorm(
     First call verifies ``torch.equal`` against the eager pair and falls
     back permanently on any mismatch.
     """
+    verified = _GLM_QK_LN.verified
     if (
-        _is_cuda
-        and query.is_cuda
+        not _GLM_QK_LN.disabled
+        and _use_cuda_fusions
         and dtype is query.dtype
         and dtype is key.dtype
         and is_plain_layer_norm(norm_q, query.shape[-1])
         and is_plain_layer_norm(norm_k, key.shape[-1])
         and norm_q.eps == norm_k.eps
-        and can_use_fused_qk_head_layernorm(query.dtype, query.shape[-1])
+        and can_use_fused_qk_head_layernorm(query, key)
+        and (verified or _GLM_QK_LN.can_attempt_once())
     ):
-        return _GLM_QK_LN.run(
-            lambda: fused_qk_head_layernorm(query, key, norm_q.eps),
-            lambda: (norm_q(query).to(dtype=dtype), norm_k(key).to(dtype=dtype)),
-            equal=tensors_equal,
-            logger=logger,
-        )
+        try:
+            out = fused_qk_head_layernorm(query, key, norm_q.eps)
+        except Exception as exc:
+            _GLM_QK_LN.on_exception(exc, logger=logger)
+        else:
+            if verified:
+                return out
+            ref = (
+                norm_q(query).to(dtype=dtype),
+                norm_k(key).to(dtype=dtype),
+            )
+            return _GLM_QK_LN.accept_or_fallback(
+                out,
+                ref,
+                equal=tensors_equal,
+                logger=logger,
+                mismatch_msg=(
+                    "GLM fused qk-LayerNorm fast path is not bit-exact against "
+                    "this platform's LayerNorm dispatch; falling back to eager"
+                ),
+            )
+
     return norm_q(query).to(dtype=dtype), norm_k(key).to(dtype=dtype)
 
 
@@ -411,14 +447,12 @@ class GlmImageGELU(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.proj" if prefix else "proj",
         )
-        # lossless/high fusion site: up-proj GEMM + tanh-GELU in cublasLt
+        # extra-high/high fusion site: up-proj GEMM + tanh-GELU in cublasLt
         # epilogue. Off by default; mounted per batch by the denoising stage.
-        FUSED_LINEAR_GELU.mark(self, "proj")
+        mark_fused_gelu_site(self, "proj")
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(
-            self.proj, hidden_states
-        ):
+        if fused_gelu_active(self) and can_use_linear_gelu(self.proj, hidden_states):
             return fused_linear_gelu_tanh(
                 hidden_states, self.proj.weight, self.proj.bias
             )
@@ -486,6 +520,9 @@ class GlmImageAttention(torch.nn.Module):
         quant_config: QuantizationConfig | None = None,
     ):
         super().__init__()
+
+        self.k_cache = None
+        self.v_cache = None
 
         self.heads = out_dim // dim_head if out_dim is not None else heads
         self.dim_head = dim_head
@@ -567,7 +604,6 @@ class GlmImageAttention(torch.nn.Module):
             dropout_rate=0,
             softmax_scale=None,
             causal=False,
-            supported_attention_backends=supported_attention_backends,
         )
 
     def forward(
@@ -608,18 +644,16 @@ class GlmImageAttention(torch.nn.Module):
             q_img = query[:, text_seq_length:, :, :]
             k_img = key[:, text_seq_length:, :, :]
 
-            q_rot, k_rot = self.rotary_emb(
+            q_img, k_img = self.rotary_emb(
                 query=q_img,
                 key=k_img,
                 cos=cos,
                 sin=sin,
             )
-            # The CUDA RoPE rotates contiguous views in place and returns them;
-            # torch >= 2.14 rejects copying a tensor onto its own memory.
-            if q_rot.data_ptr() != q_img.data_ptr():
-                q_img.copy_(q_rot)
-            if k_rot.data_ptr() != k_img.data_ptr():
-                k_img.copy_(k_rot)
+            # In-place RoPE may return aliases with different size-one strides.
+            # Rebuild the streams instead of copying between overlapping views.
+            query = torch.cat([query[:, :text_seq_length], q_img], dim=1)
+            key = torch.cat([key[:, :text_seq_length], k_img], dim=1)
 
         if kv_cache is not None:
             if kv_cache.mode == "write":
@@ -971,6 +1005,8 @@ class GlmImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             bias=True,
         )
 
+        self.gradient_checkpointing = False
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1054,16 +1090,16 @@ class GlmImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         hidden_states = self.image_projector(hidden_states)
         encoder_hidden_states = self.glyph_projector(encoder_hidden_states)
 
+        prior_device = self.prior_token_embedding.weight.device
+        prior_token_id = prior_token_id.to(device=prior_device, dtype=torch.long)
+        prior_token_drop = prior_token_drop.to(device=prior_device, dtype=torch.bool)
         prior_embedding = self.prior_token_embedding(prior_token_id)
         if is_in_breakable_cuda_graph():
             prior_embedding = prior_embedding.masked_fill(
                 prior_token_drop.unsqueeze(-1), 0
             )
         else:
-            # select, not a boolean-mask write: its nonzero syncs the host
-            prior_embedding = torch.where(
-                prior_token_drop.unsqueeze(-1), prior_embedding * 0.0, prior_embedding
-            )
+            prior_embedding[prior_token_drop] *= 0.0
 
         prior_hidden_states = self.prior_projector(prior_embedding)
         # SP: when latents are H-sharded, hidden_states has fewer patches than prior_hidden_states.

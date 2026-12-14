@@ -5,48 +5,47 @@ import subprocess
 import sys
 import unittest
 
-from sglang.test.test_utils import CustomTestCase
 
-
-class TestDiffusionImportIsolation(CustomTestCase):
-    def test_linear_and_model_loader_import_independently(self):
+class TestDiffusionImportIsolation(unittest.TestCase):
+    def test_multimodal_package_import_is_lazy(self):
+        """Top-level package discovery must not load the generation runtime."""
         script = """
-import importlib
 import sys
-importlib.import_module(sys.argv[1])
-from sglang.multimodal_gen.runtime.layers.quantization import get_quantization_config
-from sglang.multimodal_gen.runtime.layers.quantization.auto_round import AutoRoundConfig
-assert get_quantization_config("auto-round") is AutoRoundConfig
+import sglang.multimodal_gen
+assert "sglang.multimodal_gen.runtime.entrypoints.diffusion_generator" not in sys.modules
 """
-        for module in (
-            "sglang.multimodal_gen.runtime.layers.linear",
-            "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils",
-        ):
-            with self.subTest(module=module):
-                completed = subprocess.run(
-                    [sys.executable, "-c", script, module],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-                self.assertEqual(
-                    completed.returncode,
-                    0,
-                    msg=f"stdout={completed.stdout}\nstderr={completed.stderr}",
-                )
+        env = os.environ.copy()
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            msg=f"stdout={completed.stdout}\nstderr={completed.stderr}",
+        )
 
     def test_disabled_backend_does_not_import_mlx(self):
         """Diffusion modules must remain usable without the optional MLX path."""
         script = """
 import sys
+import torch
 from sglang.kernels.ops.diffusion import norm_infer
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
 assert norm_infer is not None and RMSNorm is not None
+values = torch.randn(2, 8)
+actual = norm_infer(values, None, None, 1e-6)
+expected = torch.nn.functional.layer_norm(values, (8,), eps=1e-6)
+torch.testing.assert_close(actual, expected)
 assert not any(name == "mlx" or name.startswith("mlx.") for name in sys.modules)
 """
         env = os.environ.copy()
         env.pop("SGLANG_USE_MLX", None)
+        env["CUDA_VISIBLE_DEVICES"] = ""
         completed = subprocess.run(
             [sys.executable, "-c", script],
             capture_output=True,

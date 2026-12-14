@@ -13,17 +13,10 @@ from sglang.srt.constrained.base_grammar_backend import (
 )
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.distributed.communication_tags import P2PTag
-from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
-from sglang.srt.managers.scheduler_components.request_list import (
-    IndexedReqList,
-    ListKind,
-    move,
-)
 from sglang.srt.runtime_context import get_parallel, get_serving
 from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
-    get_request_reasoning_in_grammar,
 )
 
 if TYPE_CHECKING:
@@ -38,7 +31,7 @@ class GrammarManager:
     def __init__(self, scheduler: Scheduler):
         self.scheduler = scheduler
         self.server_args = scheduler.server_args
-        self.grammar_queue = IndexedReqList(ListKind.GRAMMAR, abort=self._abort)
+        self.grammar_queue: List[Req] = []
         if not get_serving().skip_tokenizer_init:
             self.grammar_backend = create_grammar_backend(
                 self.server_args,
@@ -63,11 +56,7 @@ class GrammarManager:
         self.pp_rank = get_parallel().pp_rank
         self.pp_size = get_parallel().pp_size
         self.pp_group = scheduler.pp_group
-        # The PP loop runs pp_size + pp_async_batch_depth rounds deep; the
-        # forwards must stay un-waited that long or they lock the ranks together.
-        self.pp_sync_send_window = PPSyncSendWindow(
-            self.pp_size + get_parallel().pp_async_batch_depth
-        )
+        self.grammar_pp_sync_work_list = []
 
         self.SGLANG_GRAMMAR_POLL_INTERVAL = envs.SGLANG_GRAMMAR_POLL_INTERVAL.get()
         self.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = (
@@ -84,6 +73,11 @@ class GrammarManager:
     def has_waiting_grammars(self) -> bool:
         return len(self.grammar_queue) > 0
 
+    def _drain_pp_sync_work(self):
+        for p2p_work in self.grammar_pp_sync_work_list:
+            p2p_work.work.wait()
+        self.grammar_pp_sync_work_list.clear()
+
     def _pp_sync_ready_failed(
         self,
         ready_req_idxs: set[int],
@@ -93,14 +87,12 @@ class GrammarManager:
         Synchronize ready/failed grammar request indexes across the PP pipeline.
 
         PP0 provides the data. Each later PP rank receives it from the previous
-        rank and asynchronously forwards it to the next rank. The forwards stay
-        un-waited for the window's depth so this rank's rounds are not tied to
-        the next rank's.
+        rank and asynchronously forwards it to the next rank.
         """
         if self.pp_size <= 1 or self.pp_group is None:
             return ready_req_idxs, failed_req_idxs
 
-        self.pp_sync_send_window.begin_round()
+        self._drain_pp_sync_work()
         data = (ready_req_idxs, failed_req_idxs)
         if self.pp_rank > 0:
             data = self.pp_group.recv_object(
@@ -108,7 +100,7 @@ class GrammarManager:
                 tag=P2PTag.GRAMMAR_PP_SYNC,
             )
         if self.pp_rank + 1 < self.pp_size:
-            self.pp_sync_send_window.add(
+            self.grammar_pp_sync_work_list.extend(
                 self.pp_group.send_object(
                     data,
                     dst=self.pp_rank + 1,
@@ -118,11 +110,9 @@ class GrammarManager:
             )
         return data
 
-    def _abort(self, recv_req: AbortReq) -> None:
-        # An aborted request still runs one prefill pass, which
-        # `set_finish_with_abort` cuts to one token.
+    def abort_requests(self, recv_req: AbortReq):
         for req in self.grammar_queue:
-            if recv_req.matches(req.rid):
+            if recv_req.abort_all or req.rid.startswith(recv_req.rid):
                 logger.debug(f"Abort grammar queue request. {req.rid=}")
                 if isinstance(req.grammar, futures.Future) and req.grammar:
                     req.grammar.cancel()
@@ -148,8 +138,6 @@ class GrammarManager:
         )
         if think_end_ids is not None:
             req.grammar.set_request_think_end_ids(think_end_ids)
-        if get_request_reasoning_in_grammar(req.sampling_params.custom_params):
-            req.grammar.set_reasoning_in_grammar()
         thinking_budget = self._get_request_thinking_budget(req)
         if thinking_budget is not None:
             req.grammar.max_think_tokens = thinking_budget
@@ -180,11 +168,6 @@ class GrammarManager:
                     key = (key_type, req.sampling_params.ebnf)
                 elif req.sampling_params.structural_tag is not None:
                     key = ("structural_tag", req.sampling_params.structural_tag)
-                key = self.grammar_backend.get_request_grammar_key(
-                    key,
-                    input_ids=req.origin_input_ids,
-                    thinking_budget=self._get_request_thinking_budget(req),
-                )
 
                 value, cache_hit = self.grammar_backend.get_cached_or_future_value(
                     key, req.require_reasoning
@@ -213,14 +196,13 @@ class GrammarManager:
                 self._apply_request_reasoning_config(req)
 
         if add_to_grammar_queue:
-            move([req], self.grammar_queue)
+            self.grammar_queue.append(req)
 
         return add_to_grammar_queue
 
     def get_ready_grammar_requests(self) -> List[Req]:
         """
-        Return the requests whose grammar is ready, then those that timed out.
-        They stay in grammar_queue for the caller to move into their queue.
+        Move requests whose grammar objects are ready from grammar_queue to waiting_queue.
 
         For PP0, DP/TP group rank i returns two sets ready_reqs_i,
         failed_reqs_i. ready_reqs_all = all_gather(ready_reqs_i) within
@@ -234,8 +216,6 @@ class GrammarManager:
         ranks receive and apply the propagated ready/failed decision.
         """
         assert self.grammar_backend
-        # Indices into this snapshot are synced across ranks.
-        grammar_queue = list(self.grammar_queue)
         ready_req_idxs: set[int] = set()
         failed_req_idxs: set[int] = set()
 
@@ -243,7 +223,7 @@ class GrammarManager:
             # Poll for ready requests
             start_time = time.perf_counter()
             while time.perf_counter() - start_time < self.SGLANG_GRAMMAR_POLL_INTERVAL:
-                for i, req in enumerate(grammar_queue):
+                for i, req in enumerate(self.grammar_queue):
                     if i in ready_req_idxs:
                         continue
 
@@ -257,20 +237,20 @@ class GrammarManager:
                     if req.grammar.done():
                         ready_req_idxs.add(i)
 
-                if len(ready_req_idxs) == len(grammar_queue):
+                if len(ready_req_idxs) == len(self.grammar_queue):
                     break
 
                 # Sleep a bit to avoid busy waiting
                 time.sleep(self.SGLANG_GRAMMAR_POLL_INTERVAL / 10)
 
             # Check failed requests
-            for i, req in enumerate(grammar_queue):
+            for i, req in enumerate(self.grammar_queue):
                 if i not in ready_req_idxs:
                     # grammar_wait_ct is only updated on PP0; later PP ranks
                     # receive PP0's ready/failed decision through PP sync.
-                    grammar_queue[i].grammar_wait_ct += 1
+                    self.grammar_queue[i].grammar_wait_ct += 1
                     if (
-                        grammar_queue[i].grammar_wait_ct
+                        self.grammar_queue[i].grammar_wait_ct
                         >= self.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS
                     ):
                         # Timeout after max poll iterations
@@ -308,7 +288,7 @@ class GrammarManager:
         # Return ready requests
         return_reqs: List[Req] = []
         for i in synced_ready_req_idxs:
-            req = grammar_queue[i]
+            req = self.grammar_queue[i]
             return_reqs.append(req)
             if req.finished() or req.grammar is None:  # It is aborted by AbortReq
                 continue
@@ -330,14 +310,21 @@ class GrammarManager:
 
         # Return failed requests
         for i in synced_failed_req_idxs:
-            req = grammar_queue[i]
+            req = self.grammar_queue[i]
             return_reqs.append(req)
 
             assert isinstance(req.grammar, futures.Future) and req.grammar_key
             req.grammar.cancel()
-            # Not cached: the poll budget includes executor queueing,
-            # so a timeout does not prove the grammar invalid.
+            self.grammar_backend.set_cache(
+                req.grammar_key, InvalidGrammarObject("Grammar preprocessing timed out")
+            )
             error_msg = f"Grammar preprocessing timed out: {req.grammar_key=}"
             req.set_finish_with_abort(error_msg)
 
+        # Remove finished requests from grammar_queue
+        self.grammar_queue = [
+            req
+            for i, req in enumerate(self.grammar_queue)
+            if i not in synced_ready_req_idxs and i not in synced_failed_req_idxs
+        ]
         return return_reqs

@@ -12,17 +12,12 @@ _RSV_ARCHITECTURES = {
     "Step3VLForConditionalGeneration",
 }
 _AR_ARCHITECTURES = {
-    "KimiK3ForConditionalGeneration",
-    "KimiK31ForConditionalGeneration",
-    "KimiK3LinearForCausalLM",
     "Qwen3ForCausalLM",
     "Qwen3ForSequenceClassification",
     "Qwen3Model",
     "Qwen3ForRewardModel",
     "MossVLForCausalLM",
     "MossVLForConditionalGeneration",
-    "Qwen4ExpForConditionalGeneration",
-    "Qwen4ExpForCausalLMMTP",
 }
 
 
@@ -74,7 +69,7 @@ def resolve_boundary_reduction(view):
             and draft_path is not None
             and draft_path != view.model_path
         ):
-            from sglang.srt.hf_transformers import get_config
+            from sglang.srt.utils.hf_transformers_utils import get_config
 
             kwargs = {}
             if view.decrypted_draft_config_file:

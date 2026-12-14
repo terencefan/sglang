@@ -39,7 +39,7 @@ enum class ForwardMode {
 };
 
 template <typename DType, int64_t kHeadDim, int64_t kRopeDim, ForwardMode kMode, bool kUsePDL>
-__global__ void fused_norm_rope(const __grid_constant__ FusedNormRopeParams params) {
+__global__ void fused_norm_rope(const  FusedNormRopeParams params) {
   using namespace device;
   using enum ForwardMode;
 
@@ -187,7 +187,7 @@ struct FusedNormRopeKernel {
     auto B = SymbolicSize{"num_q_tokens"};
     auto N = SymbolicSize{"num_compress_tokens"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
 
     TensorMatcher({B, kHeadDim})  // input
         .with_dtype<DType>()

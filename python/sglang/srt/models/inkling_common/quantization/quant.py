@@ -7,8 +7,7 @@ import torch
 
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
-from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import ceil_div
+from sglang.srt.utils import ceil_div, set_weight_attrs
 
 if TYPE_CHECKING:
     from sglang.srt.models.inkling_common.quantization.config import (

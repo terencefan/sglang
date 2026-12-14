@@ -6,17 +6,12 @@ from typing import TYPE_CHECKING, Any, List, Optional
 
 import msgspec
 
-from sglang.srt.arg_groups.model_override_base import resolved_view
-from sglang.srt.environ import envs
+from sglang.srt.arg_groups.overrides import resolved_view
 from sglang.srt.runtime_context import (
     get_model,
     get_spec,
 )
 from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
-from sglang.srt.speculative.ragged_verify import (
-    RaggedVerifyMode,
-    read_ragged_verify_mode,
-)
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -24,7 +19,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_DSPARK_GAMMA = 7
-SUPPORTED_DSPARK_MARKOV_HEAD_TYPES = ("vanilla", "gated", "rnn", "rnn_hidden")
+SUPPORTED_DSPARK_MARKOV_HEAD_TYPES = ("vanilla", "gated", "rnn")
 
 # The dsv4 self-drafting checkpoint runs its draft attention on the dedicated
 # DeepSeek-V4 backend instead of the generic draft-backend fallback.
@@ -36,25 +31,9 @@ def get_dspark_sample_from_anchor(draft_hf_config: Any) -> bool:
     return bool(_cfg_get(draft_hf_config, "sample_from_anchor", True))
 
 
-def builds_confidence_head(draft_hf_config: Any) -> bool:
-    """Whether the draft builds its trained confidence head; ragged verify
-    without one takes its confidences from the online acceptance estimator."""
-    if read_ragged_verify_mode() is RaggedVerifyMode.STATIC:
-        return False
-    enabled = _cfg_get(draft_hf_config, "enable_confidence_head")
-    if enabled is False or envs.SGLANG_DSPARK_USE_ONLINE_ESTIMATOR.get():
-        return False
-    if enabled is None:
-        logger.warning(
-            "DSpark draft config has no enable_confidence_head field; treating the "
-            "confidence head as enabled."
-        )
-    return True
-
-
-def draft_uses_compressed_kv_attention() -> bool:
-    from sglang.srt.configs.model_config import uses_compressed_kv_attention
-    from sglang.srt.hf_transformers import get_config
+def draft_is_deepseek_v4() -> bool:
+    from sglang.srt.configs.model_config import is_deepseek_v4
+    from sglang.srt.utils.hf_transformers_utils import get_config
 
     draft_model_path = get_spec().speculative_draft_model_path
     if not draft_model_path:
@@ -66,7 +45,62 @@ def draft_uses_compressed_kv_attention() -> bool:
         model_override_args=json.loads(get_model().json_model_override_args),
         model_config_parser=get_model().model_config_parser,
     )
-    return draft_hf_config is not None and uses_compressed_kv_attention(draft_hf_config)
+    return draft_hf_config is not None and is_deepseek_v4(draft_hf_config)
+
+
+def get_dspark_draft_num_logical_experts() -> int:
+    """Read the routed-expert count from the DSpark draft checkpoint."""
+    from sglang.srt.utils.hf_transformers_utils import get_config
+
+    draft_model_path = get_spec().speculative_draft_model_path
+    if not draft_model_path:
+        raise ValueError(
+            "SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS requires a DSpark draft model."
+        )
+    draft_hf_config = get_config(
+        draft_model_path,
+        trust_remote_code=get_model().trust_remote_code,
+        revision=get_spec().speculative_draft_model_revision,
+        model_override_args=json.loads(get_model().json_model_override_args),
+        model_config_parser=get_model().model_config_parser,
+    )
+    return resolve_dspark_num_logical_experts(draft_hf_config)
+
+
+def resolve_dspark_num_logical_experts(draft_hf_config: Any) -> int:
+    text_config = _get_text_config(draft_hf_config)
+    # A bundled DSV4.1 checkpoint keeps the target count in
+    # n_routed_experts and the smaller draft count in the prefixed field.
+    num_experts = _cfg_get(text_config, "dspark_n_routed_experts", None)
+    if num_experts is None:
+        num_experts = _cfg_get(text_config, "n_routed_experts", None)
+    if num_experts is None:
+        num_experts = _cfg_get(text_config, "num_experts", None)
+    if num_experts is None:
+        raise ValueError(
+            "Cannot resolve the DSpark draft routed-expert count from its config."
+        )
+    return int(num_experts)
+
+
+def resolve_dspark_num_redundant_experts(
+    *, num_logical_experts: int, num_physical_experts: int, ep_size: int
+) -> int:
+    """Validate a DSpark physical-expert target and return its replica count."""
+    if num_physical_experts <= 0:
+        return 0
+    if num_physical_experts < num_logical_experts:
+        raise ValueError(
+            "SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS must be greater than or equal "
+            f"to the draft logical expert count ({num_logical_experts}), got "
+            f"{num_physical_experts}."
+        )
+    if num_physical_experts % ep_size != 0:
+        raise ValueError(
+            "SGLANG_DSPARK_NUM_PHYSICAL_EXPERTS must be divisible by the draft "
+            f"EP size ({ep_size}), got {num_physical_experts}."
+        )
+    return num_physical_experts - num_logical_experts
 
 
 def dspark_gamma_from_num_draft_tokens(num_draft_tokens: int) -> int:
@@ -88,7 +122,6 @@ class DSparkDraftConfig(msgspec.Struct, frozen=True):
     mask_token_id: Optional[int]
     markov_rank: int
     markov_head_type: Optional[str]
-    is_mla: bool = False
 
     def resolve_gamma(self, *, default: Optional[int] = None) -> Optional[int]:
         return self.gamma if self.gamma is not None else default
@@ -165,7 +198,7 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
     silently drops the checkpoint's gamma and the cross-check with
     `--speculative-num-draft-tokens` along with it.
     """
-    from sglang.srt.hf_transformers import get_config
+    from sglang.srt.utils.hf_transformers_utils import get_config
 
     resolving = resolved_view(server_args)
     draft_hf_config = get_config(
@@ -174,21 +207,19 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
         revision=resolving.speculative_draft_model_revision,
         model_override_args=json.loads(resolving.json_model_override_args),
     )
-    if _cfg_get(draft_hf_config, "architectures", []) == ["DSparkMiniMaxDraftModel"]:
-        from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
-
-        draft_hf_config = configure_minimax_m3_dspark(draft_hf_config)
     return parse_dspark_draft_config(draft_hf_config=draft_hf_config)
+
+
+def read_draft_checkpoint_gamma(*, server_args: ServerArgs) -> Optional[int]:
+    return read_draft_checkpoint_config(server_args=server_args).resolve_gamma(
+        default=None
+    )
 
 
 def checkpoint_bundles_dspark_draft(hf_config: Any) -> bool:
     """The checkpoint carries a bundled DSpark draft head, marked by the
     prefixed dspark_* keys on the target hf config. Single source of truth
     for the bundling convention (draft-path defaulting, draft-arch remap)."""
-    if _cfg_get(hf_config, "architectures", None) == [
-        "Inkling2ForConditionalGeneration"
-    ]:
-        return _cfg_get(hf_config, "mtp_config", None) is not None
     return any(
         _cfg_get(hf_config, key, None) is not None
         for key in (
@@ -217,8 +248,8 @@ def _get_text_config(config: Any) -> Any:
     return config
 
 
-def _get_nested_config(config: Any, key: str) -> dict:
-    cfg = _cfg_get(config, key, None)
+def _get_dspark_config(config: Any) -> dict:
+    cfg = _cfg_get(config, "dspark_config", None)
     if cfg is None:
         return {}
     if isinstance(cfg, dict):
@@ -229,23 +260,7 @@ def _get_nested_config(config: Any, key: str) -> dict:
         return {}
 
 
-def _get_dspark_config(config: Any) -> dict:
-    # Published DSpark drafts nest their fields under dflash_config.
-    return {
-        **_get_nested_config(config, "dflash_config"),
-        **_get_nested_config(config, "dspark_config"),
-    }
-
-
 def parse_dspark_draft_config(*, draft_hf_config: Any) -> DSparkDraftConfig:
-    if _cfg_get(draft_hf_config, "architectures", None) == [
-        "Inkling2ForConditionalGeneration"
-    ]:
-        from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2MTPConfig
-
-        if isinstance(draft_hf_config, dict):
-            draft_hf_config = Inkling2MMConfig(**draft_hf_config)
-        draft_hf_config = Inkling2MTPConfig.from_target(draft_hf_config)
     base = parse_dflash_draft_config(draft_hf_config=draft_hf_config)
 
     dspark_cfg = _get_dspark_config(draft_hf_config)
@@ -353,5 +368,4 @@ def parse_dspark_draft_config(*, draft_hf_config: Any) -> DSparkDraftConfig:
         mask_token_id=mask_token_id,
         markov_rank=markov_rank,
         markov_head_type=markov_head_type,
-        is_mla=base.is_mla,
     )

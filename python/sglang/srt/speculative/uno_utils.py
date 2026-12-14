@@ -10,9 +10,8 @@ from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
 )
 from sglang.srt.speculative.dflash_utils import (
-    _adjust_top_p_for_top_k,
     _get_or_create_chain_verify_buffers,
-    build_speculative_verify_target_probs,
+    build_dflash_verify_target_probs,
 )
 from sglang.srt.speculative.spec_utils import fast_sample
 
@@ -21,21 +20,16 @@ _SPARSE_TOP_K_LIMIT = 128
 
 def _normalize_sparse_topk_probs(
     topk_logits: torch.Tensor,
-    full_logits: torch.Tensor,
     temperatures: torch.Tensor,
     valid: torch.Tensor,
-    top_ps: torch.Tensor | None,
+    top_ps: torch.Tensor,
 ) -> torch.Tensor:
-    """Normalize compact top-k support with full-distribution top-p semantics."""
+    """Normalize a compact top-k support with top-k-first top-p semantics."""
     scaled = topk_logits.float() / temperatures
     scaled = scaled.masked_fill(~valid, float("-inf"))
     probs = torch.softmax(scaled, dim=-1)
-    if top_ps is not None:
-        adjusted_top_ps = _adjust_top_p_for_top_k(
-            scaled, full_logits, top_ps, temperatures
-        )
-        cdf = torch.cumsum(probs, dim=-1)
-        probs = probs.masked_fill((cdf - probs) > adjusted_top_ps, 0.0)
+    cdf = torch.cumsum(probs, dim=-1)
+    probs = probs.masked_fill((cdf - probs) > top_ps, 0.0)
     return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
@@ -130,51 +124,25 @@ def _sparse_rejection_from_support(
     return accepted_counts, bonus
 
 
+@torch.compile(dynamic=True)
 def _build_sparse_target_support_tensors(
     next_token_logits: torch.Tensor,
     temperatures: torch.Tensor,
     top_ks: torch.Tensor,
-    top_ps: torch.Tensor | None,
+    top_ps: torch.Tensor,
     batch_size: int,
     forward_width: int,
     max_top_k: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build compact support using the fastest available top-k primitive."""
-    # Runs outside torch.compile: Dynamo cannot trace FlashInfer's stream-keyed
-    # scratch-buffer lookup, which calls torch._C._cuda_getCurrentRawStream since 0.7.4.
+    rows = batch_size * forward_width
     topk_logits, topk_ids = _flashinfer_top_k(
         next_token_logits.contiguous(),
         max_top_k,
         sorted=True,
         deterministic=False,
     )
-    return _sparse_target_support_from_topk(
-        topk_logits=topk_logits,
-        topk_ids=topk_ids,
-        next_token_logits=next_token_logits,
-        temperatures=temperatures,
-        top_ks=top_ks,
-        top_ps=top_ps,
-        batch_size=batch_size,
-        forward_width=forward_width,
-        max_top_k=max_top_k,
-    )
 
-
-@torch.compile(dynamic=True)
-def _sparse_target_support_from_topk(
-    *,
-    topk_logits: torch.Tensor,
-    topk_ids: torch.Tensor,
-    next_token_logits: torch.Tensor,
-    temperatures: torch.Tensor,
-    top_ks: torch.Tensor,
-    top_ps: torch.Tensor | None,
-    batch_size: int,
-    forward_width: int,
-    max_top_k: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    rows = batch_size * forward_width
     expanded_temperatures = torch.repeat_interleave(
         temperatures,
         forward_width,
@@ -185,11 +153,11 @@ def _sparse_target_support_from_topk(
         forward_width,
         dim=0,
     ).reshape(rows, 1)
-    expanded_top_ps = (
-        torch.repeat_interleave(top_ps, forward_width, dim=0).reshape(rows, 1)
-        if top_ps is not None
-        else None
-    )
+    expanded_top_ps = torch.repeat_interleave(
+        top_ps,
+        forward_width,
+        dim=0,
+    ).reshape(rows, 1)
     ranks = torch.arange(
         max_top_k,
         dtype=expanded_top_ks.dtype,
@@ -197,7 +165,6 @@ def _sparse_target_support_from_topk(
     )[None, :]
     probs = _normalize_sparse_topk_probs(
         topk_logits,
-        next_token_logits,
         expanded_temperatures,
         ranks < expanded_top_ks,
         expanded_top_ps,
@@ -217,11 +184,14 @@ def _build_sparse_target_support(
     max_top_k: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return compact target token IDs/probabilities without a dense scatter."""
-    top_ps = (
-        sampling_info.top_ps
-        if bool(getattr(sampling_info, "need_top_p_sampling", False))
-        else None
-    )
+    if bool(getattr(sampling_info, "need_top_p_sampling", False)):
+        top_ps = sampling_info.top_ps
+    else:
+        top_ps = torch.ones(
+            (batch_size,),
+            dtype=torch.float32,
+            device=next_token_logits.device,
+        )
 
     return _build_sparse_target_support_tensors(
         next_token_logits,
@@ -307,7 +277,7 @@ def _build_dense_probs(
     uniform_top_k_value: int | None,
 ) -> torch.Tensor:
     """Build the dense sampling distribution used by SGLang verification."""
-    return build_speculative_verify_target_probs(
+    return build_dflash_verify_target_probs(
         next_token_logits=next_token_logits,
         sampling_info=sampling_info,
         draft_token_num=forward_width,

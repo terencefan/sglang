@@ -13,6 +13,8 @@ from typing import (
 )
 
 import torch
+
+from sglang.srt.utils.common import is_maca
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -24,7 +26,6 @@ from sglang.kernels.ops.attention.dsv4 import (
     topk_transform_paged_v2,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
-    FP4RowgroupDecodeWorkspace,
     aiter_fp4_paged_mqa_logits,
     aiter_q_indexer_fp4,
     logits_rows_per_chunk,
@@ -45,8 +46,7 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_rows_per_chunk,
 )
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
@@ -59,11 +59,11 @@ from sglang.srt.runtime_context import (
     get_platform,
 )
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
-from sglang.srt.utils import is_cuda, is_hip, is_xpu
+from sglang.srt.utils import add_prefix, is_cuda, is_hip, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
-    from sglang.srt.layers.attention.dsv4.compressor_v2 import (
+    from sglang.srt.layers.attention.dsv4.compressor import (
         CompressorBackendMixin,
     )
     from sglang.srt.layers.quantization import QuantizationConfig
@@ -445,26 +445,6 @@ def topk_transform_flashinfer_fused(
     )
 
 
-def topk_transform_paged_bf16(
-    logits: torch.Tensor,
-    seq_lens: torch.Tensor,
-    page_table: torch.Tensor,
-    out_page_indices: torch.Tensor,
-    page_size: int,
-) -> None:
-    """DeepSelect paged top-k of bf16 logits: pool slots only, unordered."""
-    from sglang.kernels.ops.attention.deep_select import topk_page_transform
-
-    topk_page_transform(
-        logits,
-        out_page_indices.shape[1],
-        page_table=page_table,
-        page_size=page_size,
-        end=seq_lens.reshape(-1).to(torch.int32),
-        output_idx=out_page_indices,
-    )
-
-
 def topk_transform_paged_from_metadata(
     logits: torch.Tensor,
     metadata,
@@ -486,16 +466,6 @@ def topk_transform_paged_from_metadata(
         page_table = metadata.page_table[rows]
         out_page_indices = page_indices[rows]
         out_raw_indices = raw_indices[rows] if raw_indices is not None else None
-    if logits.dtype == torch.bfloat16:
-        assert out_raw_indices is None
-        topk_transform_paged_bf16(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-        )
-        return
     if metadata.use_topk_v2:
         topk_transform_paged_v2(
             logits,
@@ -582,13 +552,12 @@ class C4IndexerBackendMixin:
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         skip_compressor: bool = False,
-        q_lora_quant=None,
     ) -> Tuple[IndexerQuery, torch.Tensor]:
         if TYPE_CHECKING:
             assert isinstance(self, CompressorBackendMixin)
 
         weights = c4_indexer.compute_weights(x, skip_scale=True)
-        q, weights = c4_indexer.compute_q(q_lora, positions, weights, q_lora_quant)
+        q, weights = c4_indexer.compute_q(q_lora, positions, weights)
         if not skip_compressor:
             self.forward_indexer_compressor(
                 x=x,
@@ -611,6 +580,8 @@ class C4IndexerBackendMixin:
         # indexer cache layout. Explicitly reject HIP, NPU, and other devices.
         if not is_cuda() or is_hip():
             return False
+        if is_maca() and envs.SGLANG_DSV4_INDEX_CACHE_TYPE.get() != "fp8":
+            return False
         # The gather plan is built from eager, child-local ForwardBatch metadata.
         # Rewritten, TBO-split, and graph-backed batches must use the paged path.
         if (
@@ -624,6 +595,7 @@ class C4IndexerBackendMixin:
         if (
             c4_indexer.use_fp4_indexer
             or envs.SGLANG_OPT_USE_TILELANG_INDEXER.get()
+            or envs.SGLANG_OPT_USE_AITER_INDEXER.get()
             or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         ):
             return False
@@ -781,7 +753,6 @@ class C4IndexerBackendMixin:
         enable_multi_stream: bool = False,
         q_lora_ready: Optional[torch.cuda.Event] = None,
         skip_compressor: bool = False,
-        q_lora_quant=None,
     ) -> None:
         if forward_batch.forward_mode.is_idle():
             return
@@ -799,6 +770,7 @@ class C4IndexerBackendMixin:
         use_aiter_fp4 = c4_indexer.use_fp4_indexer and is_hip()
 
         positions = core_metadata.positions
+        q_lora_linear = q_lora[0] if isinstance(q_lora, tuple) else q_lora
         if use_aiter_fp4:
             widened = getattr(metadata, "fp4_q_positions", None)
             if widened is not None and widened.shape == positions.shape:
@@ -806,9 +778,11 @@ class C4IndexerBackendMixin:
         num_queries = min(x.shape[0], q_lora.shape[0], positions.shape[0])
         if x.shape[0] != num_queries:
             x = x[:num_queries]
-        if q_lora.shape[0] != num_queries:
-            q_lora = q_lora[:num_queries]
-            q_lora_quant = None
+        if q_lora_linear.shape[0] != num_queries:
+            if isinstance(q_lora, tuple):
+                q_lora = tuple(item[:num_queries] for item in q_lora)
+            else:
+                q_lora = q_lora[:num_queries]
         if positions.shape[0] != num_queries:
             positions = positions[:num_queries]
 
@@ -831,7 +805,6 @@ class C4IndexerBackendMixin:
                 positions=positions,
                 forward_batch=forward_batch,
                 skip_compressor=skip_compressor,
-                q_lora_quant=q_lora_quant,
             )
 
         use_fp4_indexer = c4_indexer.use_fp4_indexer
@@ -863,7 +836,7 @@ class C4IndexerBackendMixin:
             from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
                 tilelang_fp8_paged_mqa_logits as fn,
             )
-        elif is_hip():
+        elif envs.SGLANG_OPT_USE_AITER_INDEXER.get():
             fn = _aiter_fp8_paged_mqa_logits
         elif envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get():
             if get_platform().is_sm120:
@@ -877,7 +850,10 @@ class C4IndexerBackendMixin:
 
             fn = fp8_paged_mqa_logits_triton
         else:
-            from deep_gemm import fp8_paged_mqa_logits as fn
+            if not is_maca() or envs.SGLANG_DSV4_INDEX_CACHE_TYPE.get() == "fp8":
+                from deep_gemm import fp8_paged_mqa_logits as fn
+            else:
+                from deep_gemm import int8_paged_mqa_logits as fn
 
         query_rows = q_indexer[0].shape[0] if use_fp4_indexer else q_indexer.shape[0]
 
@@ -900,7 +876,7 @@ class C4IndexerBackendMixin:
         _use_tilelang = (
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.get() and not use_fp4_indexer
         )
-        _use_aiter = is_hip() and not use_fp4_indexer
+        _use_aiter = envs.SGLANG_OPT_USE_AITER_INDEXER.get() and not use_fp4_indexer
         _use_torch_fn = (
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get() and not use_fp4_indexer
         )
@@ -1023,14 +999,6 @@ class C4IndexerBackendMixin:
         elif use_aiter_fp4:
             q_fp4, q_scale = q
             is_decode = forward_batch.forward_mode.is_decode()
-            if isinstance(
-                getattr(metadata, "fp4_decode_workspace", None),
-                FP4RowgroupDecodeWorkspace,
-            ) and (is_decode or forward_batch.forward_mode.is_target_verify()):
-                # The backend built a row-group workspace for this step: target-verify
-                # rows score like decode rows, one launch over the whole batch, a
-                # request's rows sharing each key load.
-                is_decode = True
             # Hoisted: these await this layer's KV transfer, which every chunk
             # would otherwise re-await.
             k_payload = token_to_kv_pool.get_index_k_fp4_payload_buffer(
@@ -1095,6 +1063,7 @@ class C4IndexerBackendMixin:
                     metadata,
                     indexer_metadata.max_compressed_seq_len,
                     False,
+                    backend=envs.MX_DSV4_PAGED_MQA_LOGITS_BACKEND.get(),
                 )
                 run_topk_transform(rows, logits, topk_plan)
 
@@ -1222,10 +1191,8 @@ class C4Indexer(nn.Module):
         q_lora: torch.Tensor,
         positions: torch.Tensor,
         weight: torch.Tensor,
-        q_lora_quant=None,
     ) -> Tuple[IndexerQuery, torch.Tensor]:
-        # q_lora_quant: fp8 group quant of this q_lora already made for the attention wq_b.
-        q, _ = self.wq_b(q_lora if q_lora_quant is None else q_lora_quant)
+        q, _ = self.wq_b(q_lora)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_fp4_indexer and is_hip():
             q_fp4, q_scale = aiter_q_indexer_fp4(
@@ -1239,8 +1206,19 @@ class C4Indexer(nn.Module):
             return fused_q_indexer_rope_hadamard_fp4_quant(
                 q.contiguous(), weight, self.weight_scale, self.freqs_cis, positions
             )
+        index_cache_type = (
+            envs.SGLANG_DSV4_INDEX_CACHE_TYPE.get() if is_maca() else "fp8"
+        )
+        if index_cache_type == "fp8":
+            output_dtype = torch.float8_e4m3fn
+        elif index_cache_type == "int8":
+            output_dtype = torch.int8
+        else:
+            raise NotImplementedError(
+                f"DSV4 index cache type {index_cache_type!r} is not supported"
+            )
         return fused_q_indexer_rope_hadamard_quant(
-            q, weight, self.weight_scale, self.freqs_cis, positions
+            q, weight, self.weight_scale, self.freqs_cis, positions, output_dtype
         )
 
     def compute_weights(self, x: torch.Tensor, skip_scale=False) -> torch.Tensor:
@@ -1258,11 +1236,7 @@ class C4Indexer(nn.Module):
         enable_multi_stream: bool = False,
         q_lora_ready: Optional[torch.cuda.Event] = None,
         skip_compressor: bool = False,
-        q_lora_quant=None,
     ) -> None:
-        backend_kwargs = {}
-        if q_lora_quant is not None:
-            backend_kwargs["q_lora_quant"] = q_lora_quant
         return attn_backend.forward_c4_indexer(
             x=x,
             q_lora=q_lora,
@@ -1272,5 +1246,4 @@ class C4Indexer(nn.Module):
             enable_multi_stream=enable_multi_stream,
             q_lora_ready=q_lora_ready,
             skip_compressor=skip_compressor,
-            **backend_kwargs,
         )

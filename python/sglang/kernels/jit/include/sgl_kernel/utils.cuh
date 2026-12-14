@@ -10,7 +10,8 @@
 /// - PDL (Programmatic Dependent Launch) helpers for Hopper (sm_90+).
 /// - Typed `load_as` / `store_as` for void-pointer access.
 /// - `pointer::offset` for safe void-pointer arithmetic.
-/// - `host::LaunchKernel` - kernel launcher with optional PDL, cluster and cooperative launch.
+/// - `host::LaunchKernel` - kernel launcher with optional PDL.
+/// - `host::prefer_l1_carveout` / `host::ensure_prefer_l1` - occupancy-preserving L1 carveout preference.
 /// - `host::RuntimeDeviceCheck` - CUDA error checking.
 
 #pragma once
@@ -24,10 +25,14 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <type_traits>
+#include <utility>
 #ifndef USE_ROCM
-#include <cuda.h>
+#include <tvm/ffi/extra/cuda/device_guard.h>
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -54,8 +59,17 @@ inline constexpr auto cudaSuccess = hipSuccess;
 #define cudaDeviceGetAttribute hipDeviceGetAttribute
 #define cudaDevAttrComputeCapabilityMajor hipDeviceAttributeComputeCapabilityMajor
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
+#define cudaGetDevice hipGetDevice
+#ifndef cudaOccupancyMaxActiveBlocksPerMultiprocessor
+#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
+#endif
 #define cudaFuncSetAttribute hipFuncSetAttribute
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
+#endif
+
+// cu-bridge has no grid-constant parameter qualifier.
+#if defined(__MACACC__) && !defined(__grid_constant__)
+#define __grid_constant__
 #endif
 
 namespace sglang {
@@ -119,7 +133,7 @@ namespace device {
 // Architecture detection: SGL_CUDA_ARCH is injected by load_jit() and is
 // available in both host and device compilation passes, whereas __CUDA_ARCH__
 // is only defined by nvcc during the device pass.
-#if !defined(USE_ROCM)
+#if !defined(USE_ROCM) && !defined(__MACACC__)
 #if !defined(SGL_CUDA_ARCH)
 #error "SGL_CUDA_ARCH is not defined. JIT compilation must inject -DSGL_CUDA_ARCH via load_jit()."
 #endif
@@ -152,7 +166,7 @@ inline constexpr uint32_t kWarpSize = kWarpThreads;
  *
  * \note Equals the true in-warp lane only when `blockDim.x` is a multiple of
  * `kNumThreads`; every caller in this tree satisfies that.
- * \note On CUDA prefer this over `threadIdx.x % kNumThreads` when the value
+ * \note On NVIDIA CUDA prefer this over `threadIdx.x % kNumThreads` when the value
  * feeds an address: `%laneid` is one register read that folds straight into
  * `IMAD.WIDE`, while the modulo makes ptxas re-derive the mask at every address
  * scale. Worth 8 instructions in a two-tile warp copy, measured on sm_100a.
@@ -163,10 +177,15 @@ template <uint32_t kNumThreads = kWarpThreads>
 SGL_DEVICE uint32_t get_lane_id() {
 #ifndef USE_ROCM
   static_assert(kNumThreads <= 32 && host::is_pow2(kNumThreads));
+#ifdef __MACACC__
+  // MetaX cu-bridge does not support the PTX lane-id register instruction.
+  return threadIdx.x % kNumThreads;
+#else
   uint32_t lane_id;
   asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane_id));
   if constexpr (kNumThreads != 32) lane_id %= kNumThreads;
   return lane_id;
+#endif
 #else
   static_assert(kNumThreads <= 64 && host::is_pow2(kNumThreads));
   // AMD has no lane-id register: `__lane_id()` is computed from the exec mask as
@@ -227,9 +246,9 @@ template <bool kUsePDL>
 SGL_DEVICE void PDLTriggerSecondary() {
 #if SGL_ARCH_HOPPER_OR_GREATER
   if constexpr (kUsePDL) {
-    // Not a visibility point: the dependent's griddepcontrol.wait waits for this
-    // whole grid, stores after the trigger included. The "memory" clobber only
-    // keeps the compiler from moving memory operations across the trigger.
+    // The "memory" clobber is load-bearing: without it the compiler may sink
+    // this kernel's stores past the trigger, and the dependent grid's
+    // griddepcontrol.wait only covers writes issued BEFORE launch_dependents.
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   }
 #endif
@@ -263,35 +282,6 @@ SGL_DEVICE T load_as(const void* ptr, int64_t offset = 0) {
 template <typename T>
 SGL_DEVICE void store_as(void* ptr, std::type_identity_t<T> val, int64_t offset = 0) {
   static_cast<T*>(ptr)[offset] = val;
-}
-
-/**
- * \brief Assert that `ptr` points to global memory and return it.
- * \note After inline asm with a memory clobber (e.g. the PDL wait), nvcc 13.x loses
- * the global address space of `__grid_constant__` pointer fields and lowers their loads
- * to generic `LD.E` (a 32-byte load splits into two `LD.E.128`). Call this on the
- * pointer right before the access, after the asm. nvcc 13.4 honors the hint on sm_100+
- * and ignores it on sm_90a.
- */
-template <typename T>
-SGL_DEVICE T* assume_global(T* ptr) {
-#ifndef USE_ROCM
-  __builtin_assume(__isGlobal(ptr));
-#endif
-  return ptr;
-}
-
-/**
- * \brief Assert that `ptr` points to shared memory and return it.
- * \note The shared-memory counterpart of `assume_global`, e.g. for a shared pointer
- * routed through a shuffle; same arch support (nvcc 13.4: sm_100+ only).
- */
-template <typename T>
-SGL_DEVICE T* assume_shared(T* ptr) {
-#ifndef USE_ROCM
-  __builtin_assume(__isShared(ptr));
-#endif
-  return ptr;
 }
 
 /// \brief Safe void-pointer arithmetic (byte-level by default).
@@ -357,48 +347,71 @@ SGL_DEVICE_HOST constexpr uint32_t get_tmem_cols(uint32_t num_cols) {
 
 namespace host {
 
-namespace runtime {
-
-inline bool is_cuda_error(::cudaError_t error) {
-  return error != ::cudaSuccess;
-}
-
-inline const char* get_cuda_error_string(::cudaError_t error) {
-  return ::cudaGetErrorString(error);
-}
-
-#ifndef USE_ROCM
-
-inline bool is_cuda_error(::CUresult error) {
-  return error != ::CUDA_SUCCESS;
-}
-
-inline const char* get_cuda_error_string(::CUresult error) {
-  const char* error_string = "";
-  // cuGetErrorString only fails with CUDA_ERROR_INVALID_VALUE, leaving the string null.
-  const auto new_error = ::cuGetErrorString(error, &error_string);
-  return new_error == ::CUDA_SUCCESS ? error_string : "Unknown error";
-}
-
-#endif
-
-}  // namespace runtime
-
 /**
- * \brief Check a CUDA runtime (`cudaError_t`) or driver (`CUresult`) error code
- *        and panic with location info on failure.
+ * \brief Check the CUDA error code and panic with location info on failure.
  */
-template <typename T>
-inline void RuntimeDeviceCheck(T error, DebugInfo location = {}) {
-  if (runtime::is_cuda_error(error)) {
+inline void RuntimeDeviceCheck(::cudaError_t error, DebugInfo location = {}) {
+  if (error != ::cudaSuccess) {
     [[unlikely]];
-    panic(location, "CUDA error: ", runtime::get_cuda_error_string(error));
+    host::panic(location, "CUDA error: ", ::cudaGetErrorString(error));
   }
 }
 
 /// \brief Check the last CUDA error (calls `cudaGetLastError`).
 inline void RuntimeDeviceCheck(DebugInfo location = {}) {
   return RuntimeDeviceCheck(::cudaGetLastError(), location);
+}
+
+/// \brief Where `prefer_l1_carveout` settled: the carveout percentage and the kernel's blocks/SM there.
+struct L1Carveout {
+  int carveout_pct;
+  uint32_t blocks_per_sm;
+};
+
+/// \brief Prefer the largest L1 carveout that keeps `kernel`'s default occupancy on `device_id`
+/// (PDL secondaries inherit the primary's carveout). Per device, sticky for the process; panics
+/// when no carveout restores occupancy. ROCm has no such attribute and reports pct -1.
+template <typename T>
+inline auto prefer_l1_carveout(T&& kernel, int device_id, uint32_t block_threads, std::size_t dyn_smem_bytes = 0)
+    -> L1Carveout {
+  const auto blocks_per_sm = [&] {
+    int blocks = 0;
+    RuntimeDeviceCheck(::cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, block_threads, dyn_smem_bytes));
+    return static_cast<uint32_t>(blocks);
+  };
+#ifdef USE_ROCM
+  (void)device_id;
+  return {-1, blocks_per_sm()};
+#else
+  // The attribute and the occupancy query both act on the current device.
+  tvm::ffi::CUDADeviceGuard guard(device_id);
+  const auto set_carveout = [&](int pct) {
+    RuntimeDeviceCheck(::cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, pct));
+  };
+  set_carveout(cudaSharedmemCarveoutDefault);
+  const uint32_t occupancy = blocks_per_sm();
+  RuntimeCheck(occupancy > 0, "kernel does not fit on an SM");
+  for (int pct = cudaSharedmemCarveoutMaxL1;; ++pct) {
+    set_carveout(pct);
+    if (const uint32_t now = blocks_per_sm(); now >= occupancy) return {pct, now};
+    RuntimeCheck(pct < cudaSharedmemCarveoutMaxShared, "no carveout restores occupancy ", occupancy);
+  }
+#endif
+}
+
+/// \brief `prefer_l1_carveout` memoized per (kernel, device): the attribute is sticky, so a hit returns the
+/// settled value without touching the device. Load-time configure() and the launch builder share the memo.
+/// Callers must keep the block size and dynamic shared memory fixed for each (kernel, device), and
+/// must not change the kernel's carveout attribute after configuration.
+template <typename T>
+inline auto ensure_prefer_l1(T kernel, int device_id, uint32_t block_threads, std::size_t dyn_smem_bytes = 0)
+    -> L1Carveout {
+  static std::mutex mutex;
+  static std::map<std::pair<const void*, int>, L1Carveout> settled;
+  const std::lock_guard<std::mutex> lock(mutex);
+  const auto key = std::make_pair(reinterpret_cast<const void*>(kernel), device_id);
+  if (const auto it = settled.find(key); it != settled.end()) return it->second;
+  return settled.emplace(key, prefer_l1_carveout(kernel, device_id, block_threads, dyn_smem_bytes)).first->second;
 }
 
 /**
@@ -410,6 +423,8 @@ inline void RuntimeDeviceCheck(DebugInfo location = {}) {
  *       .enable_pdl(true)(my_kernel, arg0, arg1);
  *   host::LaunchKernel(grid, block, stream)
  *       .config({.use_pdl = true, .cluster_dim = cluster_dim})(my_kernel, arg0);
+ *   host::LaunchKernel(grid, block, device)
+ *       .config({.use_pdl = true, .prefer_l1 = true})(my_kernel, arg0);
  * \endcode
  *
  * The constructor resolves the CUDA stream from a `DLDevice` (via `TVMFFIEnvGetStream`)
@@ -420,7 +435,7 @@ struct LaunchKernel {
   struct KernelConfig {
     bool use_pdl = false;
     std::optional<dim3> cluster_dim = std::nullopt;
-    bool cooperative = false;
+    bool prefer_l1 = false;  // `ensure_prefer_l1` on the launch device before the first launch
   };
 
  public:
@@ -431,7 +446,8 @@ struct LaunchKernel {
       std::size_t dynamic_shared_mem_bytes = 0,
       DebugInfo location = {}) noexcept
       : m_config(s_make_config(grid_dim, block_dim, resolve_device(device), dynamic_shared_mem_bytes)),
-        m_location(location) {}
+        m_location(location),
+        m_device_id(device.device_id) {}
 
   explicit LaunchKernel(
       dim3 grid_dim,
@@ -439,7 +455,9 @@ struct LaunchKernel {
       cudaStream_t stream,
       std::size_t dynamic_shared_mem_bytes = 0,
       DebugInfo location = {}) noexcept
-      : m_config(s_make_config(grid_dim, block_dim, stream, dynamic_shared_mem_bytes)), m_location(location) {}
+      : m_config(s_make_config(grid_dim, block_dim, stream, dynamic_shared_mem_bytes)),
+        m_location(location),
+        m_device_id(-1) {}
 
   LaunchKernel(const LaunchKernel&) = delete;
   LaunchKernel& operator=(const LaunchKernel&) = delete;
@@ -475,23 +493,8 @@ struct LaunchKernel {
     return *this;
   }
 
-  /**
-   * \brief Launch as a cooperative grid: every CTA is co-resident, or the launch fails.
-   *
-   * For kernels whose CTAs wait on each other (grid-wide barriers, cross-CTA exchanges): without it a grid larger
-   * than what fits on the device at once hangs instead of returning an error.
-   */
-  auto enable_cooperative(bool enabled = true) -> LaunchKernel& {
-#ifdef USE_ROCM
-    RuntimeCheck(!enabled, "LaunchKernel: cooperative launch is not supported on ROCm");
-#else
-    if (enabled) {
-      auto& attr = m_attrs[m_config.numAttrs++];
-      attr.id = cudaLaunchAttributeCooperative;
-      attr.val.cooperative = 1;
-      m_config.attrs = m_attrs;
-    }
-#endif
+  auto prefer_l1(bool enabled = true) -> LaunchKernel& {
+    m_prefer_l1 = enabled;
     return *this;
   }
 
@@ -506,12 +509,13 @@ struct LaunchKernel {
   auto config(const KernelConfig& config) -> LaunchKernel& {
     if (config.use_pdl) this->enable_pdl(true);
     if (config.cluster_dim) this->enable_cluster(*config.cluster_dim);
-    if (config.cooperative) this->enable_cooperative(true);
+    if (config.prefer_l1) this->prefer_l1(true);
     return *this;
   }
 
   template <typename T, typename... Args>
   auto operator()(T&& kernel, Args&&... args) const -> void {
+    if (m_prefer_l1) apply_prefer_l1(kernel);
 #ifdef USE_ROCM
     hipLaunchKernelGGL(
         std::forward<T>(kernel),
@@ -546,15 +550,28 @@ struct LaunchKernel {
     return config;
   }
 
+  // Memo hit after load-time configure(); stream-constructed launches use the current device.
+  template <typename T>
+  void apply_prefer_l1(T&& kernel) const {
+    int device_id = m_device_id;
+    if (device_id < 0) RuntimeDeviceCheck(::cudaGetDevice(&device_id));
+    const dim3 block = m_config.blockDim;
+    ensure_prefer_l1(+kernel, device_id, block.x * block.y * block.z, m_config.dynamicSmemBytes);
+  }
+
   cudaLaunchConfig_t m_config;
   const DebugInfo m_location;
-  cudaLaunchAttribute m_attrs[3];  // one slot per attribute kind: PDL, cluster, cooperative
+  cudaLaunchAttribute m_attrs[2];
+  int m_device_id;
+  bool m_prefer_l1 = false;
 };
 
-#define CHECK_CUDA(COND)                                                                    \
-  if (const auto _err = (COND); !::sglang::host::runtime::is_cuda_error(_err)) [[likely]] { \
-  } else                                                                                    \
-    SGL_PANIC << "CUDA error: " << ::sglang::host::runtime::get_cuda_error_string(_err) << ". "
+// The empty-true-branch if/else form keeps a trailing `else` in user code
+// bound to the user's `if`, not to the macro's.
+#define CHECK_CUDA(COND)                                              \
+  if (const auto error = (COND); error == ::cudaSuccess) [[likely]] { \
+  } else                                                              \
+    host::Error() << "CUDA error: " << ::cudaGetErrorString(error) << ". "
 
 }  // namespace host
 

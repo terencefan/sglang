@@ -49,6 +49,8 @@ def _get_cuda_arch(device_index: int) -> str:
 class SparseLinearAttentionBackend(AttentionBackend):
     """Sparse Linear Attention Backend for efficient attention computation."""
 
+    accept_output_buffer: bool = True
+
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
         return [64, 128]
@@ -60,6 +62,10 @@ class SparseLinearAttentionBackend(AttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["SparseLinearAttentionImpl"]:
         return SparseLinearAttentionImpl
+
+    @staticmethod
+    def get_metadata_cls() -> type["SparseLinearAttentionMetadata"]:
+        return SparseLinearAttentionMetadata
 
     @staticmethod
     def get_builder_cls() -> type["SparseLinearAttentionMetadataBuilder"]:
@@ -80,6 +86,12 @@ class SparseLinearAttentionMetadata(AttentionMetadata):
 class SparseLinearAttentionMetadataBuilder(AttentionMetadataBuilder):
     """Builder for SparseLinearAttentionMetadata."""
 
+    def __init__(self) -> None:
+        pass
+
+    def prepare(self) -> None:
+        pass
+
     def build(
         self,
         current_timestep: int,
@@ -90,24 +102,6 @@ class SparseLinearAttentionMetadataBuilder(AttentionMetadataBuilder):
             current_timestep=current_timestep,
             topk_ratio=topk_ratio,
         )
-
-
-def _initialize_linear_attention(model, head_size: int, feature_map: str) -> None:
-    model.proj_l = nn.Linear(head_size, head_size, dtype=torch.float32)
-    model.feature_map_q: Callable[[torch.Tensor], torch.Tensor]
-    model.feature_map_k: Callable[[torch.Tensor], torch.Tensor]
-    if feature_map == "elu":
-        model.feature_map_q = lambda x: F.elu(x) + 1
-        model.feature_map_k = lambda x: F.elu(x) + 1
-    elif feature_map == "relu":
-        model.feature_map_q = F.relu
-        model.feature_map_k = F.relu
-    elif feature_map == "softmax":
-        model.feature_map_q = lambda x: F.softmax(x, dim=-1)
-        model.feature_map_k = lambda x: F.softmax(x, dim=-1)
-    else:
-        raise ValueError(f"Unknown feature map: {feature_map}")
-    model._init_weights()
 
 
 class SparseLinearAttentionImpl(AttentionImpl, nn.Module):
@@ -137,7 +131,26 @@ class SparseLinearAttentionImpl(AttentionImpl, nn.Module):
         self.BLKK = BLKK
         self.dtype = torch.bfloat16 if use_bf16 else torch.float16
 
-        _initialize_linear_attention(self, head_size, feature_map)
+        # Learnable linear projection for combining sparse + linear attention
+        self.proj_l = nn.Linear(head_size, head_size, dtype=torch.float32)
+
+        # Feature map for linear attention
+        # Type annotation for callables
+        self.feature_map_q: Callable[[torch.Tensor], torch.Tensor]
+        self.feature_map_k: Callable[[torch.Tensor], torch.Tensor]
+        if feature_map == "elu":
+            self.feature_map_q = lambda x: F.elu(x) + 1
+            self.feature_map_k = lambda x: F.elu(x) + 1
+        elif feature_map == "relu":
+            self.feature_map_q = F.relu
+            self.feature_map_k = F.relu
+        elif feature_map == "softmax":
+            self.feature_map_q = lambda x: F.softmax(x, dim=-1)
+            self.feature_map_k = lambda x: F.softmax(x, dim=-1)
+        else:
+            raise ValueError(f"Unknown feature map: {feature_map}")
+
+        self._init_weights()
 
     def _init_weights(self) -> None:
         """Initialize projection weights to zero for residual-like behavior."""
@@ -160,12 +173,12 @@ class SparseLinearAttentionImpl(AttentionImpl, nn.Module):
         """Forward pass for sparse linear attention.
 
         Args:
-            query: query tensor of shape (B, L, H, D)
-            key: key tensor of shape (B, L, H, D)
-            value: value tensor of shape (B, L, H, D)
+            query: query tensor of shape (B, H, L, D)
+            key: key tensor of shape (B, H, L, D)
+            value: value tensor of shape (B, H, L, D)
             attn_metadata: attention metadata containing configuration
         Returns:
-            output tensor of shape (B, L, H, D)
+            output tensor of shape (B, H, L, D)
         """
         dtype = query.dtype
 
@@ -240,7 +253,9 @@ class _attention(torch.autograd.Function):
             BLOCK_M,
             BLOCK_N,
             num_warps=4 if q.shape[-1] == 64 else 8,
-            num_stages=3,
+            # MetaX devices expose a 64 KiB per-block shared-memory limit.
+            # Three pipeline stages require 114688 bytes for this kernel.
+            num_stages=1,
         )
 
         ctx.save_for_backward(q, k, v, k_block_id, lut, lse, o_s)
@@ -272,6 +287,8 @@ except ImportError:
 class SageSparseLinearAttentionBackend(AttentionBackend):
     """Quantized Sparse-Linear Attention backend using SageAttention kernels."""
 
+    accept_output_buffer: bool = True
+
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
         return [64, 128]
@@ -283,6 +300,10 @@ class SageSparseLinearAttentionBackend(AttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["SageSparseLinearAttentionImpl"]:
         return SageSparseLinearAttentionImpl
+
+    @staticmethod
+    def get_metadata_cls() -> type["SageSparseLinearAttentionMetadata"]:
+        return SageSparseLinearAttentionMetadata
 
     @staticmethod
     def get_builder_cls() -> type["SageSparseLinearAttentionMetadataBuilder"]:
@@ -302,6 +323,12 @@ class SageSparseLinearAttentionMetadata(AttentionMetadata):
 
 class SageSparseLinearAttentionMetadataBuilder(AttentionMetadataBuilder):
     """Builder for SageSparseLinearAttentionMetadata."""
+
+    def __init__(self) -> None:
+        pass
+
+    def prepare(self) -> None:
+        pass
 
     def build(
         self,
@@ -344,12 +371,42 @@ class SageSparseLinearAttentionImpl(AttentionImpl, nn.Module):
         self.topk_ratio = topk_ratio
         self.dtype = torch.bfloat16 if use_bf16 else torch.float16
 
-        _initialize_linear_attention(self, head_size, feature_map)
+        # Learnable linear projection for combining sparse + linear attention
+        self.proj_l = nn.Linear(head_size, head_size, dtype=torch.float32)
 
-    _init_weights = SparseLinearAttentionImpl._init_weights
-    _calc_linear_attention_with_torch = (
-        SparseLinearAttentionImpl._calc_linear_attention_with_torch
-    )
+        # Feature map for linear attention
+        # Type annotation for callables
+        self.feature_map_q: Callable[[torch.Tensor], torch.Tensor]
+        self.feature_map_k: Callable[[torch.Tensor], torch.Tensor]
+        if feature_map == "elu":
+            self.feature_map_q = lambda x: F.elu(x) + 1
+            self.feature_map_k = lambda x: F.elu(x) + 1
+        elif feature_map == "relu":
+            self.feature_map_q = F.relu
+            self.feature_map_k = F.relu
+        elif feature_map == "softmax":
+            self.feature_map_q = lambda x: F.softmax(x, dim=-1)
+            self.feature_map_k = lambda x: F.softmax(x, dim=-1)
+        else:
+            raise ValueError(f"Unknown feature map: {feature_map}")
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        """Initialize projection weights to zero for residual-like behavior."""
+        with torch.no_grad():
+            nn.init.zeros_(self.proj_l.weight)
+            nn.init.zeros_(self.proj_l.bias)  # type: ignore[arg-type]
+
+    def _calc_linear_attention_with_torch(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ):
+        kv = torch.matmul(k.transpose(-1, -2), v)
+        k_sum = torch.sum(k, dim=-2, keepdim=True)
+        return torch.matmul(q, kv) / (1e-5 + torch.matmul(q, k_sum.transpose(-1, -2)))
 
     def forward(
         self,
@@ -383,6 +440,9 @@ class SageSparseLinearAttentionImpl(AttentionImpl, nn.Module):
         else:
             BLKQ = 128
             BLKK = 64
+        # MetaX sparse kernels only support 64x64 tiles.
+        BLKQ = 64
+        BLKK = 64
         # Compute block-sparse attention pattern
         sparse_map, lut, real_topk = get_block_map(
             q, k, topk_ratio=self.topk_ratio, BLKQ=BLKQ, BLKK=BLKK

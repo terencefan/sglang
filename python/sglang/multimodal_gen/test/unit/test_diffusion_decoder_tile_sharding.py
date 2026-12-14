@@ -12,7 +12,8 @@ The distributed cases run over gloo on CPU, so they need no GPU.
 """
 
 import math
-import tempfile
+import os
+import socket
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -298,6 +299,12 @@ class TestTileShard(unittest.TestCase):
                 self.assertEqual(model._tile_shard(), (0, 1, None))
 
 
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 def _check_gather(group, rank, world_size, dtype, tile_shapes):
     """Every rank must rebuild the same tile list, whatever it held itself."""
     tiles = [
@@ -333,10 +340,10 @@ def _check_sharded_decode(group, rank, world_size, dtype, latent_shape, steps):
         assert torch.equal(got, serial_noise[index])
 
 
-def _distributed_worker(rank, world_size, init_method):
-    dist.init_process_group(
-        "gloo", init_method=init_method, rank=rank, world_size=world_size
-    )
+def _distributed_worker(rank, world_size, port):
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
     try:
         # A group narrower than the world, so an even split gets covered too.
         pair = dist.new_group([0, 1])
@@ -376,15 +383,12 @@ class TestShardedDecode(unittest.TestCase):
     """The real gather, over a real process group."""
 
     def test_three_ranks_agree_with_the_serial_decode(self):
-        # Rendezvous through a file, not a TCP port: a port probed free here
-        # can be taken by a concurrent job before rank 0 listens on it.
-        with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(
-                _distributed_worker,
-                args=(3, f"file://{tmp}/store"),
-                nprocs=3,
-                join=True,
-            )
+        mp.spawn(
+            _distributed_worker,
+            args=(3, _free_port()),
+            nprocs=3,
+            join=True,
+        )
 
 
 class TestTileIntervals(unittest.TestCase):
@@ -401,6 +405,17 @@ class TestTileIntervals(unittest.TestCase):
 
     def test_an_axis_shorter_than_one_tile_stays_whole(self):
         self.assertEqual(_tile_intervals(5, 12, 8, 4), [(0, 5)])
+
+    def test_a_round_robin_split_covers_every_tile_exactly_once(self):
+        # How `tiled_decode` assigns tiles: rank r takes r, r+W, r+2W, ...
+        for total in (1, 7, 14, 15):
+            for world_size in (1, 2, 3, 4):
+                assigned = [
+                    i
+                    for rank in range(world_size)
+                    for i in range(rank, total, world_size)
+                ]
+                self.assertEqual(sorted(assigned), list(range(total)))
 
 
 if __name__ == "__main__":

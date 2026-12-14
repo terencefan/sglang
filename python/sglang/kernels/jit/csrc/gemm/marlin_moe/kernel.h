@@ -34,10 +34,7 @@ template <
                                          // with a separate quantization scale
     const bool is_zp_float,              // is zero point of float16 type?
     const bool kIsEP,                    // expert parallelism
-    const bool kHasBias,                 // has per-expert bias
-    const bool kExpertIdsAreSorted,      // sorted block expert IDs
-    const bool kZeroInactiveOutput,      // zero rows in inactive routing blocks
-    const bool kHasInactivePrefixCount   // producer-published padded-token/prefix pair
+    const bool kHasBias                  // has per-expert bias
     >
 __global__ void Marlin(MARLIN_KERNEL_PARAMS);
 
