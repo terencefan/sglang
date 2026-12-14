@@ -475,6 +475,24 @@ def _score_chunks(
     request: RequestScores,
 ) -> Iterator[ChunkScores]:
     lc, j = request.lc, request.columns
+    if (
+        os.environ.get("ELASTIC_PREFILL_INDEXER_FUSED") == "1"
+        and q.is_cuda
+        and q.dtype == torch.bfloat16
+        and index_k.dtype == torch.bfloat16
+        and q.ndim == 3
+        and q.shape[1] in (16, 32, 64)
+        and q.shape[2] == 128
+    ):
+        from sglang.srt.c550 import indexer_fused as _idxfuse
+        # 2D [rows, lc] fp32 output only (no 3D [rows, H, lc] HBM allocation!).
+        rows_per_chunk = max(1, (512 << 20) // max(1, lc * 4))
+        for start in range(0, request.tok.numel(), rows_per_chunk):
+            rows = slice(start, start + rows_per_chunk)
+            tok_c, lens_c = request.tok[rows], request.lens[rows]
+            s = _idxfuse.fused_indexer_scores(q[tok_c], index_k, weights[tok_c], lens_c)
+            yield ChunkScores(rows=rows, tok=tok_c, lens=lens_c, scores=s)
+        return
     # Chunk rows so the [rows, heads, lc] bf16 scores stay under the budget.
     rows_per_chunk = max(1, _TORCH_SCORE_BUDGET_BYTES // (q.shape[1] * lc * 2))
     for start in range(0, request.tok.numel(), rows_per_chunk):

@@ -112,13 +112,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.pools = self.pool_group.entry_map
         self.num_layers = self.pool_group.num_layers
 
+        rank_replicated = self.pool_group.rank_replicated
+        shared_cp = rank_replicated and params.attn_cp_size > 1
         tp_rank = 0
         tp_size = get_parallel().tp_size
-        tp_group = params.attn_tp_cache_group or params.tp_cache_group
+        tp_group = (params.tp_cache_group if shared_cp else
+                    (params.attn_tp_cache_group or params.tp_cache_group))
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             tp_rank = torch.distributed.get_rank(group=tp_group)
             tp_size = torch.distributed.get_world_size(group=tp_group)
-        rank_replicated = self.pool_group.rank_replicated
+        self._elastic_shared_lookup = shared_cp
+        if shared_cp:
+            from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+            if (params.attn_cp_size != 8 or tp_size != 8 or is_dp_attention_enabled()
+                    or not torch.distributed.is_initialized() or tp_group is None
+                    or tp_rank != get_parallel().tp_rank):
+                raise RuntimeError("CP lookup requires replicated TP8 CP8 DP1")
         self.offload_owner = not rank_replicated or tp_rank == 0
         extra_config, *_ = HybridCacheController.parse_storage_backend_extra_config(
             get_memory().hicache_storage_backend_extra_config
@@ -128,8 +137,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tp_size=tp_size,
             pp_rank=params.pp_rank,
             pp_size=params.pp_size,
-            attn_cp_rank=params.attn_cp_rank,
-            attn_cp_size=params.attn_cp_size,
+            attn_cp_rank=(0 if shared_cp else params.attn_cp_rank),
+            attn_cp_size=(1 if shared_cp else params.attn_cp_size),
             is_mla_model=rank_replicated,
             enable_storage_metrics=False,
             is_page_first_layout=False,
@@ -149,7 +158,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         storage_suffix = _storage_suffix(
             rank_replicated=rank_replicated,
             tp_rank=tp_rank,
-            attn_cp_rank=params.attn_cp_rank,
+            attn_cp_rank=(0 if shared_cp else params.attn_cp_rank),
             pp_rank=params.pp_rank,
         )
         self.storage.mla_suffix = storage_suffix
@@ -169,9 +178,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.tp_group = tp_group
         self.broadcast_loads = {}
         self.broadcast_events = []
-        if server_args.enable_linker_mla_dedup and rank_replicated and tp_size > 1:
+        if shared_cp or (server_args.enable_linker_mla_dedup and rank_replicated and tp_size > 1):
             self.mla_broadcaster = LinkerMLADedupBroadcaster.build(
-                self.pool_group, params.tp_cache_group, params.attn_tp_cache_group
+                self.pool_group, params.tp_cache_group, (None if shared_cp else params.attn_tp_cache_group)
             )
             logger.info(
                 "MLA linker rank-0 loading enabled: tp_rank=%d/%d", tp_rank, tp_size
@@ -207,6 +216,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+        from .elastic_linker_observe import start_observer
+        start_observer(self)
 
     def register_buffers(self) -> None:
         seen = set()
@@ -225,6 +236,24 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     )
 
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+        if not self._elastic_shared_lookup:
+            return self._lookup_local(rid, transfers)
+
+        dist = torch.distributed
+        payload = [[]]
+        if self.offload_owner:
+            try:
+                payload[0] = self._lookup_local(rid, transfers)
+            except Exception:
+                logger.exception("CP lookup failed, treating as miss: rid=%s", rid)
+        # All ranks participate even on empty input or a failed storage RPC.
+        # TP group rank zero need not be global rank zero.
+        dist.broadcast_object_list(
+            payload, src=dist.get_global_rank(self.tp_group, 0), group=self.tp_group
+        )
+        return payload[0]
+
+    def _lookup_local(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
         expanded = self.pool_group.resolve_transfers(transfers)
         if not expanded:
             return []
@@ -508,3 +537,4 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()
+

@@ -3956,6 +3956,8 @@ class Scheduler(
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
+        from sglang.srt.mem_cache.unified_cache import elastic_safe_load
+        elastic_safe_load.preload_batch(self.tree_cache, self.waiting_queue)
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):

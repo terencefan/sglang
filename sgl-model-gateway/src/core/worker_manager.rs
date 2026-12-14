@@ -441,6 +441,10 @@ impl Drop for LoadMonitor {
 }
 
 
+const PREFILL_TOKEN_WEIGHT: i64 = 1024;
+const PREFILL_WAITING_CAP: i64 = PREFILL_TOKEN_WEIGHT - 1;
+const PREFILL_BOOTSTRAP_PENALTY: i64 = 64 * PREFILL_TOKEN_WEIGHT;
+
 fn queue_pressure(report: &Value, role: Option<&str>) -> Option<isize> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
     let rows = report.get("loads")?.as_array()?;
@@ -452,10 +456,20 @@ fn queue_pressure(report: &Value, role: Option<&str>) -> Option<isize> {
         let waiting = row.get("num_waiting_reqs")?.as_i64()?;
         let tokens = row.get("num_waiting_uncached_tokens")?.as_i64()?;
         let running = row.get("num_running_reqs")?.as_i64()?;
-        if waiting < 0 || tokens < 0 || running < 0 { return None; }
+        let bootstrap_reqs = row
+            .get("disaggregation")
+            .and_then(|d| d.get("prefill_bootstrap_queue_reqs"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if waiting < 0 || tokens < 0 || running < 0 || bootstrap_reqs < 0 { return None; }
         let pressure = if role == Some("prefill") {
             // Cache affinity and cache-hit rate never enter this decision.
-            tokens.checked_mul(1024)?.checked_add(waiting.min(1023))?
+            // Include prefill_bootstrap_queue_reqs so a wedged Prefill never looks idle (0).
+            let bootstrap_penalty = bootstrap_reqs.checked_mul(PREFILL_BOOTSTRAP_PENALTY)?;
+            let total_waiting = waiting.checked_add(bootstrap_reqs)?;
+            tokens.checked_mul(PREFILL_TOKEN_WEIGHT)?
+                .checked_add(total_waiting.min(PREFILL_WAITING_CAP))?
+                .checked_add(bootstrap_penalty)?
         } else {
             running.checked_add(waiting)?
         };
@@ -479,6 +493,16 @@ mod queue_pressure_tests {
         assert!(queue_pressure(&a, Some("prefill")) < queue_pressure(&b, Some("prefill")));
         a["loads"][0]["cache_hit_rate"] = json!(1.0);
         assert_eq!(queue_pressure(&a, Some("prefill")), Some(102401));
+    }
+    #[test]
+    fn prefill_bootstrap_queue_contributes_to_pressure() {
+        let idle = report(0, 0, 0);
+        let mut wedged = report(0, 0, 0);
+        wedged["loads"][0]["disaggregation"] = json!({"prefill_bootstrap_queue_reqs": 5});
+        assert_eq!(queue_pressure(&idle, Some("prefill")), Some(0));
+        assert!(queue_pressure(&wedged, Some("prefill")).unwrap() > queue_pressure(&idle, Some("prefill")).unwrap());
+        wedged["loads"][0]["disaggregation"] = json!({"prefill_bootstrap_queue_reqs": -1});
+        assert_eq!(queue_pressure(&wedged, Some("prefill")), None);
     }
     #[test]
     fn stale_and_incomplete_snapshots_are_unavailable() {

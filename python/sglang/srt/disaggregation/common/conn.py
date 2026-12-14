@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import dataclasses
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -1231,6 +1232,9 @@ class CommonKVManager(BaseKVManager):
         logger.error(
             f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
         )
+        raise RuntimeError(
+            f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
+        )
 
     def _connect(self, endpoint: str, is_ipv6: bool = False):
         with self._socket_lock:
@@ -2380,6 +2384,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             self._loop.run_forever()
         except Exception as e:
             logger.error(f"Server error: {str(e)}", exc_info=True)
+            os._exit(1)
         finally:
             # Cleanup
             self._loop.run_until_complete(self._runner.cleanup())

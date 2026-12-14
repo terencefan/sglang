@@ -860,12 +860,26 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> PoolTransferResult:
-        if self.mem_pool_host.kv_buffer is None:
-            # Logical anchor: no physical KV object exists in Mooncake, so the
-            # usable prefix is determined entirely by required sidecar objects.
-            kv_pages = len(keys)
-        else:
-            kv_pages = self.batch_exists(keys, extra_info)
+        query = []
+        if self.mem_pool_host.kv_buffer is not None:
+            query, kv_width = self._elastic_kv_query(keys)
+        kv_end = len(query)
+        spans = []
+        for transfer in pool_transfers or []:
+            if not keys:
+                break
+            components, width = self._get_hybrid_page_component_keys(keys, transfer)
+            start = len(query)
+            query.extend(self._tag_keys(components))
+            spans.append((transfer, start, len(query), width))
+
+        results = self._batch_exist(query, extra_info) if query else []
+        if len(results) != len(query):
+            raise RuntimeError("Incomplete Mooncake existence response")
+        kv_pages = len(keys)
+        if kv_end:
+            first_missing = next((i for i in range(kv_end) if results[i] != 1), kv_end)
+            kv_pages = first_missing // kv_width
 
         hit_count: dict = {PoolName.KV: kv_pages} if kv_pages else {}
         # Start from every KV prefix and let each pool remove the stop points it
@@ -874,14 +888,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # caller has to intersect these sets across ranks.
         restorable = list(range(1, kv_pages + 1))
 
-        for transfer in pool_transfers or []:
+        for transfer, start, end, key_multiplier in spans:
             if not restorable:
                 break
-            component_keys, key_multiplier = self._get_hybrid_page_component_keys(
-                keys, transfer
-            )
-            component_keys = self._tag_keys(component_keys)
-            ex = self._batch_exist(component_keys, extra_info)
+            ex = results[start:end]
             if key_multiplier > 0:
                 page_exists = [
                     all(
@@ -904,14 +914,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 # A stop point works when the window ending there is complete,
                 # so scan every one instead of stopping at the longest.
                 trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.append(prefix_len)
-                        if boundary == 0:
-                            boundary = prefix_len
+                # A missing page invalidates stops until it leaves the window.
+                last_missing = 0
+                for stop, present in enumerate(page_exists, 1):
+                    if not present:
+                        last_missing = stop
+                    elif not last_missing or stop - last_missing >= trailing:
+                        pool_restorable.append(stop)
+                        boundary = stop
+                pool_restorable.reverse()
+
             else:
                 raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
             if boundary:
@@ -1299,10 +1311,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         exist_result = self._batch_exist([key])
         return exist_result[0] == 1
 
-    def batch_exists(
-        self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
-    ) -> int:
-        # Apply config prefix if available.
+    def _elastic_kv_query(self, keys):
         keys = self._tag_keys(keys)
 
         if self.is_mla_backend:
@@ -1322,6 +1331,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     query_keys.append(f"{key}_{self.mha_suffix}_v")
                 key_multiplier = 2
 
+        return query_keys, key_multiplier
+
+    def batch_exists(
+        self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> int:
+        # Apply config prefix if available.
+        query_keys, key_multiplier = self._elastic_kv_query(keys)
         exist_result = self._batch_exist(query_keys, extra_info)
         for i in range(len(query_keys)):
             if exist_result[i] != 1:
@@ -1343,27 +1359,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         buffer_sizes: List[Any],
         group_ids: Optional[List[str]] = None,
     ) -> List[int]:
-        config = None
-        if self._can_use_group_semantics() and group_ids is not None:
-            if len(group_ids) != len(key_strs):
-                raise ValueError(
-                    "Mooncake group_ids length must match key_strs length: "
-                    f"{len(group_ids)} != {len(key_strs)}"
-                )
-            config = self._replicate_config_cls()
-            config.group_ids = group_ids
-
-        if self._uses_multi_buffer(buffer_ptrs):
-            config = config or self._replicate_config_cls()
-            return self.store.batch_put_from_multi_buffers(
-                key_strs, buffer_ptrs, buffer_sizes, config
-            )
-        elif config is not None:
-            return self.store.batch_put_from(
-                key_strs, buffer_ptrs, buffer_sizes, config
-            )
-        else:
-            return self.store.batch_put_from(key_strs, buffer_ptrs, buffer_sizes)
+        from .elastic_replication import put_buffers
+        return put_buffers(self.store, self._replicate_config_cls, key_strs, buffer_ptrs, buffer_sizes,
+                           group_ids if self._can_use_group_semantics() else None,
+                           multi_buffer=self._uses_multi_buffer(buffer_ptrs))
 
     def _get_batch_zero_copy_impl(
         self, key_strs: List[str], buffer_ptrs: List[Any], buffer_sizes: List[Any]

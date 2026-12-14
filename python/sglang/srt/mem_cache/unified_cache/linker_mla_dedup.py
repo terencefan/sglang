@@ -79,7 +79,11 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
             indices, _ = prepared[name]
             if indices.is_cuda:
                 indices.record_stream(device_module.current_stream())
+            # Match DevicePoolEntry.get_prepared_layer_range_meta order.
+            buffer_indices = (layer,) if isinstance(layer, int) else layer
             for buffers in self.buffers[name]:
-                self._bcast_layer(
-                    buffers, self.kv_staging, indices, buffers[layer].shape[1], layer
-                )
+                for buffer_index in buffer_indices:
+                    self._bcast_layer(
+                        buffers, self.kv_staging, indices,
+                        buffers[buffer_index].shape[1], buffer_index,
+                    )

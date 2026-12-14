@@ -867,6 +867,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             cow_mamba=self.tree_cache.supports_mamba(),
             include_req=True,
         )
+        if (
+            "metax" in torch.__version__
+            and not self.scheduler.enable_decode_hicache
+            and getattr(self.tree_cache, "linker", None) is not None
+        ):
+            if os.environ.get("SGLANG_METAX_PD_DIRECT_LINKER_RESTORE") == "1":
+                from sglang.srt.disaggregation.maca_pd_linker_restore import (
+                    restore_before_decode_admission,
+                )
+                result = restore_before_decode_admission(
+                    self.tree_cache, req, result, match_prefix_for_req
+                )
+            else:
+                self.tree_cache.check_hicache_events()
         # Keep aggregated scheduling semantics while preserving the SWA lock
         # boundary needed for the matching dec_lock_ref; the full receipt
         # travels on the req so every later release mirrors this acquire.

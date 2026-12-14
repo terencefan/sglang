@@ -784,25 +784,13 @@ class DeepSeekV4IndexerPool(KVCache):
     def get_index_k_dequant(
         self, layer_id: int, slots: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        """Dequantized bf16 [n, index_head_dim] index K; `slots` None reads the pool."""
         from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
-
+        from sglang.srt.mem_cache.maca_indexer_dequant import dequant
         assert self.use_fp4_indexer, "dequant readback only applies to the fp4 layout"
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
         if slots is None:
             slots = torch.arange(self.size, device=buf.device)
-        slots = slots.to(torch.int64)
-        # Page layout: see get_index_k_fp4.
-        p = self.page_size
-        page, off = slots // p, slots % p
-        u = self._payload_view(buf, 64)[page, off].view(torch.uint8)  # [n, 64]
-        codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)  # [n, 64, 2]
-        vals = DSV4_DEQUANT_FP4_TABLE.to(buf.device)[codes.long()].flatten(
-            1
-        )  # [n, 128]
-        exps = self._scale_view(buf, 64)[page, off].to(torch.int32) & 0xFF  # [n, 4]
-        scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
-        return (vals * scales).to(torch.bfloat16)
+        return dequant(buf, slots, self.page_size, DSV4_DEQUANT_FP4_TABLE)
 
 
 class _CompressedPoolConfig(NamedTuple):

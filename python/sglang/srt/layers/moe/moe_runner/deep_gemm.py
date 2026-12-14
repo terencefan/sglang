@@ -864,9 +864,13 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         if self.config.activation == "situ":
             beta = self.config.gemm1_alpha
             limit = self.config.gemm1_clamp_limit
-            gate, up = gateup_output.float().chunk(2, dim=-1)
-            gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
-            down_input = (gate * (limit * torch.tanh(up / limit))).to(torch.bfloat16)
+            if os.environ.get("ELASTIC_PREFILL_MOE_FUSED_SITU") == "1" and gateup_output.dtype == torch.bfloat16 and gateup_output.is_contiguous():
+                from sglang.srt.c550 import moe_fused_situ as _fsitu
+                down_input = _fsitu.fused_situ(gateup_output, beta, limit)
+            else:
+                gate, up = gateup_output.float().chunk(2, dim=-1)
+                gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+                down_input = (gate * (limit * torch.tanh(up / limit))).to(torch.bfloat16)
         else:
             down_input = gateup_output.new_empty((all_tokens, N // 2))
             if self.swiglu_limit is None:
@@ -1481,7 +1485,7 @@ def pre_permute_standard_to_deep_gemm(
                              hidden_states_shape=hidden_states_shape,
                              hidden_states_dtype=hidden_states_dtype,
                              hidden_states_device=hidden_states_device,
-                             src2dst=inverse, all_tokens=packed.shape[0], metax_tiles=tiles)
+                             src2dst=inverse, all_tokens=topk_ids.numel(), metax_tiles=tiles)
         return DeepGemmRunnerInput(hidden_states=packed, hidden_states_scale=None,
                                    use_masked_gemm=False, m_indices=tiles)
     num_assignments = topk_ids.numel()

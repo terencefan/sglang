@@ -338,6 +338,7 @@ class SchedulerMetricsReporter:
         if (
             get_observability().enable_forward_pass_metrics
             and get_parallel().attn_tp_rank == 0
+            and get_parallel().attn_cp_rank == 0
             and get_parallel().pp_rank == get_parallel().pp_size - 1
         ):
             from sglang.srt.observability.forward_pass_metrics import (

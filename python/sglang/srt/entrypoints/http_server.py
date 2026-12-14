@@ -696,6 +696,30 @@ async def ready() -> Response:
     return Response(status_code=status_code)
 
 
+def _recent_prefill_heartbeat(mode, starting, exiting, last_receive, now, budget):
+    if mode != 'prefill' or starting or exiting or not 0 < budget <= 120:
+        return False
+    return 0 <= now - last_receive <= budget
+
+_maca_prefill_health_task = None
+
+class _MacaDetachedHealthRequest:
+    def __init__(self, source):
+        from types import SimpleNamespace
+        self.state = SimpleNamespace(_maca_health_refresh=True)
+        self.url = source.url
+        self.headers = source.headers
+
+    async def is_disconnected(self):
+        return False
+
+async def _maca_refresh_prefill_health(request):
+    try:
+        await health_generate(_MacaDetachedHealthRequest(request))
+    except Exception:
+        logger.exception("Background prefill health refresh failed")
+
+
 @app.get("/health")
 @app.get("/health_generate")
 async def health_generate(request: Request) -> Response:
@@ -712,6 +736,24 @@ async def health_generate(request: Request) -> Response:
 
     if _global_state.tokenizer_manager.server_status == ServerStatus.Starting:
         return Response(status_code=503)
+
+    # A long prefill step must not make every probe wait for another step.
+    # Reuse only a bounded, recent scheduler/detokenizer IPC heartbeat.
+    if not getattr(request.state, '_maca_health_refresh', False) and _recent_prefill_heartbeat(
+        get_disagg().disaggregation_mode,
+        _global_state.tokenizer_manager.server_status == ServerStatus.Starting,
+        _global_state.tokenizer_manager.gracefully_exit,
+        _global_state.tokenizer_manager.last_receive_tstamp,
+        time.time(),
+        float(os.environ.get("ELASTIC_PREFILL_HEALTH_FRESH_SECONDS", "0")),
+    ):
+        _global_state.tokenizer_manager.server_status = ServerStatus.Up
+        # Keep one real health request in flight so the shortcut does not
+        # suppress backend progress checks until its freshness budget expires.
+        global _maca_prefill_health_task
+        if _maca_prefill_health_task is None or _maca_prefill_health_task.done():
+            _maca_prefill_health_task = asyncio.create_task(_maca_refresh_prefill_health(request))
+        return Response(status_code=200)
 
     # Let an external E2E driver establish a balanced DP batch before health traffic.
     if envs.SGLANG_DIAG_BYPASS_HEALTH_GENERATE.get() and request.url.path in (

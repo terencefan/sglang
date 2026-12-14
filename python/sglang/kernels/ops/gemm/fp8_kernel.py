@@ -799,6 +799,16 @@ def w8a8_block_fp8_matmul_triton(
         torch.Tensor: The result of matmul.
     """
 
+    _allow_ceil = os.environ.get("ELASTIC_PREFILL_FP8_BF16_CEIL") == "1"
+    if _allow_ceil or (os.environ.get("PD_ROLE") == "prefill" and os.environ.get("ELASTIC_PREFILL_DENSE") == "1"):
+        from sglang.srt.c550 import fp8_bf16_ceil as _bf16_ceil
+        _fast_out = _bf16_ceil.maybe_bf16_ceil_matmul(
+            A, B, As, Bs, block_size, output_dtype, allow_ceil=_allow_ceil)
+        if _fast_out is not None:
+            return _fast_out
+    from sglang.kernels.ops.gemm.c550_dense import project
+    dense=project(A,B,As,Bs,block_size,output_dtype)
+    if dense is not None: return dense
     M, N, K, C = prepare_block_fp8_matmul_inputs(A, B, As, Bs, block_size, output_dtype)
 
     block_n, block_k = block_size

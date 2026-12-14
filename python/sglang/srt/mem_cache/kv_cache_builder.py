@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import torch
 
 from sglang.srt.runtime_context import get_exec
 
@@ -330,7 +332,13 @@ def build_kv_cache(
                     "device-resident cache and is incompatible with "
                     "--enable-hierarchical-cache."
                 )
-            if getattr(model_config, "is_deepseek_v4_arch", False):
+            experimental_maca_native_radix = (
+                "metax" in torch.__version__
+                and os.environ.get("SGLANG_METAX_DSV4_DECODE_RADIX") == "1"
+                and isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+            )
+            if (getattr(model_config, "is_deepseek_v4_arch", False)
+                    and not experimental_maca_native_radix):
                 raise ValueError(
                     "--disaggregation-decode-enable-radix-cache does not support "
                     "DeepSeek-V4 (DSA) compressed KV (c4/c128/indexer) yet."

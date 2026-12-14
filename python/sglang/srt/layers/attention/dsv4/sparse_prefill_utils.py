@@ -96,9 +96,14 @@ class SparsePrefillWorkspace:
         assert num_tokens > 0
         current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
         current_dtype = self._buffer.dtype if self._buffer is not None else None
-        if num_tokens > current_capacity or dtype != current_dtype:
+        wanted = max(num_tokens, int(os.environ.get("ELASTIC_PREFILL_WORKSPACE_TOKENS", "0")))
+        if wanted > current_capacity or dtype != current_dtype:
+            # This is eager serial scratch, not persistent KV. Drop the old
+            # owner before allocating a larger buffer to avoid double capacity.
+            self._buffer = None
+            capacity = ((wanted + 32767) // 32768) * 32768
             self._buffer = torch.empty(
-                (num_tokens, 1, WORKSPACE_DIM),
+                (capacity, 1, WORKSPACE_DIM),
                 dtype=dtype,
                 device=self.device,
             )

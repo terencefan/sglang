@@ -1442,6 +1442,10 @@ def triton_w8a8_block_fp8_linear(
     bias: Optional[torch.Tensor] = None,
     act_scale_ue8m0: bool = False,
 ) -> torch.Tensor:
+    if input_scale is None:
+        from sglang.kernels.ops.gemm.c550_dense import from_input
+        fused=from_input(input,weight,weight_scale,block_size,bias,act_scale_ue8m0)
+        if fused is not None:return fused
     if input_scale is not None:
         # Pre-quantized input: ``input`` is already fp8 and ``input_scale`` is
         # its per-group scale (row-major (M, cdiv(K, 128))). Produced on HIP by

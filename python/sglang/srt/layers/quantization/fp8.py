@@ -1015,6 +1015,8 @@ class Fp8LinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
+            from sglang.kernels.ops.gemm.c550_dense import prepare
+            prepare(layer.weight, layer.weight_scale_inv)
         else:
             layer.weight = Parameter(layer.weight.data, requires_grad=False)
 

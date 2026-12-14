@@ -23,7 +23,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
+import os
 import torch
+import copy
+from . import elastic_safe_load
 
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -190,6 +193,8 @@ class UnifiedCacheLinkerWrapper:
     # ---- match: probe the remote store and report host_hit_length ----
 
     def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
+        if getattr(req, "_elastic_l3_miss", False) or (os.environ.get("PD_ROLE", "") != "prefill" and os.environ.get("ELASTIC_DECODE_L3_RESTORE", "1") == "0"):
+            return result
         cache = self.cache
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
         page = cache.page_size
@@ -213,7 +218,7 @@ class UnifiedCacheLinkerWrapper:
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         hit_pages = self._sync_restorable_prefix(
-            self.cache_linker.lookup(req.rid, lookup_transfers),
+            elastic_safe_load.lookup(self.cache_linker, req.rid, lookup_transfers),
             num_pages=len(tail_hashes),
             device_hit_pages=0,
         )
@@ -316,12 +321,23 @@ class UnifiedCacheLinkerWrapper:
 
         full_transfer = component_transfers[0][1]
         assert full_transfer.name == PoolName.KV
-        self._update_load(
+        old_kv = copy.copy(req.kv) if req.kv is not None else None
+        if old_kv is not None:
+            old_kv.component_evicted_seqlens = req.kv.component_evicted_seqlens.copy()
+        prepared_transfers = self._update_load(
             ExternalLinkerLoadPhase.PREPARE,
             req,
             component_transfers,
             prefix_len,
         )
+
+        if not elastic_safe_load.preload(cache, self.cache_linker, req.rid, prepared_transfers):
+            self._update_load(ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len)
+            req.kv = old_kv
+            req._elastic_l3_miss = True
+            req._elastic_linker_preloaded = False
+            return empty_indices, req.last_node
+        req._elastic_linker_preloaded = True
 
         # Components omitted from the linker do not run their PREPARE hook.
         # Keep a non-restorable SWA range as tombstones instead of rebuilding
@@ -386,7 +402,7 @@ class UnifiedCacheLinkerWrapper:
             canonical_full=canonical_tail,
         )
 
-        self._queue_load(req.rid, insert_result.last_device_node, load_transfers)
+        # Direct DMA and rank broadcasts completed before the tree publication.
 
         cache.tree_core.mark_external_cache_stored_path(
             insert_result.last_device_node, req.last_node
