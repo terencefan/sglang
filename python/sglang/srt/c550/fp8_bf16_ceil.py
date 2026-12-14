@@ -7,17 +7,6 @@ import ctypes
 import os
 from pathlib import Path
 
-HOOK_MARKER = '    M, N, K, C = prepare_block_fp8_matmul_inputs(A, B, As, Bs, block_size, output_dtype)'
-HOOK_SNIPPET = (
-    '    _allow_ceil = os.environ.get("ELASTIC_PREFILL_FP8_BF16_CEIL") == "1"\n'
-    '    if _allow_ceil or (os.environ.get("PD_ROLE") == "prefill" and os.environ.get("ELASTIC_PREFILL_DENSE") == "1"):\n'
-    '        import prefill_fp8_bf16_ceil as _bf16_ceil\n'
-    '        _fast_out = _bf16_ceil.maybe_bf16_ceil_matmul(\n'
-    '            A, B, As, Bs, block_size, output_dtype, allow_ceil=_allow_ceil)\n'
-    '        if _fast_out is not None:\n'
-    '            return _fast_out\n'
-)
-
 _LIB = None
 _ARCH_DISABLED = False
 _A_SCRATCH = {}
