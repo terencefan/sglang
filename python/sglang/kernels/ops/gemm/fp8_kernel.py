@@ -790,7 +790,10 @@ def _c550_small_m_config(m, n, k, block_n, block_k):
     if (
         not _MACA_BF16_DOT.value
         or os.getenv("SGLANG_C550_FP8_SMALL_M") != "1"
-        or os.getenv("PD_ROLE", "").lower() == "prefill"
+        or (
+            os.getenv("PD_ROLE", "").lower() == "prefill"
+            and os.getenv("SGLANG_C550_PREFILL_FP8_SMALL_M") != "1"
+        )
         or not 1 <= m <= 32
         or (block_n, block_k) != (32, 32)
         or n % 32

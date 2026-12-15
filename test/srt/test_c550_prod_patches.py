@@ -123,6 +123,7 @@ def test_c550_package_clean_and_callsites_wired():
         "dense.py",
         "fp8_bf16_ceil.py",
         "indexer_fused.py",
+        "prefill.py",
         "moe_fused_situ.py",
         "moe_w13.py",
     }
@@ -755,6 +756,10 @@ def test_all_c550_intra_repo_imports_resolve():
         "sglang/srt/c550/dense.py",
         "sglang/srt/c550/fp8_bf16_ceil.py",
         "sglang/srt/c550/indexer_fused.py",
+        "sglang/srt/c550/prefill.py",
+        "../scripts/c550_prefill_opt_bench.py",
+        "sglang/srt/layers/attention/dsv4/v41_indexer/full_topk.py",
+        "sglang/srt/layers/attention/dsv4/v41_indexer/dense_blocks.py",
         "sglang/srt/c550/moe_fused_situ.py",
         "sglang/srt/c550/moe_w13.py",
         "sglang/srt/c550/so_loader.py",

@@ -1839,7 +1839,26 @@ class Scheduler(
 
         return result_dict
 
+    def _drain_async_l3(self, messages=(), *, force_abort=False):
+        rid = getattr(self, "_async_l3_rid", None)
+        if rid is not None:
+            from sglang.srt.mem_cache.unified_cache import elastic_safe_load
+
+            force_abort = force_abort or any(
+                isinstance(msg, (ShutdownReq, FlushCacheReqInput))
+                or (
+                    isinstance(msg, AbortReq)
+                    and (msg.abort_all or rid.startswith(msg.rid))
+                )
+                for msg in messages
+            )
+            elastic_safe_load.drain_async_prefetch(
+                self.tree_cache, self.waiting_queue, force_abort=force_abort
+            )
+            self._async_l3_rid = None
+
     def release_host_resources(self) -> None:
+        self._drain_async_l3(force_abort=True)
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:
@@ -2076,6 +2095,9 @@ class Scheduler(
         recv_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
         if recv_reqs:
             self.metrics_reporter.record_scheduler_active()
+        # Both Prefill loops enter here before scheduling or draining native
+        # receipts. Retire speculative pages before dispatch can remove a req.
+        self._drain_async_l3(recv_reqs)
         self.process_input_requests(recv_reqs)
         return recv_reqs
 
@@ -4382,6 +4404,23 @@ class Scheduler(
             for req in batch.reqs:
                 self.maybe_send_cached_prefix_chunk(req)
 
+        # The current batch already owns its KV slots and has left the queue.
+        if (
+            os.environ.get("ELASTIC_ASYNC_L3_PREFETCH") == "1"
+            and self.is_generation
+            and batch.forward_mode.is_context_parallel_extend()
+            and self.disaggregation_mode != DisaggregationMode.DECODE
+            and get_parallel().pp_size == 1
+            and not self.gracefully_exit
+            and getattr(self, "_async_l3_rid", None) is None
+        ):
+            from sglang.srt.mem_cache.unified_cache import elastic_safe_load
+
+            if elastic_safe_load.maybe_start_async_prefetch(
+                self.tree_cache, self.waiting_queue
+            ):
+                self._async_l3_rid = self.waiting_queue[0].rid
+
         # Run forward
         if self.is_generation:
             if self.enable_overlap:
@@ -5194,6 +5233,7 @@ class Scheduler(
 
     def flush_cache(self, empty_cache: bool = True):
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
+        self._drain_async_l3(force_abort=True)
         if self.is_fully_idle(ignore_waiting=self._engine_paused):
             self.cur_batch_for_debug = None
             self.last_batch = None
@@ -5453,6 +5493,7 @@ class Scheduler(
         }
 
     def abort_request(self, recv_req: AbortReq):
+        self._drain_async_l3((recv_req,))
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.abort_all or chunked_req.rid.startswith(recv_req.rid):
                 self._pending_chunked_abort_req = chunked_req
@@ -5899,6 +5940,7 @@ class Scheduler(
         return None
 
     def handle_shutdown(self, recv_req: ShutdownReq):
+        self._drain_async_l3(force_abort=True)
         # Break the event loop; the finally in run_scheduler_process releases resources.
         self.gracefully_exit = True
         return None

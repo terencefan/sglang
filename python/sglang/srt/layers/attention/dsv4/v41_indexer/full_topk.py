@@ -23,6 +23,7 @@ from .scoring import (
     get_deep_gemm_prefill_data,
     get_index_k_cache,
     prefill_requests,
+    prefill_topk,
     quantize_index_q,
     write_decode,
     write_prefill,
@@ -85,7 +86,7 @@ class FullTopKIndexer:
         )
         for request, chunks in requests:
             for chunk in chunks:
-                idx = chunk.scores.topk(request.k, dim=-1, sorted=False).indices
+                idx = prefill_topk(chunk.scores, request.k)
                 write_prefill(inputs, request, chunk, idx)
 
     def _deep_gemm_decode(self, inputs: DecodeInputs) -> None:

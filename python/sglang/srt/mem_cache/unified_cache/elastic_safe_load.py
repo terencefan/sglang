@@ -1,4 +1,4 @@
-"""Blocking, rollback-safe alternative to native layer-wise L3 reads."""
+"""Rollback-safe blocking and request-level async alternatives to native layer-wise L3 reads."""
 
 import copy
 import json
@@ -133,15 +133,19 @@ def finish_broadcast(linker, index):
         linker.broadcast_events[-1][0].synchronize()
 
 
-def _finish_load(cache, linker, rids):
-    """Drain DMA even on timeout, then vote before launching any broadcasts."""
-    original = linker.storage.store
+def _inject_failure():
     root = os.environ.get("MUXI_RUN_ROOT")
-    fault = (
+    return (
         os.environ.get("ELASTIC_L3_LOAD_FAILURE_TEST") == "1"
         and root
         and (Path(root) / "inject-l3-load-failure").exists()
     )
+
+
+def _finish_load(cache, linker, rids):
+    """Drain DMA even on timeout, then vote before launching any broadcasts."""
+    original = linker.storage.store
+    fault = _inject_failure()
     counter = linker.layer_done_counter
     previous = set(counter.futures)
     success = False
@@ -219,12 +223,207 @@ class _SafeLoad:
         )
 
 
+def async_preloaded(req):
+    return getattr(req, "_elastic_linker_preloaded", False) and (
+        os.environ.get("ELASTIC_ASYNC_L3_PREFETCH") == "1"
+        and os.environ.get("PD_ROLE", "prefill") == "prefill"
+    )
+
+
 def load_back(wrapper, req, hit):
+    if async_preloaded(req):
+        return wrapper.cache.tree_core.empty_match_result.device_indices, req.last_node
     load = _SafeLoad.create(wrapper, req, hit)
     if preload(wrapper.cache, wrapper.cache_linker, req.rid, load.prepare(wrapper)):
         return load.publish(wrapper)
     load.abort(wrapper)
     return wrapper.cache.tree_core.empty_match_result.device_indices, req.last_node
+
+
+@dataclass
+class _AsyncPrefetchState:
+    # Only the scheduler owns this slot. The worker only sees staged transfers.
+    load: _SafeLoad
+    previous_futures_keys: set
+    started_ts: float
+    pin: object
+    index: int = -1
+    fault_store: object = None
+    completed_ts: float = 0.0
+
+    def mark_completed(self, future):
+        self.completed_ts = time.monotonic()
+
+
+def _wrapper(tree_cache):
+    return getattr(tree_cache, "linker", None) or getattr(
+        tree_cache, "external_linker_wrapper", None
+    )
+
+
+def _cancelled(req):
+    return (
+        getattr(req, "finished_reason", None) is not None
+        or getattr(req, "to_finish", None) is not None
+        or getattr(req, "aborted", False)
+        or getattr(req, "cancelled", False)
+    )
+
+
+def _abort_async(wrapper, load, failed):
+    linker = wrapper.cache_linker
+    linker.pending_loads.pop(load.req.rid, None)
+    load.abort(wrapper)
+    # A speculative failure must not suppress the normal blocking retry.
+    load.req._elastic_l3_miss = False
+    stats = linker.stats
+    stats["elastic_async_prefetch_aborts"] = (
+        stats.get("elastic_async_prefetch_aborts", 0) + 1
+    )
+    if failed:
+        record_failure(linker, load.req.rid)
+
+
+def maybe_start_async_prefetch(tree_cache, waiting_queue, max_hbm_fraction=0.5):
+    """Stage one waiting request without changing the forward's consumer."""
+    if (
+        os.environ.get("ELASTIC_ASYNC_L3_PREFETCH") != "1"
+        or os.environ.get("PD_ROLE", "prefill") != "prefill"
+        or not 0 < max_hbm_fraction <= 1
+    ):
+        return False
+    wrapper = _wrapper(tree_cache)
+    linker = getattr(wrapper, "cache_linker", None)
+    if not enabled(linker) or getattr(linker, "_async_prefetch", None) is not None:
+        return False
+
+    cache = wrapper.cache
+    allocator = getattr(cache, "token_to_kv_pool_allocator", None)
+    available = getattr(allocator, "available_size", None)
+    req = waiting_queue[0] if waiting_queue else None
+    # Even an empty local queue must participate. Never sweep another read
+    # into start_layer_wise_loading(), which consumes all pending metadata.
+    eligible = (
+        req is not None
+        and not linker.pending_loads
+        and not _cancelled(req)
+        and not getattr(req, "is_chunked", 0)
+        and not getattr(req, "_elastic_l3_miss", False)
+        and not async_preloaded(req)
+    )
+    budget, eligible = _minimum(
+        cache,
+        [
+            int(available() * max_hbm_fraction) if callable(available) else 0,
+            int(eligible),
+        ],
+    )
+    if not eligible or budget <= 0:
+        return False
+
+    wrapper.hit_markers.pop(req.rid, None)
+    req.init_next_round_input(tree_cache)
+    hit = wrapper.hit_markers.pop(req.rid, None)
+    tokens = len(hit.tail_hashes) * cache.page_size if hit else 0
+    if not agree(cache, 0 < tokens <= budget):
+        return False
+
+    load = _SafeLoad.create(wrapper, req, hit)
+    # Result processing for N can change the radix tree before we insert N+1.
+    pin = (
+        cache.inc_lock_ref(req.last_node).to_dec_params()
+        if hit.device_hit_len
+        else None
+    )
+    if not agree(cache, _queue(linker, req.rid, load.prepare(wrapper))):
+        _abort_async(wrapper, load, failed=True)
+        if pin is not None:
+            cache.dec_lock_ref(req.last_node, pin)
+        return False
+
+    state = linker._async_prefetch = _AsyncPrefetchState(
+        load, set(linker.layer_done_counter.futures), time.monotonic(), pin
+    )
+    if _inject_failure():
+        state.fault_store = FaultStore(linker.storage.store)
+        linker.storage.store = state.fault_store
+    try:
+        state.index = linker.start_layer_wise_loading()
+        # Timestamp only. No worker-side collective or cache mutation.
+        futures = linker.layer_done_counter.futures.get(state.index)
+        if futures and hasattr(futures[-1], "add_done_callback"):
+            futures[-1].add_done_callback(state.mark_completed)
+    except Exception:
+        # Other ranks may have started DMA. Keep the slot on every rank and
+        # vote at the same point next round, even for a partial producer.
+        logger.exception("Failed to start async L3 load for rid=%s", req.rid)
+    return True
+
+
+def drain_async_prefetch(tree_cache, waiting_queue=None, force_abort=False):
+    """Retire the active producer before any native completion processing."""
+    wrapper = _wrapper(tree_cache)
+    linker = getattr(wrapper, "cache_linker", None)
+    state = getattr(linker, "_async_prefetch", None)
+    if state is None:
+        return False
+
+    load = state.load
+    req = load.req
+    counter = linker.layer_done_counter
+    draining = time.monotonic()
+    success = False
+    try:
+        if state.index >= 0:
+            wait_for_layers(counter, state.index)
+            success = True
+    except Exception:
+        logger.exception("Async L3 read failed for rid=%s", req.rid)
+    finally:
+        # A failed/expired future does not imply the worker stopped writing.
+        linker.load_queue.join()
+        if state.fault_store is not None:
+            linker.storage.store = state.fault_store.store
+
+    valid = (
+        not force_abort
+        and not _cancelled(req)
+        and (waiting_queue is None or any(item is req for item in waiting_queue))
+    )
+    success, valid = _minimum(wrapper.cache, [int(success), int(valid)])
+    stats = linker.stats
+    for key in (
+        "prefetches",
+        "prefetch_aborts",
+        "prefetch_overlap_ms",
+        "prefetch_wait_ms",
+    ):
+        stats.setdefault("elastic_async_" + key, 0)
+    # Bound the overlap by the last layer's completion for short reads.
+    overlap_end = min(draining, state.completed_ts or draining)
+    stats["elastic_async_prefetch_overlap_ms"] += (
+        overlap_end - state.started_ts
+    ) * 1000
+    try:
+        if success and valid:
+            finish_broadcast(linker, state.index)
+            linker.num_completed_loads()
+            _discard_completions(linker, {req.rid})
+            load.publish(wrapper)
+            stats["elastic_async_prefetches"] += 1
+            return True
+
+        for index in set(counter.futures) - state.previous_futures_keys:
+            counter.futures.pop(index, None)
+            linker.broadcast_loads.pop(index, None)
+        _discard_completions(linker, {req.rid})
+        _abort_async(wrapper, load, failed=not success)
+        return False
+    finally:
+        if state.pin is not None:
+            wrapper.cache.dec_lock_ref(req.last_node, state.pin)
+        linker._async_prefetch = None
+        stats["elastic_async_prefetch_wait_ms"] += (time.monotonic() - draining) * 1000
 
 
 def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6):
@@ -236,9 +435,7 @@ def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6
         or len(waiting_queue) <= 1
     ):
         return 0
-    wrapper = getattr(tree_cache, "linker", None) or getattr(
-        tree_cache, "external_linker_wrapper", None
-    )
+    wrapper = _wrapper(tree_cache)
     linker = getattr(wrapper, "cache_linker", None)
     if not enabled(linker):
         return 0
@@ -254,6 +451,7 @@ def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6
     eligible = [
         int(
             not getattr(req, "_elastic_l3_miss", False)
+            and not async_preloaded(req)
             and not getattr(req, "is_chunked", 0)
         )
         for req in candidates

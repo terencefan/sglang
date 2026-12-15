@@ -397,10 +397,11 @@ _TORCH_SCORE_BUDGET_BYTES = (
 class RequestScores(msgspec.Struct, frozen=True):
     lc: int  # compressed positions visible at its newest row
     k: int
-    columns: torch.Tensor  # arange(lc)
+    columns: Optional[torch.Tensor]  # arange(lc)
     tok: torch.Tensor  # [rows_b] its query rows in the chunk
     lens: torch.Tensor  # [rows_b] compressed positions each row sees
-    slots: torch.Tensor  # [lc] index-K pool slot of each position
+    slots: torch.Tensor  # [lc] pool slots or a strided req_to_token view
+    direct_ratio: int = 0
 
 
 class ChunkScores(msgspec.Struct, frozen=True):
@@ -430,6 +431,53 @@ def prefill_requests(
     ratio = inputs.compress_ratio
     indexer = inputs.indexer
     req, pos = inputs.req_rows, inputs.positions
+    inputs.reset_outputs()
+    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    weights = indexer.head_weights(inputs.x)
+    # A compressed position is visible once the query has passed its last token.
+    compress_lens = (pos + 1) // ratio
+    topk = indexer.index_topk
+    if (
+        _is_maca
+        and os.getenv("SGLANG_C550_PREFILL_INDEXER_QTILE") == "1"
+        and dsv4_index_cache_kind().is_fp4
+    ):
+        from sglang.srt.c550.prefill import eligible, packed_scores
+
+        if eligible(inputs, q, weights, req_to_token.shape[1]):
+            lc = inputs.seq_lens_cpu[0] // ratio
+            # No slot allocation or request ID readback, including under CP.
+            slots = req_to_token[:, : lc * ratio : ratio]
+            buf = pool.get_index_k_with_scale_buffer(inputs.layer_id)
+            page_size = pool.get_index_k_page_size(ratio)
+            tok = torch.arange(q.shape[0], device=q.device)
+            request = RequestScores(
+                lc=lc,
+                k=min(topk, lc),
+                columns=None,
+                tok=tok,
+                lens=compress_lens,
+                slots=slots,
+                direct_ratio=ratio,
+            )
+
+            def packed_chunks():
+                limit = max(1, (256 << 20) // (lc * 4))
+                for start in range(0, q.shape[0], limit):
+                    rows = slice(start, start + limit)
+                    lens = compress_lens[rows]
+                    yield ChunkScores(
+                        rows=rows,
+                        tok=tok[rows],
+                        lens=lens,
+                        scores=packed_scores(
+                            q[rows], weights[rows], buf, slots, lens, page_size,
+                            inputs.req_pool_indices, ratio,
+                        ),
+                    )
+
+            yield request, packed_chunks()
+            return
     if req is None:
         assert inputs.rows_per_request is not None
         repeats = inputs.rows_per_request_device
@@ -440,12 +488,6 @@ def prefill_requests(
         req = torch.repeat_interleave(
             inputs.req_pool_indices, repeats, output_size=pos.numel()
         )
-    inputs.reset_outputs()
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
-    weights = indexer.head_weights(inputs.x)
-    # A compressed position is visible once the query has passed its last token.
-    compress_lens = (pos + 1) // ratio
-    topk = indexer.index_topk
     for r in torch.unique_consecutive(req).tolist():
         tok = (req == r).nonzero().squeeze(1)
         lens = compress_lens[tok]
@@ -504,6 +546,14 @@ def _score_chunks(
         yield ChunkScores(rows=rows, tok=tok_c, lens=lens_c, scores=s)
 
 
+def prefill_topk(scores, k):
+    if _is_maca and os.getenv("SGLANG_C550_PREFILL_SPLIT_TOPK") == "1":
+        from sglang.srt.c550.prefill import split_topk
+
+        return split_topk(scores, k)
+    return scores.topk(k, dim=-1, sorted=False).indices
+
+
 def write_prefill(
     inputs: PrefillInputs,
     request: RequestScores,
@@ -513,6 +563,16 @@ def write_prefill(
     k, lc = request.k, request.lc
     idx = idx.sort(dim=-1).values
     reach = idx < chunk.lens[:, None]
+    if request.direct_ratio:
+        # One request, contiguous local outputs. Only resolve physical slots
+        # for the selected positions when the attention backend needs them.
+        if inputs.out_page_indices is not None:
+            selected = request.slots[inputs.req_pool_indices.long(), idx.clamp_max(lc - 1)]
+            inputs.out_page_indices[chunk.rows, :k] = torch.where(
+                reach, selected // request.direct_ratio, -1
+            )
+        inputs.out_raw_indices[chunk.rows, :k] = torch.where(reach, idx, -1)
+        return
     if inputs.out_page_indices is not None:
         inputs.out_page_indices[chunk.tok, :k] = torch.where(
             reach, request.slots[idx.clamp_max(lc - 1)], -1

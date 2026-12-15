@@ -3949,6 +3949,18 @@ class DeepseekV4AttnBackend(
             flat_token_ids, combined_indices, combined_lens = cache.layer_inputs(
                 compress_ratio, core_attn_metadata, extra_page_size
             )
+            if (
+                _is_maca
+                and compress_ratio in (1, 2)
+                and os.getenv("SGLANG_C550_PREFILL_COMPACT_KV") == "1"
+            ):
+                from sglang.srt.c550.prefill import compact_gather
+
+                flat_token_ids, combined_indices = compact_gather(
+                    flat_token_ids,
+                    combined_indices,
+                    core_attn_metadata.sparse_raw_indices(compress_ratio).shape[-1],
+                )
             n_compressed = flat_token_ids.shape[0]
             workspace = self.sparse_prefill_workspace.get(
                 n_compressed + cache.swa_token_ids.shape[0]

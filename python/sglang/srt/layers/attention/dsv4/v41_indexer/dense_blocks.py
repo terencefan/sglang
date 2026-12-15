@@ -20,6 +20,7 @@ from .scoring import (
     decode_scores,
     get_deep_gemm_prefill_data,
     prefill_requests,
+    prefill_topk,
     score_tiles,
     write_decode,
     write_prefill,
@@ -241,7 +242,7 @@ class DenseBlocksBackend:
                         ),
                     )
                 )
-                idx = chunk.scores.topk(request.k, dim=-1, sorted=False).indices
+                idx = prefill_topk(chunk.scores, request.k)
                 write_prefill(inputs, request, chunk, idx)
         width = max((ids.shape[1] for _, ids in picked), default=0)
         blocks = torch.full(

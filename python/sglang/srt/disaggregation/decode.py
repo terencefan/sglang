@@ -871,16 +871,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             "metax" in torch.__version__
             and not self.scheduler.enable_decode_hicache
             and getattr(self.tree_cache, "linker", None) is not None
+            and os.environ.get("SGLANG_METAX_PD_DIRECT_LINKER_RESTORE") == "1"
         ):
-            if os.environ.get("SGLANG_METAX_PD_DIRECT_LINKER_RESTORE") == "1":
-                from sglang.srt.disaggregation.maca_pd_linker_restore import (
-                    restore_before_decode_admission,
-                )
-                result = restore_before_decode_admission(
-                    self.tree_cache, req, result, match_prefix_for_req
-                )
-            else:
-                self.tree_cache.check_hicache_events()
+            from sglang.srt.disaggregation.maca_pd_linker_restore import (
+                restore_before_decode_admission,
+            )
+
+            result = restore_before_decode_admission(
+                self.tree_cache, req, result, match_prefix_for_req
+            )
         # Keep aggregated scheduling semantics while preserving the SWA lock
         # boundary needed for the matching dec_lock_ref; the full receipt
         # travels on the req so every later release mirrors this acquire.
@@ -3304,7 +3303,13 @@ class SchedulerDisaggregationDecodeMixin:
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_decode_queue(self: Scheduler):
-        if self.enable_decode_hicache:
+        # Direct-linker writes continue with restore disabled. Poll once per
+        # step before any rank-local admission, retraction or capacity gates.
+        if self.enable_decode_hicache or (
+            "metax" in torch.__version__
+            and getattr(self.tree_cache, "linker", None) is not None
+            and os.environ.get("SGLANG_METAX_PD_DIRECT_LINKER_RESTORE") != "1"
+        ):
             self.tree_cache.check_hicache_events()
 
         if get_disagg().disaggregation_decode_enable_offload_kvcache:

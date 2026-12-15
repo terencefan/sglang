@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from queue import Full
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -107,7 +108,7 @@ class UnifiedCacheLinker(ABC):
 
     @abstractmethod
     def offload(self, transfers: list[PoolTransfer]) -> bool:
-        """Queue every transfer for atomic persistence."""
+        """True guarantees one FIFO result. False or queue.Full guarantees none."""
 
     @abstractmethod
     def num_completed_offloads(self) -> int:
@@ -143,6 +144,9 @@ class _PendingOffload(NamedTuple):
     lock_node_id: NodeId
     lock_params: DecLockRefParams
     publish_node_ids: list[NodeId]
+    # None until the backend result is staged. A declined submission has no
+    # backend result and occupies its original FIFO position as False.
+    result: bool | None = None
 
 
 class UnifiedCacheLinkerWrapper:
@@ -194,6 +198,8 @@ class UnifiedCacheLinkerWrapper:
     # ---- match: probe the remote store and report host_hit_length ----
 
     def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
+        if elastic_safe_load.async_preloaded(req):
+            return result
         if getattr(req, "_elastic_l3_miss", False) or (
             os.environ.get("PD_ROLE", "") != "prefill"
             and os.environ.get("ELASTIC_DECODE_L3_RESTORE", "1") == "0"
@@ -307,7 +313,7 @@ class UnifiedCacheLinkerWrapper:
         cache = self.cache
         empty_indices = cache.tree_core.empty_match_result.device_indices
         hit = self.hit_markers.pop(req.rid, None)
-        if hit is None:
+        if hit is None or elastic_safe_load.async_preloaded(req):
             return empty_indices, req.last_node
 
         req._elastic_linker_preloaded = False
@@ -539,15 +545,18 @@ class UnifiedCacheLinkerWrapper:
         lock_params = cache.inc_lock_ref(node_id).to_dec_params()
         try:
             queued = self.cache_linker.offload(transfers)
+        except Full:
+            queued = False
         except BaseException:
             cache.dec_lock_ref(node_id, lock_params)
             raise
-        if not queued:
-            cache.dec_lock_ref(node_id, lock_params)
-            return
 
+        # Releasing a rejected write locally would change evictability and
+        # pair the next backend result with a different node on other ranks.
         cache.tree_core.mark_external_linker_offload_pending(node_id)
-        self.pending_offloads.append(_PendingOffload(node_id, lock_params, [node_id]))
+        self.pending_offloads.append(
+            _PendingOffload(node_id, lock_params, [node_id], None if queued else False)
+        )
 
     def replace_pending_offload_node(
         self, ack_id: NodeId, old_node_id: NodeId, new_node_ids: list[NodeId]
@@ -566,10 +575,53 @@ class UnifiedCacheLinkerWrapper:
             )
             return
 
-    def num_completed_offloads(self) -> int:
-        return min(
-            self.cache_linker.num_completed_offloads(), len(self.pending_offloads)
-        )
+    def num_completed_offloads(self, limit: int | None = None) -> int:
+        available = self.cache_linker.num_completed_offloads()
+        count = 0
+        for pending in self.pending_offloads:
+            if count == limit:
+                break
+            if pending.result is None:
+                if not available:
+                    break
+                available -= 1
+            count += 1
+        return count
+
+    def poll_completions(self) -> None:
+        """Vote on a fixed FIFO window, never use a peer count to pop local I/O."""
+        # MIN selects waiting (-1) before failed (0) before successful (1).
+        # A fast rank keeps staged results and locks across polls. Only a full
+        # common window triggers another round, including on an exact multiple.
+        width = 64
+        loads = self.num_completed_loads()
+        while True:
+            ready = self.take_completed_offloads(self.num_completed_offloads(width))
+            local = [loads, *ready] + [-1] * (width - len(ready))
+            vote = torch.tensor(
+                local,
+                dtype=torch.int32,
+                device="cpu",
+            )
+            self.cache._all_reduce_attn_groups(vote, torch.distributed.ReduceOp.MIN)
+            load_count, *results = vote.tolist()
+            count = results.index(-1) if -1 in results else width
+            # A malformed collective must never publish an unconfirmed write.
+            if (
+                not 0 <= load_count <= loads
+                or count > len(ready)
+                or any(not 0 <= results[i] <= ready[i] for i in range(count))
+                or results[count:] != [-1] * (width - count)
+            ):
+                raise RuntimeError(
+                    f"Invalid linker MIN: local={local}, "
+                    f"pending={len(self.pending_offloads)}, reduced={vote.tolist()}"
+                )
+            self.drain_loads(load_count)
+            self.commit_completed_offloads([bool(r) for r in results[:count]])
+            if count < width:
+                return
+            loads = 0
 
     def num_completed_loads(self) -> int:
         return self.cache_linker.num_completed_loads()
@@ -582,7 +634,15 @@ class UnifiedCacheLinkerWrapper:
 
     def take_completed_offloads(self, finish_count: int) -> list[bool]:
         assert finish_count <= len(self.pending_offloads)
-        return [self.cache_linker.pop_completed_offload() for _ in range(finish_count)]
+        results = []
+        for i in range(finish_count):
+            pending = self.pending_offloads[i]
+            result = pending.result
+            if result is None:
+                result = self.cache_linker.pop_completed_offload()
+                self.pending_offloads[i] = pending._replace(result=result)
+            results.append(result)
+        return results
 
     def commit_completed_offloads(self, successes: Sequence[bool]) -> None:
         assert len(successes) <= len(self.pending_offloads)
