@@ -192,6 +192,7 @@ impl BasicWorkerBuilder {
 
         BasicWorker {
             metadata,
+            stall: Default::default(),
             load_counter: Arc::new(AtomicUsize::new(0)),
             worker_routing_key_load: Arc::new(WorkerRoutingKeyLoad::new(&self.url)),
             processed_counter: Arc::new(AtomicUsize::new(0)),

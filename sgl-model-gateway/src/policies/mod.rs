@@ -14,6 +14,7 @@ mod bucket;
 mod cache_aware;
 mod consistent_hashing;
 mod factory;
+mod least_load;
 mod manual;
 mod power_of_two;
 mod prefix_hash;
@@ -26,6 +27,7 @@ pub use bucket::BucketPolicy;
 pub use cache_aware::CacheAwarePolicy;
 pub use consistent_hashing::ConsistentHashingPolicy;
 pub use factory::PolicyFactory;
+pub use least_load::LeastLoadPolicy;
 pub use manual::{ManualConfig, ManualPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
@@ -135,6 +137,19 @@ pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usi
         .filter(|(_, w)| w.is_healthy() && w.circuit_breaker().can_execute())
         .map(|(idx, _)| idx)
         .collect()
+}
+
+/// Load-based policies can also be called outside HTTP PD admission. Never
+/// bypass health or circuit checks when every remaining worker is quarantined.
+fn load_candidates(workers: &[Arc<dyn Worker>]) -> (Vec<usize>, bool) {
+    let mut indices = get_healthy_worker_indices(workers);
+    let available = |i: &usize| !workers[*i].stall_tracker().is_some_and(|t| t.quarantined());
+    if indices.iter().any(available) {
+        indices.retain(available);
+        (indices, false)
+    } else {
+        (indices, true)
+    }
 }
 
 /// Helper function to normalize model_id to a key for policy lookups.

@@ -8,7 +8,7 @@ use std::{
 use rand::Rng;
 use tracing::debug;
 
-use super::{get_healthy_worker_indices, LoadBalancingPolicy, SelectWorkerInfo};
+use super::{load_candidates, LeastLoadPolicy, LoadBalancingPolicy, SelectWorkerInfo};
 use crate::core::Worker;
 
 /// Power-of-two choices policy
@@ -30,13 +30,13 @@ impl PowerOfTwoPolicy {
 }
 
 impl LoadBalancingPolicy for PowerOfTwoPolicy {
-    fn select_worker(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        _info: &SelectWorkerInfo,
-    ) -> Option<usize> {
-        let mut healthy_indices = get_healthy_worker_indices(workers);
-        if std::env::var("MUXI_QUEUE_ROUTING").as_deref() == Ok("1") {
+    fn select_worker(&self, workers: &[Arc<dyn Worker>], info: &SelectWorkerInfo) -> Option<usize> {
+        let (mut healthy_indices, fail_open) = load_candidates(workers);
+        if fail_open {
+            return LeastLoadPolicy.select_worker(workers, info);
+        }
+        let queue_routing = std::env::var("MUXI_QUEUE_ROUTING").as_deref() == Ok("1");
+        if queue_routing {
             let loads = self.cached_loads.read().ok()?;
             healthy_indices.retain(|i| loads.get(workers[*i].url()).is_some_and(|v| *v >= 0));
         }
@@ -61,8 +61,17 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
         let worker1 = &workers[worker_idx1];
         let worker2 = &workers[worker_idx2];
 
-        // Access cached loads safely
-        let loads_guard = self.cached_loads.read().ok();
+        // A frozen Prefill scheduler can report a small token queue indefinitely.
+        // Keep token-based routing for regular workers and explicit queue routing.
+        let loads_guard = if !queue_routing
+            && matches!(
+                worker1.worker_type(),
+                crate::core::WorkerType::Prefill { .. }
+            ) {
+            None
+        } else {
+            self.cached_loads.read().ok()
+        };
 
         // Try to get high-fidelity token loads for BOTH workers
         let load1_tokens = loads_guard

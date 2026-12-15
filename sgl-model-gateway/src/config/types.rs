@@ -6,6 +6,43 @@ use url::Url;
 use super::ConfigResult;
 use crate::core::ConnectionMode;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, clap::Args)]
+#[serde(default)]
+#[command(next_help_heading = "PD Disaggregation")]
+pub struct PrefillConfig {
+    /// HTTP PD Prefill deadline including response body (0 inherits the request timeout)
+    #[arg(long, env = "SMG_PREFILL_TIMEOUT_SECS", default_value_t = 0)]
+    pub prefill_timeout_secs: u64,
+    /// Seconds without Prefill progress before quarantine (0 disables stall detection)
+    #[arg(long, env = "SMG_WORKER_STALL_TIMEOUT_SECS", default_value_t = 0)]
+    pub worker_stall_timeout_secs: u64,
+    /// Minimum concurrent Prefill requests for stall detection
+    #[arg(long, env = "SMG_WORKER_STALL_MIN_LOAD", default_value_t = 4)]
+    pub worker_stall_min_load: usize,
+    /// Consecutive phase timeouts before quarantine (0 disables this trigger)
+    #[arg(long, env = "SMG_WORKER_STALL_MAX_TIMEOUTS", default_value_t = 2)]
+    pub worker_stall_max_timeouts: u32,
+    /// Seconds before a single Prefill recovery probe (0 disables quarantine)
+    #[arg(long, env = "SMG_WORKER_QUARANTINE_SECS", default_value_t = 60)]
+    pub worker_quarantine_secs: u64,
+    /// Soft cap on local concurrent requests per Prefill (0 is unlimited)
+    #[arg(long, env = "SMG_MAX_INFLIGHT_PER_PREFILL", default_value_t = 0)]
+    pub max_inflight_per_prefill: usize,
+}
+
+impl Default for PrefillConfig {
+    fn default() -> Self {
+        Self {
+            prefill_timeout_secs: 0,
+            worker_stall_timeout_secs: 0,
+            worker_stall_min_load: 4,
+            worker_stall_max_timeouts: 2,
+            worker_quarantine_secs: 60,
+            max_inflight_per_prefill: 0,
+        }
+    }
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -17,6 +54,8 @@ pub struct RouterConfig {
     pub port: u16,
     pub max_payload_size: usize,
     pub request_timeout_secs: u64,
+    #[serde(default)]
+    pub prefill: PrefillConfig,
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
@@ -379,6 +418,9 @@ pub enum PolicyConfig {
     #[serde(rename = "round_robin")]
     RoundRobin,
 
+    #[serde(rename = "least_load")]
+    LeastLoad,
+
     #[serde(rename = "cache_aware")]
     CacheAware {
         cache_threshold: f32,
@@ -464,6 +506,7 @@ impl PolicyConfig {
         match self {
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
+            PolicyConfig::LeastLoad => "least_load",
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::Bucket { .. } => "bucket",
@@ -630,7 +673,8 @@ impl Default for RouterConfig {
             policy: PolicyConfig::Random,
             host: "0.0.0.0".to_string(),
             port: 3001,
-            max_payload_size: 536_870_912,     // 512MB
+            max_payload_size: 536_870_912, // 512MB
+            prefill: PrefillConfig::default(),
             request_timeout_secs: 1800,        // 30 minutes
             worker_startup_timeout_secs: 1800, // 30 minutes for large model loading
             worker_startup_check_interval_secs: 30,

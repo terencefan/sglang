@@ -170,6 +170,10 @@ pub trait Worker: Send + Sync + fmt::Debug {
             .block_on(self.check_health_async())
     }
 
+    fn stall_tracker(&self) -> Option<&Arc<super::stall::StallTracker>> {
+        None
+    }
+
     /// Get the current load (number of active requests)
     fn load(&self) -> usize;
 
@@ -621,6 +625,7 @@ impl WorkerMetadata {
 #[derive(Clone)]
 pub struct BasicWorker {
     pub metadata: WorkerMetadata,
+    pub stall: Arc<super::stall::StallTracker>,
     pub load_counter: Arc<AtomicUsize>,
     pub worker_routing_key_load: Arc<WorkerRoutingKeyLoad>,
     pub processed_counter: Arc<AtomicUsize>,
@@ -762,23 +767,34 @@ impl Worker for BasicWorker {
         }
     }
 
+    fn stall_tracker(&self) -> Option<&Arc<super::stall::StallTracker>> {
+        Some(&self.stall)
+    }
+
     fn load(&self) -> usize {
         self.load_counter.load(Ordering::Relaxed)
     }
 
     fn increment_load(&self) {
-        self.load_counter.fetch_add(1, Ordering::Relaxed);
+        if self.load_counter.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.stall.started();
+        }
         self.update_running_requests_metrics();
     }
 
     fn decrement_load(&self) {
-        if self
-            .load_counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_sub(1)
-            })
-            .is_err()
-        {
+        let previous =
+            self.load_counter
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.checked_sub(1)
+                });
+        if previous == Ok(1) {
+            self.stall.idle();
+            // A concurrent 0 -> 1 may have raced with idle().
+            if self.load() != 0 {
+                self.stall.started();
+            }
+        } else if previous.is_err() {
             tracing::warn!(
                 worker_url = %self.metadata.url,
                 "Attempted to decrement load counter that is already at 0"
@@ -789,6 +805,7 @@ impl Worker for BasicWorker {
 
     fn reset_load(&self) {
         self.load_counter.store(0, Ordering::Relaxed);
+        self.stall.idle();
         self.update_running_requests_metrics();
     }
 
@@ -1030,6 +1047,10 @@ impl Worker for DPAwareWorker {
 
     async fn check_health_async(&self) -> WorkerResult<()> {
         self.base_worker.check_health_async().await
+    }
+
+    fn stall_tracker(&self) -> Option<&Arc<super::stall::StallTracker>> {
+        self.base_worker.stall_tracker()
     }
 
     fn load(&self) -> usize {

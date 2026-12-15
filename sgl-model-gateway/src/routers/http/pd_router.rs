@@ -1,4 +1,8 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use axum::{
@@ -9,6 +13,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use memchr::memmem;
+use parking_lot::Mutex;
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -17,17 +22,17 @@ use tracing::{debug, error, warn};
 
 use super::pd_types::api_path;
 use crate::{
-    config::types::RetryConfig,
+    config::{PrefillConfig, RetryConfig},
     core::{
-        is_retryable_status, HashRing, RetryExecutor, Worker, WorkerLoadGuard, WorkerRegistry,
-        WorkerType, UNKNOWN_MODEL_ID,
+        is_retryable_status, stall::Probe, HashRing, RetryExecutor, Worker, WorkerLoadGuard,
+        WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
     },
     observability::{
         events::{self, Event},
         metrics::{bool_to_static_str, metrics_labels, Metrics},
         otel_trace::inject_trace_context_http,
     },
-    policies::{LoadBalancingPolicy, PolicyRegistry, SelectWorkerInfo},
+    policies::{LeastLoadPolicy, LoadBalancingPolicy, PolicyRegistry, SelectWorkerInfo},
     protocols::{
         chat::{ChatCompletionRequest, ChatMessage, MessageContent},
         common::{InputIds, StringOrArray},
@@ -48,9 +53,13 @@ pub struct PDRouter {
     pub policy_registry: Arc<PolicyRegistry>,
     pub client: Client,
     pub retry_config: RetryConfig,
+    pub prefill_config: PrefillConfig,
     pub api_key: Option<String>,
     pub enable_igw: bool,
 }
+
+#[derive(Clone, Copy)]
+struct PrefillFailure;
 
 #[derive(Clone)]
 struct PDRequestContext<'a> {
@@ -156,7 +165,10 @@ impl PDRouter {
     }
 
     pub async fn new(ctx: &Arc<crate::app_context::AppContext>) -> Result<Self, String> {
+        let prefill_config = ctx.router_config.prefill;
+        Self::monitor_prefill(&ctx.worker_registry, prefill_config);
         Ok(PDRouter {
+            prefill_config,
             worker_registry: Arc::clone(&ctx.worker_registry),
             policy_registry: Arc::clone(&ctx.policy_registry),
             client: ctx.client.clone(),
@@ -164,6 +176,32 @@ impl PDRouter {
             api_key: ctx.router_config.api_key.clone(),
             enable_igw: ctx.router_config.enable_igw,
         })
+    }
+
+    fn monitor_prefill(workers: &Arc<WorkerRegistry>, prefill_config: PrefillConfig) {
+        if prefill_config.worker_quarantine_secs > 0
+            && (prefill_config.worker_stall_timeout_secs > 0
+                || (prefill_config.prefill_timeout_secs > 0
+                    && prefill_config.worker_stall_max_timeouts > 0))
+        {
+            // Keep detecting stalls even when no new traffic arrives.
+            let registry = Arc::downgrade(workers);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tick.tick().await;
+                    let Some(registry) = registry.upgrade() else {
+                        break;
+                    };
+                    for worker in registry.get_prefill_workers() {
+                        if let Some(tracker) = worker.stall_tracker() {
+                            tracker.check(worker.url(), worker.load(), &prefill_config);
+                            tracker.gauge(worker.url());
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn handle_server_selection_error(error: String) -> Response {
@@ -296,6 +334,8 @@ impl PDRouter {
         // Clone request once outside the retry loop, then use Arc to share across attempts
         // This avoids O(retries) clones by sharing the same data
         let shared_request = Arc::new(original_request.clone());
+        let failed = Mutex::new(HashSet::<String>::new());
+        let failed = &failed;
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             {
@@ -304,13 +344,13 @@ impl PDRouter {
                     let shared_request = Arc::clone(&shared_request);
                     let context = context.clone();
                     async move {
-                        let (prefill, decode) = match self
+                        let (prefill, decode, probe) = match self
                             .select_pd_pair(
                                 context.request_text.as_deref(),
                                 context.model_id,
                                 context.headers.as_ref(),
+                                Some(&failed.lock()),
                             )
-                            .await
                         {
                             Ok(pair) => pair,
                             Err(e) => {
@@ -349,28 +389,26 @@ impl PDRouter {
                                 context,
                                 Arc::clone(&prefill),
                                 Arc::clone(&decode),
-                                start_time,
+                                probe,
                             )
                             .await;
 
                         let status = response.status();
                         let not_error = status.is_success() || status.is_client_error();
-                        prefill.record_outcome(not_error);
-                        decode.record_outcome(not_error);
-
-                        // Record worker errors for server errors (5xx)
+                        let worker_type = if response.extensions().get::<PrefillFailure>().is_some() {
+                            failed.lock().insert(prefill.url().to_owned());
+                            // Local phase deadlines use soft quarantine. Opening every
+                            // hard circuit here would defeat cluster-wide fail-open.
+                            if status != StatusCode::GATEWAY_TIMEOUT {
+                                prefill.record_outcome(not_error);
+                            }
+                            metrics_labels::WORKER_PREFILL
+                        } else {
+                            decode.record_outcome(not_error);
+                            metrics_labels::WORKER_DECODE
+                        };
                         if status.is_server_error() {
-                            let error_type = error_type_from_status(status);
-                            Metrics::record_worker_error(
-                                metrics_labels::WORKER_PREFILL,
-                                metrics_labels::CONNECTION_HTTP,
-                                error_type,
-                            );
-                            Metrics::record_worker_error(
-                                metrics_labels::WORKER_DECODE,
-                                metrics_labels::CONNECTION_HTTP,
-                                error_type,
-                            );
+                            Metrics::record_worker_error(worker_type, metrics_labels::CONNECTION_HTTP, error_type_from_status(status));
                         }
 
                         response
@@ -420,7 +458,7 @@ impl PDRouter {
         &self,
         res: reqwest::Response,
         context: &PDRequestContext<'_>,
-        prefill: Arc<dyn Worker>,
+        decode_guard: WorkerLoadGuard,
         decode: Arc<dyn Worker>,
     ) -> Response {
         let status = res.status();
@@ -455,7 +493,7 @@ impl PDRouter {
                 context.return_logprob,
                 Some(decode_url),
                 Some(response_headers),
-                prefill,
+                decode_guard,
                 decode,
             )
         } else {
@@ -538,14 +576,10 @@ impl PDRouter {
         context: PDRequestContext<'_>,
         prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
-        _start_time: Instant,
+        probe: Option<Probe>,
     ) -> Response {
-        // For non-streaming: use guard for automatic load management
-        // For streaming: load will be managed in create_streaming_response
-        let _prefill_guard =
-            (!context.is_stream).then(|| WorkerLoadGuard::new(prefill.clone(), headers));
-        let _decode_guard =
-            (!context.is_stream).then(|| WorkerLoadGuard::new(decode.clone(), headers));
+        let prefill_guard = WorkerLoadGuard::new(prefill.clone(), headers);
+        let decode_guard = WorkerLoadGuard::new(decode.clone(), headers);
 
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
@@ -569,16 +603,63 @@ impl PDRouter {
             false,
         );
 
-        // Send both requests concurrently and wait for both
-        // Note: Using borrowed references avoids heap allocation
         events::RequestPDSentEvent {
             prefill_url: prefill.url(),
             decode_url: decode.url(),
         }
         .emit();
 
-        let (prefill_result, decode_result) =
-            tokio::join!(prefill_request.send(), decode_request.send());
+        // Only Prefill is timed. try_join drops the Decode send (or its
+        // already received response body) immediately on Prefill failure.
+        let prefill_phase = async {
+            let phase = async {
+                let result = prefill_request.send().await;
+                if result.is_ok() {
+                    if let Some(tracker) = prefill.stall_tracker() {
+                        tracker.progress();
+                    }
+                }
+                self.process_prefill_response(result, prefill.url(), context.return_logprob)
+                    .await
+            };
+            let seconds = self.prefill_config.prefill_timeout_secs;
+            let result = if seconds == 0 {
+                phase.await
+            } else {
+                match tokio::time::timeout(Duration::from_secs(seconds), phase).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        if let Some(tracker) = prefill.stall_tracker() {
+                            tracker.timeout(prefill.url(), &self.prefill_config);
+                        }
+                        Err(error::create_error(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "prefill_timeout",
+                            "Prefill deadline exceeded",
+                        ))
+                    }
+                }
+            };
+            drop(prefill_guard);
+            if result.is_ok() {
+                prefill.record_outcome(true);
+                if let Some(probe) = probe {
+                    probe.recovered(prefill.url());
+                } else if let Some(tracker) = prefill.stall_tracker() {
+                    tracker.success();
+                }
+            }
+            result
+        };
+        let ((_, prefill_body), decode_result) = match tokio::try_join!(prefill_phase, async {
+            Ok::<_, Response>(decode_request.send().await)
+        }) {
+            Ok(pair) => pair,
+            Err(mut response) => {
+                response.extensions_mut().insert(PrefillFailure);
+                return response;
+            }
+        };
 
         events::RequestReceivedEvent {}.emit();
 
@@ -597,33 +678,9 @@ impl PDRouter {
                     );
 
                     return self
-                        .handle_decode_error_response(res, &context, prefill, decode)
+                        .handle_decode_error_response(res, &context, decode_guard, decode)
                         .await;
                 }
-
-                // Process prefill response
-                let prefill_body = if context.return_logprob {
-                    match self
-                        .process_prefill_response(
-                            prefill_result,
-                            prefill.url(),
-                            context.return_logprob,
-                        )
-                        .await
-                    {
-                        Ok((_, body)) => body,
-                        Err(error_response) => return error_response,
-                    }
-                } else {
-                    // Even if we don't need logprobs, we should check prefill status
-                    match self
-                        .process_prefill_response(prefill_result, prefill.url(), false)
-                        .await
-                    {
-                        Ok((_, body)) => body,
-                        Err(error_response) => return error_response,
-                    }
-                };
 
                 if context.is_stream {
                     // Streaming response
@@ -647,7 +704,7 @@ impl PDRouter {
                         context.return_logprob,
                         None,
                         Some(response_headers),
-                        prefill,
+                        decode_guard,
                         decode,
                     )
                 } else {
@@ -700,12 +757,13 @@ impl PDRouter {
         prefill_policy.needs_request_text() || decode_policy.needs_request_text()
     }
 
-    async fn select_pd_pair(
+    fn select_pd_pair(
         &self,
         request_text: Option<&str>,
         model_id: Option<&str>,
         headers: Option<&HeaderMap>,
-    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), String> {
+        failed: Option<&HashSet<String>>,
+    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>, Option<Probe>), String> {
         let effective_model_id = if !self.enable_igw { None } else { model_id };
 
         debug!(
@@ -743,17 +801,17 @@ impl PDRouter {
             .worker_registry
             .get_hash_ring(effective_model_id.unwrap_or(UNKNOWN_MODEL_ID));
 
-        let prefill = Self::pick_worker_by_policy_arc(
-            &prefill_workers,
+        let (prefill, probe) = self.pick_prefill(
+            prefill_workers,
             &*prefill_policy,
             request_text,
             headers,
             hash_ring.clone(),
-            "prefill",
+            failed,
         )?;
 
         let decode = Self::pick_worker_by_policy_arc(
-            &decode_workers,
+            decode_workers,
             &*decode_policy,
             request_text,
             headers,
@@ -776,11 +834,74 @@ impl PDRouter {
             decode_policy.name(),
         );
 
-        Ok((prefill, decode))
+        Ok((prefill, decode, probe))
+    }
+
+    fn pick_prefill(
+        &self,
+        mut workers: Vec<Arc<dyn Worker>>,
+        policy: &dyn LoadBalancingPolicy,
+        request_text: Option<&str>,
+        headers: Option<&HeaderMap>,
+        hash_ring: Option<Arc<HashRing>>,
+        failed: Option<&HashSet<String>>,
+    ) -> Result<(Arc<dyn Worker>, Option<Probe>), String> {
+        let cfg = &self.prefill_config;
+        workers.retain(|w| w.is_available());
+        let mut eligible = Vec::with_capacity(workers.len());
+        for worker in &workers {
+            if let Some(tracker) = worker.stall_tracker() {
+                tracker.check(worker.url(), worker.load(), cfg);
+                if tracker.quarantined() {
+                    // Health checks cannot consume or recover a probe. Give expired
+                    // workers a chance even if old requests still inflate load.
+                    if failed.is_some_and(|set| !set.contains(worker.url())) {
+                        if let Some(probe) = tracker.probe(cfg) {
+                            return Ok((worker.clone(), Some(probe)));
+                        }
+                    }
+                    continue;
+                }
+            }
+            eligible.push(worker.clone());
+        }
+
+        let fail_open = eligible.is_empty();
+        if fail_open {
+            eligible = workers;
+        }
+        if let Some(set) = failed {
+            if !set.is_empty() && eligible.iter().any(|w| !set.contains(w.url())) {
+                eligible.retain(|w| !set.contains(w.url()));
+            }
+        }
+        let cap = cfg.max_inflight_per_prefill;
+        let mut least = fail_open;
+        if cap > 0 && !fail_open {
+            let under: Vec<_> = eligible
+                .iter()
+                .filter(|w| w.load() < cap)
+                .cloned()
+                .collect();
+            if under.is_empty() {
+                least = true;
+            } else {
+                eligible = under;
+            }
+        }
+        let selected = Self::pick_worker_by_policy_arc(
+            eligible,
+            if least { &LeastLoadPolicy } else { policy },
+            request_text,
+            headers,
+            hash_ring,
+            "prefill",
+        )?;
+        Ok((selected, None))
     }
 
     fn pick_worker_by_policy_arc(
-        workers: &[Arc<dyn Worker>],
+        mut workers: Vec<Arc<dyn Worker>>,
         policy: &dyn LoadBalancingPolicy,
         request_text: Option<&str>,
         headers: Option<&HeaderMap>,
@@ -794,13 +915,8 @@ impl PDRouter {
             ));
         }
 
-        let available_workers: Vec<Arc<dyn Worker>> = workers
-            .iter()
-            .filter(|w| w.is_available())
-            .cloned()
-            .collect();
-
-        if available_workers.is_empty() {
+        workers.retain(|w| w.is_available());
+        if workers.is_empty() {
             return Err(format!(
                 "No available {} workers (all circuits open or unhealthy)",
                 worker_type
@@ -809,7 +925,7 @@ impl PDRouter {
 
         let selected_idx = policy
             .select_worker(
-                &available_workers,
+                &workers,
                 &SelectWorkerInfo {
                     request_text,
                     tokens: None, // HTTP doesn't have tokens, use gRPC for PrefixHash
@@ -825,7 +941,7 @@ impl PDRouter {
                 )
             })?;
 
-        Ok(available_workers[selected_idx].clone())
+        Ok(workers[selected_idx].clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -837,7 +953,7 @@ impl PDRouter {
         return_logprob: bool,
         decode_url: Option<String>,
         headers: Option<HeaderMap>,
-        prefill: Arc<dyn Worker>,
+        decode_guard: WorkerLoadGuard,
         decode: Arc<dyn Worker>,
     ) -> Response {
         use crate::core::AttachedBody;
@@ -881,10 +997,6 @@ impl PDRouter {
         let body = Body::from_stream(stream);
 
         let worker_url = decode.url().to_owned();
-        let guards = vec![
-            WorkerLoadGuard::new(prefill, headers.as_ref()),
-            WorkerLoadGuard::new(decode, headers.as_ref()),
-        ];
 
         let mut response = Response::new(body);
         response
@@ -896,7 +1008,7 @@ impl PDRouter {
         response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         *response.headers_mut() = response_headers;
 
-        AttachedBody::wrap_response(response, guards)
+        AttachedBody::wrap_response(response, decode_guard)
     }
 
     // Helper to process non-streaming decode response with logprob merging
@@ -1019,25 +1131,13 @@ impl PDRouter {
             return Err(error_response);
         }
 
-        // Read prefill body if needed for logprob merging
-        let prefill_body = if return_logprob {
-            match prefill_response.bytes().await {
-                Ok(body) => Some(body),
-                Err(e) => {
-                    warn!("Failed to read prefill response body for logprobs: {}", e);
-                    None
-                }
-            }
-        } else {
-            // For non-logprob requests, just consume the response without storing
-            debug!("Consuming prefill response body (non-logprob request)");
-            match prefill_response.bytes().await {
-                Ok(_) => debug!("Prefill response consumed successfully"),
-                Err(e) => warn!("Error consuming prefill response: {}", e),
-            }
-            None
-        };
-
+        let body = prefill_response.bytes().await.map_err(|e| {
+            error::bad_gateway(
+                "prefill_read_failed",
+                format!("Prefill response failed: {e}"),
+            )
+        })?;
+        let prefill_body = return_logprob.then_some(body);
         Ok((prefill_status, prefill_body))
     }
 
@@ -1148,7 +1248,7 @@ impl RouterTrait for PDRouter {
         // Note: This endpoint actually causes the model to generate tokens, so we only test one pair
 
         // Select a random worker pair using the policy
-        let (prefill, decode) = match self.select_pd_pair(None, None, None).await {
+        let (prefill, decode, _) = match self.select_pd_pair(None, None, None, None) {
             Ok(pair) => pair,
             Err(e) => {
                 return error::service_unavailable(
@@ -1399,6 +1499,7 @@ mod tests {
             policy_registry,
             client: Client::new(),
             retry_config: RetryConfig::default(),
+            prefill_config: PrefillConfig::default(),
             api_key: Some("test_api_key".to_string()),
             enable_igw: false,
         }
@@ -1410,6 +1511,299 @@ mod tests {
             .build();
         worker.set_healthy(healthy);
         Box::new(worker)
+    }
+
+    fn prefill(url: &str) -> Arc<dyn Worker> {
+        Arc::from(create_test_worker(
+            url.to_owned(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            true,
+        ))
+    }
+
+    #[test]
+    fn live_load_beats_stale_prefill_queue_and_retries_avoid_failed_urls() {
+        use crate::policies::PowerOfTwoPolicy;
+        let router = create_test_pd_router();
+        let busy = prefill("http://busy");
+        let idle = prefill("http://idle");
+        let _guard = WorkerLoadGuard::new(busy.clone(), None);
+        let workers = vec![busy.clone(), idle.clone()];
+        let power = PowerOfTwoPolicy::new();
+        power.update_loads(&[(busy.url().to_owned(), 0), (idle.url().to_owned(), 99)].into());
+        for policy in [&power as &dyn LoadBalancingPolicy, &LeastLoadPolicy] {
+            let pick = |failed: &HashSet<String>| {
+                router
+                    .pick_prefill(workers.clone(), policy, None, None, None, Some(failed))
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(pick(&HashSet::new()).url(), idle.url());
+            assert_eq!(
+                pick(&HashSet::from([idle.url().to_owned()])).url(),
+                busy.url()
+            );
+        }
+    }
+
+    #[test]
+    fn load_policies_exclude_quarantine_and_fail_open_without_a_router() {
+        let a = prefill("http://a");
+        let b = prefill("http://b");
+        let cfg = PrefillConfig {
+            worker_stall_max_timeouts: 1,
+            ..Default::default()
+        };
+        let workers = vec![a.clone(), b.clone()];
+        b.increment_load();
+        let power = crate::policies::PowerOfTwoPolicy::new();
+        power.update_loads(&[(a.url().to_owned(), 0), (b.url().to_owned(), 1)].into());
+        let assert_selected = |index| {
+            for policy in [&power as &dyn LoadBalancingPolicy, &LeastLoadPolicy] {
+                assert_eq!(
+                    policy.select_worker(&workers, &SelectWorkerInfo::default()),
+                    Some(index)
+                );
+            }
+        };
+        a.stall_tracker().unwrap().timeout(a.url(), &cfg);
+        assert_selected(1);
+        b.stall_tracker().unwrap().timeout(b.url(), &cfg);
+        assert_selected(0);
+    }
+
+    #[test]
+    fn cap_and_quarantine_fail_open_to_lowest_available_load() {
+        let mut router = create_test_pd_router();
+        router.prefill_config.max_inflight_per_prefill = 1;
+        router.prefill_config.worker_stall_max_timeouts = 1;
+        let a = prefill("http://a");
+        let b = prefill("http://b");
+        let unhealthy = prefill("http://unhealthy");
+        unhealthy.set_healthy(false);
+        let pick = || {
+            router
+                .pick_prefill(
+                    vec![a.clone(), b.clone(), unhealthy.clone()],
+                    &crate::policies::RoundRobinPolicy::new(),
+                    None,
+                    None,
+                    None,
+                    Some(&HashSet::new()),
+                )
+                .unwrap()
+                .0
+        };
+        a.increment_load();
+        assert_eq!(pick().url(), b.url());
+        a.increment_load();
+        b.increment_load();
+        assert_eq!(pick().url(), b.url());
+        b.stall_tracker()
+            .unwrap()
+            .timeout(b.url(), &router.prefill_config);
+        assert_eq!(pick().url(), a.url());
+        a.stall_tracker()
+            .unwrap()
+            .timeout(a.url(), &router.prefill_config);
+        assert_eq!(pick().url(), b.url());
+    }
+
+    async fn mock_worker(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    const CHAT: &str = "/v1/chat/completions";
+
+    async fn chat(router: &PDRouter, stream: bool) -> Response {
+        router
+            .execute_dual_dispatch(
+                None,
+                &json!({"stream": stream}),
+                PDRequestContext {
+                    route: CHAT,
+                    batch_size: None,
+                    is_stream: stream,
+                    return_logprob: false,
+                    request_text: None,
+                    model_id: None,
+                    headers: None,
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn watchdog_quarantines_without_new_traffic_then_only_one_probe_recovers() {
+        let mut router = create_test_pd_router();
+        router.prefill_config.worker_stall_timeout_secs = 1;
+        router.prefill_config.worker_quarantine_secs = 1;
+        let stalled = prefill("http://stalled");
+        let peer = prefill("http://peer");
+        let _active: Vec<_> = (0..4)
+            .map(|_| WorkerLoadGuard::new(stalled.clone(), None))
+            .collect();
+        router.worker_registry.register(stalled.clone());
+        router.worker_registry.register(peer.clone());
+        PDRouter::monitor_prefill(&router.worker_registry, router.prefill_config);
+        let tracker = stalled.stall_tracker().unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !tracker.quarantined() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(stalled.is_healthy());
+        let pick = || {
+            router
+                .pick_prefill(
+                    vec![stalled.clone(), peer.clone()],
+                    &LeastLoadPolicy,
+                    None,
+                    None,
+                    None,
+                    Some(&HashSet::new()),
+                )
+                .unwrap()
+        };
+        assert_eq!(pick().0.url(), peer.url());
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        let (worker, probe) = pick();
+        assert_eq!(worker.url(), stalled.url());
+        assert_eq!(pick().0.url(), peer.url());
+        probe.unwrap().recovered(worker.url());
+        assert!(!tracker.quarantined());
+    }
+
+    #[tokio::test]
+    async fn hung_prefill_cancels_decode_and_recovers_via_healthy_peer() {
+        use axum::routing::{get, post};
+        let mut router = create_test_pd_router();
+        router.client = Client::builder().no_proxy().build().unwrap();
+        router.prefill_config.prefill_timeout_secs = 1;
+        router.prefill_config.worker_stall_max_timeouts = 1;
+        router.retry_config.max_retries = 1;
+
+        let hung = mock_worker(
+            axum::Router::new()
+                .route("/health", get(|| async { "ok" }))
+                .route(CHAT, post(|| std::future::pending::<String>())),
+        )
+        .await;
+        assert_eq!(
+            router
+                .client
+                .get(format!("{hung}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let bad = prefill(&hung);
+        router.worker_registry.register(bad.clone());
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        let decode_url = mock_worker(axum::Router::new().route(
+            CHAT,
+            post(move || {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    if n == 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    "decoded"
+                }
+            }),
+        ))
+        .await;
+        let decode: Arc<dyn Worker> =
+            Arc::from(create_test_worker(decode_url, WorkerType::Decode, true));
+        router.worker_registry.register(decode.clone());
+        let response = tokio::time::timeout(Duration::from_secs(3), chat(&router, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!((bad.load(), decode.load()), (0, 0));
+        assert!(bad.stall_tracker().unwrap().quarantined());
+        let healthy = mock_worker(axum::Router::new().route(CHAT, post(|| async { "ok" }))).await;
+        router.worker_registry.register(prefill(&healthy));
+        assert_eq!(chat(&router, false).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn successful_prefill_does_not_limit_decode_duration() {
+        use axum::routing::post;
+        let mut router = create_test_pd_router();
+        router.client = Client::builder().no_proxy().build().unwrap();
+        router.prefill_config.prefill_timeout_secs = 1;
+        router.retry_config.max_retries = 1;
+        let fast = mock_worker(axum::Router::new().route(CHAT, post(|| async { "ok" }))).await;
+        let slow = mock_worker(axum::Router::new().route(
+            CHAT,
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                "decoded"
+            }),
+        ))
+        .await;
+        let prefill = prefill(&fast);
+        let decode: Arc<dyn Worker> = Arc::from(create_test_worker(slow, WorkerType::Decode, true));
+        router.worker_registry.register(prefill.clone());
+        router.worker_registry.register(decode.clone());
+        let response = chat(&router, true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!((prefill.load(), decode.load()), (0, 1));
+        drop(response);
+        assert_eq!(decode.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn timeout_after_headers_retries_on_another_prefill_before_quarantine() {
+        use axum::routing::post;
+        let mut router = create_test_pd_router();
+        router.client = Client::builder().no_proxy().build().unwrap();
+        router.prefill_config.prefill_timeout_secs = 1;
+        router.retry_config.max_retries = 2;
+        router
+            .policy_registry
+            .set_prefill_policy(Arc::new(LeastLoadPolicy));
+        let first = mock_worker(axum::Router::new().route(
+            CHAT,
+            post(|| async {
+                Body::from_stream(futures_util::stream::pending::<
+                    Result<bytes::Bytes, std::io::Error>,
+                >())
+            }),
+        ))
+        .await;
+        let peer = mock_worker(axum::Router::new().route(CHAT, post(|| async { "ok" }))).await;
+        let decode =
+            mock_worker(axum::Router::new().route(CHAT, post(|| async { "decoded" }))).await;
+        let bad = prefill(&first);
+        let good = prefill(&peer);
+        let _busy = WorkerLoadGuard::new(good.clone(), None);
+        router.worker_registry.register(bad.clone());
+        router.worker_registry.register(good);
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                decode,
+                WorkerType::Decode,
+                true,
+            )));
+        let start = Instant::now();
+        assert_eq!(chat(&router, false).await.status(), StatusCode::OK);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert!(!bad.stall_tracker().unwrap().quarantined());
     }
 
     #[tokio::test]
@@ -1437,10 +1831,10 @@ mod tests {
         router.worker_registry.register(Arc::from(healthy_worker));
         router.worker_registry.register(Arc::from(decode_worker));
 
-        let result = router.select_pd_pair(None, None, None).await;
+        let result = router.select_pd_pair(None, None, None, None);
 
         assert!(result.is_ok());
-        let (prefill, _decode) = result.unwrap();
+        let (prefill, _decode, _) = result.unwrap();
 
         assert_eq!(prefill.url(), "http://healthy");
         assert!(prefill.is_healthy());
@@ -1450,7 +1844,7 @@ mod tests {
     async fn test_empty_worker_lists() {
         let router = create_test_pd_router();
 
-        let result = router.select_pd_pair(None, None, None).await;
+        let result = router.select_pd_pair(None, None, None, None);
 
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("No prefill workers available"));
@@ -1524,12 +1918,12 @@ mod tests {
                 false,
                 None,
                 None,
-                prefill_ref.clone(),
+                WorkerLoadGuard::new(decode_ref.clone(), None),
                 decode_ref.clone(),
             );
 
-            // Guards are now attached to response body, so load should be 1
-            assert_eq!(prefill_ref.load(), 1);
+            // Only Decode stays active while the response is streaming.
+            assert_eq!(prefill_ref.load(), 0);
             assert_eq!(decode_ref.load(), 1);
 
             tx.send(bytes::Bytes::from("test data")).unwrap();
@@ -1537,16 +1931,16 @@ mod tests {
             sleep(Duration::from_millis(10)).await;
 
             // Load still 1 while response body exists
-            assert_eq!(prefill_ref.load(), 1);
+            assert_eq!(prefill_ref.load(), 0);
             assert_eq!(decode_ref.load(), 1);
 
             drop(tx);
 
-            // Response (and its body with guards) dropped here
+            // Dropping the body releases the Decode guard.
             drop(response);
         }
 
-        // Guards dropped when response dropped
+        // Both phases are complete.
         assert_eq!(prefill_ref.load(), 0);
         assert_eq!(decode_ref.load(), 0);
     }

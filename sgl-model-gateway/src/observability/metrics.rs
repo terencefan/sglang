@@ -225,6 +225,18 @@ pub(crate) fn init_metrics() {
         "smg_worker_requests_active",
         "Currently running requests per worker"
     );
+    describe_counter!(
+        "smg_worker_prefill_timeouts_total",
+        "HTTP PD Prefill phase deadlines exceeded per worker"
+    );
+    describe_gauge!(
+        "smg_worker_quarantined",
+        "Worker soft quarantine including half-open probes (1=quarantined, 0=available)"
+    );
+    describe_counter!(
+        "smg_worker_stall_evictions_total",
+        "Worker soft quarantine transitions by reason"
+    );
     describe_gauge!(
         "smg_worker_health",
         "Worker health status (1=healthy, 0=unhealthy)"
@@ -1200,6 +1212,8 @@ impl Metrics {
         gauge!("smg_worker_cb_consecutive_failures", "worker" => Arc::clone(&worker)).set(0.0);
         gauge!("smg_worker_cb_consecutive_successes", "worker" => Arc::clone(&worker)).set(0.0);
         gauge!("smg_worker_requests_active", "worker" => Arc::clone(&worker)).set(0.0);
+
+        gauge!("smg_worker_quarantined", "worker" => Arc::clone(&worker), "worker_type" => "prefill").set(0.0);
 
         // Zero for these metrics have special valid meaning, thus we set to -1 temporarily
         // (and will remove them completely after https://github.com/metrics-rs/metrics/issues/653)

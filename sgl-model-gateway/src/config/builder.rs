@@ -170,6 +170,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn prefill_config(mut self, config: super::PrefillConfig) -> Self {
+        self.config.prefill = config;
+        self
+    }
+
     pub fn request_timeout_secs(mut self, timeout: u64) -> Self {
         self.config.request_timeout_secs = timeout;
         self
