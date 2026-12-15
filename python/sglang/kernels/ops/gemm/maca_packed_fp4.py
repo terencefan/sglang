@@ -18,14 +18,19 @@ def _gemm(A, AS, B, BS, C, IDX,
           C0: tl.constexpr, C1: tl.constexpr,
           A_FP8: tl.constexpr, A_PACKED_SCALE: tl.constexpr,
           B_UE8M0: tl.constexpr,
-          BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
-    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+          BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, COMPACT: tl.constexpr = False):
+    tile = tl.program_id(0)
+    if COMPACT:
+        # Triples are (expert, first live row in this tile, end of expert).
+        expert = tl.load(IDX + tile * 3)
+        rows = tl.load(IDX + tile * 3 + 1) + tl.arange(0, BM)
+        mask_m = rows < tl.load(IDX + tile * 3 + 2)
+    else:
+        rows = tile * BM + tl.arange(0, BM)
+        expert = tl.load(IDX + tile * BM)
+        mask_m = (rows < M) & (tl.load(IDX + rows, rows < M, -1) >= 0)
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
-    expert = tl.load(IDX + tl.program_id(0) * BM)
     valid = expert >= 0
-    # Segments are 128-aligned, hence a tile never crosses expert ownership.
-    row_experts = tl.load(IDX + rows, rows < M, -1)
-    mask_m = (rows < M) & (row_experts >= 0)
     acc = tl.zeros((BM, BN), tl.float32)
     if valid:
         for start in range(tl.cdiv(K, BK)):
@@ -59,8 +64,9 @@ def _gemm(A, AS, B, BS, C, IDX,
                 scale_b = raw_scale.to(tl.float32)
             b = value * scale_b
             acc += tl.dot(a.to(tl.bfloat16), b.to(tl.bfloat16))
+    store_rows = mask_m if COMPACT else rows < M
     tl.store(C + rows[:, None] * C0 + cols[None, :] * C1, acc,
-             (rows[:, None] < M) & (cols[None, :] < N))
+             store_rows[:, None] & (cols[None, :] < N))
 
 
 def grouped_gemm(lhs, rhs, out, m_indices, *, recipe_a=None, recipe_b=None):
@@ -94,3 +100,40 @@ def grouped_gemm(lhs, rhs, out, m_indices, *, recipe_a=None, recipe_b=None):
         bool(is_fp8 and sa.dtype == torch.int32), sb.dtype == torch.uint8,
         16, 64, 32, num_warps=4, num_stages=2,
     )
+
+def pack_compact(hidden, ids, experts):
+    """Sort assignments once and construct exact expert ranges for both GEMMs."""
+    if ids.numel() <= 512:
+        rows = torch.arange(ids.numel(), dtype=torch.int32, device=ids.device)
+        flat_ids = ids.flatten().int()
+        owners = torch.where((flat_ids >= 0) & (flat_ids < experts), flat_ids, -1)
+        metadata = torch.stack((owners, rows, rows + 1), dim=1)
+        return hidden.repeat_interleave(ids.shape[1], dim=0), rows.reshape_as(ids), metadata
+    flat = ids.flatten().long()
+    valid = (flat >= 0) & (flat < experts)
+    ordered, permutation = torch.sort(torch.where(valid, flat, experts), stable=True)
+    boundaries = torch.searchsorted(ordered, torch.arange(experts + 1, device=ids.device))
+    counts = boundaries.diff()
+    tiles = (counts + 15) // 16
+    owners = torch.repeat_interleave(torch.arange(experts, device=ids.device), tiles)
+    tile_base = tiles.cumsum(0) - tiles
+    first = boundaries[owners] + 16 * (torch.arange(owners.numel(), device=ids.device) - tile_base[owners])
+    metadata = torch.stack((owners, first, boundaries[owners + 1]), dim=1).int().contiguous()
+    inverse = torch.empty_like(permutation)
+    inverse.scatter_(0, permutation, torch.arange(flat.numel(), device=ids.device))
+    return hidden.index_select(0, permutation // ids.shape[1]), inverse.int().reshape_as(ids), metadata
+
+
+def compact_gemm(lhs, rhs, out, tiles):
+    a, _ = lhs
+    b, sb = rhs
+    m, k = a.shape
+    groups, n, packed_k = b.shape
+    if a.dtype != torch.bfloat16 or packed_k * 2 != k or sb.shape != (groups, n, k // 32):
+        raise ValueError("Invalid compact BF16/FP4 operands")
+    out.zero_()  # Includes ignored assignments at the tail.
+    if tiles.shape[0]:
+        _gemm[(tiles.shape[0], triton.cdiv(n, 64))](
+            a, a, b, sb, out, tiles, m, n, k, *a.stride(), 0, 0,
+            *b.stride(), *sb.stride(), *out.stride(), False, False,
+            sb.dtype == torch.uint8, 16, 64, 32, True, num_warps=4, num_stages=2)
