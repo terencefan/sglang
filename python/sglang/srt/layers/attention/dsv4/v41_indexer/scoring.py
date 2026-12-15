@@ -416,6 +416,7 @@ class DecodeScores(msgspec.Struct, frozen=True):
     lens: torch.Tensor  # [bs]
     slots: Optional[torch.Tensor]  # [bs, lmax]; paged INT8 selects via page table
     scores: torch.Tensor  # [bs, lmax]
+    direct_ratio: int = 0  # slots aliases req_to_token when nonzero
 
 
 def prefill_requests(
@@ -586,10 +587,16 @@ def decode_scores(
         return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=None, scores=scores)
 
     from .index_slots import slots as prepare_slots
-    slots = prepare_slots(req_to_token,req,lens,lmax,ratio)
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
+    direct = 0
+    if _is_maca and inputs.is_verify:
+        from sglang.kernels.ops.attention.dsv4.fp4_indexer_maca import direct_slots_enabled
+
+        if direct_slots_enabled(q, req, req_to_token, ratio):
+            direct = ratio
+    slots = req_to_token if direct else prepare_slots(req_to_token, req, lens, lmax, ratio)
     scores = fp4_index_logits_decode(
         q,
         weights,
@@ -597,8 +604,9 @@ def decode_scores(
         lens,
         table,
         table.shape[1] // kind.slot_bytes(indexer.index_head_dim), req=req,
+        **(dict(direct_ratio=direct, direct_length=lmax) if direct else {}),
     )
-    return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
+    return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores, direct_ratio=direct)
 
 
 def write_decode(inputs: DecodeInputs, d: DecodeScores, idx: torch.Tensor) -> None:
@@ -606,12 +614,19 @@ def write_decode(inputs: DecodeInputs, d: DecodeScores, idx: torch.Tensor) -> No
     k = idx.shape[1]
     if idx.shape[1] <= 2048 and idx.stride(1)==1 and d.slots.stride(1)==1 and inputs.out_page_indices.stride(1)==1 and (inputs.out_raw_indices is None or inputs.out_raw_indices.stride(1)==1):
         from .index_write import write_sorted
-        write_sorted(idx,d.lens,d.slots,inputs.out_page_indices,inputs.out_raw_indices)
+        write_sorted(idx, d.lens, d.slots, inputs.out_page_indices, inputs.out_raw_indices,
+                     inputs.req_rows if d.direct_ratio else None, d.direct_ratio, d.lmax)
         return
     idx = idx.sort(dim=-1).values
+    if d.direct_ratio:
+        from .index_slots import slots as prepare_slots
+
+        slots = prepare_slots(d.slots, inputs.req_rows, d.lens, d.lmax, d.direct_ratio)
+    else:
+        slots = d.slots
     reach = idx < d.lens[:, None]
     inputs.out_page_indices[: d.bs, :k] = torch.where(
-        reach, d.slots.gather(1, idx.clamp_max(d.lmax - 1)), -1
+        reach, slots.gather(1, idx.clamp_max(d.lmax - 1)), -1
     ).to(torch.int32)
     if inputs.out_raw_indices is not None:
         inputs.out_raw_indices[: d.bs, :k] = torch.where(reach, idx, -1).to(torch.int32)

@@ -740,6 +740,10 @@ def test_all_c550_intra_repo_imports_resolve():
         "sglang/kernels/ops/attention/dsv4/fp4_indexer_maca.py",
         "sglang/kernels/ops/attention/dsv4/maca_fp8_sparse_decode.py",
         "sglang/kernels/ops/gemm/c550_dense.py",
+        "sglang/kernels/ops/layernorm/hc_combine_norm.py",
+        "sglang/kernels/ops/layernorm/mhc.py",
+        "sglang/srt/models/deepseek_v4.py",
+        "sglang/srt/models/deepseek_v4_dspark.py",
         "sglang/kernels/ops/gemm/c550_multitile.py",
         "sglang/kernels/ops/gemm/fp8_kernel.py",
         "sglang/kernels/ops/gemm/maca_packed_fp4.py",
@@ -772,6 +776,8 @@ def test_all_c550_intra_repo_imports_resolve():
         "sglang/srt/mem_cache/unified_cache/linker_mla_dedup.py",
         "sglang/srt/mem_cache/unified_cache/unified_cache_linker.py",
         "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py",
+        "sglang/srt/speculative/dflash_info.py",
+        "sglang/srt/speculative/dspark_components/dspark_verify.py",
     ]
 
     cache_exports: dict[Path, set[str]] = {}

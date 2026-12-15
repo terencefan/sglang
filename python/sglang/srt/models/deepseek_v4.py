@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -3274,6 +3275,30 @@ class DeepseekV4DecoderLayer(nn.Module):
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
             if (
+                "metax" in torch.__version__
+                and os.environ.get("SGLANG_C550_HC_NORM") == "1"
+                and x.is_cuda
+                and 0 < x.shape[0] <= 32
+                and x.shape[1:] == (4, 5120)
+                and x_flat.stride(1) == 1
+                and x.dtype == norm.weight.dtype == torch.bfloat16
+                and apply_pre.shape == (x.shape[0], 4)
+                and apply_pre.stride(1) == 1
+                and norm.weight.is_contiguous()
+                and not quantize
+                and not norm.fused_quant
+                and not norm.return_quant_tuple
+                and not norm.cast_x_before_out_mul
+                and norm.variance_size_override is None
+                and not is_batch_invariant_mode_enabled()
+            ):
+                from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
+
+                return hc_combine_norm(
+                    x_flat, apply_pre, norm.weight, norm.variance_epsilon
+                )
+
+            if (
                 x.is_cuda
                 and get_platform().is_blackwell
                 and (
@@ -3330,7 +3355,15 @@ class DeepseekV4DecoderLayer(nn.Module):
             x.is_cuda
             and torch.version.cuda is not None
             and (
-                get_platform().is_blackwell
+                (
+                    "metax" in torch.__version__
+                    and os.environ.get("SGLANG_C550_HC_SINKHORN") == "1"
+                    and 0 < x.shape[0] <= 32
+                    and x.shape[1:] == (4, 5120)
+                    and self.hc_mult == 4
+                    and self.hc_sinkhorn_iters == 20
+                )
+                or get_platform().is_blackwell
                 or (get_platform().is_sm90 and x.shape[0] == 1)
             )
             and x.dtype == torch.bfloat16
@@ -4959,11 +4992,9 @@ class DeepseekV4Model(nn.Module):
         pre_hc_head = hidden_states.flatten(1)
 
         if self.hc_pre_from_prev_sublayer:
-            from sglang.kernels.ops.layernorm.mhc import hc_combine
+            from sglang.kernels.ops.layernorm.mhc import hc_combine_head
 
-            hidden_states = hc_combine(
-                pre_hc_head.float(), last_pre, self.hc_mult, hidden_states.dtype
-            )
+            hidden_states = hc_combine_head(pre_hc_head, last_pre, self.hc_mult)
         else:
             hidden_states = self.hc_head(
                 hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base

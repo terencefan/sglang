@@ -1065,9 +1065,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         for stage in self.stages:
             x, pre = stage(positions, x, forward_batch, pre)
         if self.hc_pre_from_prev_sublayer:
-            from sglang.kernels.ops.layernorm.mhc import hc_combine
+            from sglang.kernels.ops.layernorm.mhc import hc_combine_head
 
-            x = hc_combine(x.flatten(1).float(), pre, self.hc_mult, x.dtype)
+            x = hc_combine_head(x.flatten(1), pre, self.hc_mult)
 
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 

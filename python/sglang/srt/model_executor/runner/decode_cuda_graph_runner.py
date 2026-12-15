@@ -221,6 +221,34 @@ def build_replay_fb_view(
     )
 
 
+def _fits_mx128(batch: ForwardBatch, width: int) -> bool:
+    """Bound the exclusive end of linear verify without reading device positions."""
+    if batch.positions is None or not batch.positions.numel() or batch.batch_size <= 0:
+        return False
+    spec = batch.spec_info
+    lengths = getattr(spec, "live_seq_lens_cpu", None)
+    extra = width
+    if lengths is None:
+        # GPU-only overlap reserves KV for both pending and current acceptance.
+        lengths = getattr(spec, "verify_alloc_lens_cpu", None)
+        if lengths is not None:
+            extra = 0
+        else:
+            # Some backends already include width here. Overestimating is safe.
+            lengths = batch.seq_lens_cpu
+    if lengths is None:
+        bound = getattr(spec, "candidate_max_seq_len_upper_bound", None)
+        return type(bound) is int and 0 <= bound <= 131072 - width
+    if (
+        lengths.device.type != "cpu"
+        or lengths.ndim != 1
+        or lengths.numel() != batch.batch_size
+        or lengths.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    return all(width <= n + extra <= 131072 for n in lengths.tolist())
+
+
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     """Decode-phase CUDA graph runner.
 
@@ -1545,20 +1573,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._publish_read_done(in_graph=False)
 
             key = self._replay_graph_key
-            if (not self.model_runner.is_draft_worker and self.captured_req_width == 8
-                    and not self.ragged_verify_mode and key.attention_variant is None
-                    and key.size <= 8 and forward_batch.forward_mode.is_target_verify()):
+            if (
+                not self.model_runner.is_draft_worker
+                and self.captured_req_width == 8
+                and not self.ragged_verify_mode
+                and key.attention_variant is None
+                and key.size <= 8
+                and forward_batch.forward_mode.is_target_verify()
+                and _fits_mx128(forward_batch, self.captured_req_width)
+            ):
                 small = dataclasses.replace(key, attention_variant="mx128")
-                positions = forward_batch.positions
-                if positions is not None and positions.numel() and self.backend.can_run(forward_batch, small):
-                    top = int(positions.max().item())
-                    if 0 <= top < 131072:
-                        key = small
-                    seen = self.__dict__.setdefault("_mx_seen", set())
-                    tag = (key.size, key.attention_variant)
-                    if tag not in seen:
-                        seen.add(tag)
-                        print("MX replay", tag, top, flush=True)
+                if self.backend.can_run(forward_batch, small):
+                    key = small
             output = self.backend.replay(key, forward_batch)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:

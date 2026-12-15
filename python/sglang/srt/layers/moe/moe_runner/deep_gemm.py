@@ -866,13 +866,9 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         if self.config.activation == "situ":
             beta = self.config.gemm1_alpha
             limit = self.config.gemm1_clamp_limit
-            if os.environ.get("ELASTIC_PREFILL_MOE_FUSED_SITU") == "1" and gateup_output.dtype == torch.bfloat16 and gateup_output.is_contiguous():
-                from sglang.srt.c550 import moe_fused_situ as _fsitu
-                down_input = _fsitu.fused_situ(gateup_output, beta, limit)
-            else:
-                gate, up = gateup_output.float().chunk(2, dim=-1)
-                gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
-                down_input = (gate * (limit * torch.tanh(up / limit))).to(torch.bfloat16)
+            from sglang.srt.c550 import moe_fused_situ
+
+            down_input = moe_fused_situ.situ(gateup_output, beta, limit)
         else:
             down_input = gateup_output.new_empty((all_tokens, N // 2))
             if self.swiglu_limit is None:

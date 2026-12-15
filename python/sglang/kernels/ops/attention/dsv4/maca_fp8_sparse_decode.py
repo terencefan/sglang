@@ -12,13 +12,32 @@ import triton.language as tl
 
 @triton.jit
 def _gather_single(U8, FP8, BF16, IDS, OUT, LENGTH, MAPPED, WIDTH: tl.constexpr, LIMIT: tl.constexpr, OFFSET: tl.constexpr, HAS_LENGTH: tl.constexpr, PAGE: tl.constexpr, STRIDE: tl.constexpr,
-            OUT_STRIDE: tl.constexpr, FORMAT: tl.constexpr):
+            OUT_STRIDE: tl.constexpr, FORMAT: tl.constexpr, REUSE: tl.constexpr = False):
     row = tl.program_id(0).to(tl.int64)
     token = tl.load(IDS + row).to(tl.int64)
     col = tl.arange(0, 512)
     valid = (token >= 0) & (token < LIMIT)
     if HAS_LENGTH:
         valid &= row % WIDTH < tl.load(LENGTH + row // WIDTH)
+    if REUSE:
+        # Probe the first verify row, never another alias. SWA is commonly
+        # shifted by +/-step. Sorted sparse rows may retain the same column.
+        # Only exact, visible physical IDs can alias. FlashMLA runs after
+        # this grid, so no CTA waits for another CTA to write its KV.
+        step = (row // WIDTH) % 8
+        first = row // (8 * WIDTH) * (8 * WIDTH)
+        limit = WIDTH
+        if HAS_LENGTH:
+            limit = tl.minimum(WIDTH, tl.load(LENGTH + first // WIDTH))
+        if valid & (step != 0):
+            alias = row
+            for sign in tl.static_range(-1, 2):
+                pos = row % WIDTH + sign * step
+                match = tl.load(IDS + first + pos, (pos >= 0) & (pos < limit), -1)
+                alias = tl.where(match == token, first + pos, alias)
+            if alias != row:
+                tl.store(MAPPED + row, alias + OFFSET)
+                return
     tl.store(MAPPED + row, tl.where(valid, row + OFFSET, -1))
     if valid:
         page = token // PAGE
@@ -52,14 +71,14 @@ def _gather_single(U8, FP8, BF16, IDS, OUT, LENGTH, MAPPED, WIDTH: tl.constexpr,
 
 
 
-def gather_single(cache, ids, page, out, format_bytes, length, mapped, limit, offset):
+def gather_single(cache, ids, page, out, format_bytes, length, mapped, limit, offset, reuse=False):
     raw = cache.as_strided((cache.shape[0] * cache.stride(0),), (1,)).view(torch.uint8)
     if ids.numel():
         _gather_single[(ids.numel(),)](
             raw, raw.view(torch.float8_e4m3fn), raw.view(torch.bfloat16), ids, out, length if length is not None else ids, mapped,
             WIDTH=ids.shape[1], LIMIT=limit, OFFSET=offset, HAS_LENGTH=length is not None,
             PAGE=page, STRIDE=cache.stride(0), OUT_STRIDE=out.stride(0),
-            FORMAT=format_bytes, num_warps=4,
+            FORMAT=format_bytes, REUSE=reuse, num_warps=4,
         )
 
 
@@ -132,10 +151,12 @@ def _get_dedup_lib():
         so = _os.environ.get("C550_SPARSE_GATHER_LIBRARY")
         if so and _os.path.isfile(so):
             lib = _ctypes.CDLL(so)
-            fast = _ctypes.CDLL(_os.path.join(_os.path.dirname(so), "shared.cu.so"))
-            fast.dedup_gather_528.argtypes = [_ctypes.c_void_p]*10 + [_ctypes.c_int]*7 + [_ctypes.c_size_t]*2 + [_ctypes.c_void_p]
-            lib.fast = fast
-            lib.dedup_gather_528.argtypes = [_ctypes.c_void_p]*10 + [_ctypes.c_int]*7 + [_ctypes.c_size_t]*2 + [_ctypes.c_void_p]
+            signature = ([_ctypes.c_void_p] * 10 + [_ctypes.c_int] * 7
+                         + [_ctypes.c_size_t] * 2 + [_ctypes.c_void_p])
+            lib.dedup_gather_528.argtypes = signature
+            sibling = _os.path.join(_os.path.dirname(so), "shared.cu.so")
+            lib.fast = _ctypes.CDLL(sibling) if _os.path.isfile(sibling) else lib
+            lib.fast.dedup_gather_528.argtypes = signature
             _DEDUP_LIB = lib
         else:
             _DEDUP_LIB = False
@@ -144,13 +165,46 @@ def _get_dedup_lib():
 def _get_fp8_lut(device):
     lut = _FP8_LUTS.get(device)
     if lut is None:
-        u8 = torch.arange(256, dtype=torch.uint8, device=device)
+        u8 = torch.arange(256, dtype=torch.int32, device=device).to(torch.uint8)
         lut = u8.view(torch.float8_e4m3fn).to(torch.bfloat16).view(torch.uint16).contiguous()
         _FP8_LUTS[device] = lut
     return lut
 
+def _select_library(lib, verify, width, requests):
+    if verify == 8 and width in (128, 512):
+        if requests in (4, 6, 7, 8) or (
+            1 <= requests <= 3 and _os.environ.get("SGLANG_C550_SMALL_DEDUP") == "shared"
+        ):
+            return lib.fast
+    return lib
+
+
+@triton.jit
+def _mask_output(X, IDS, Y, WIDTH: tl.constexpr, BLOCK: tl.constexpr,
+                 SX: tl.constexpr, SH: tl.constexpr, H: tl.constexpr):
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    col = tl.arange(0, BLOCK)
+    ids = tl.load(IDS + row * WIDTH + col, col < WIDTH, -1)
+    active = tl.max(ids, axis=0) >= 0
+    d = tl.arange(0, 512)
+    value = tl.load(X + row * SX + head * SH + d)
+    tl.store(Y + (row * H + head) * 512 + d, tl.where(active, value, 0.0))
+
+
+def _output_only(out, mapped):
+    rows, heads, _ = out.shape
+    width = mapped.shape[-1]
+    result = torch.empty((rows, heads, 512), device=out.device, dtype=out.dtype)
+    _mask_output[(rows, heads)](
+        out, mapped, result, width, triton.next_power_of_2(width),
+        out.stride(0), out.stride(1), heads,
+    )
+    return result.unsqueeze(1), None
+
+
 def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scale,
-           extra_k_cache=None, extra_indices=None, extra_topk_length=None, verify_tokens=1):
+           extra_k_cache=None, extra_indices=None, extra_topk_length=None, verify_tokens=1, output_only=False):
     from flash_mla import flash_mla_sparse_fwd
     from sglang.kernels.ops.attention.dsv4.dequant_k_cache import gather_k_cache_paged
     from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
@@ -165,12 +219,16 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
         if extra_k_cache is None or extra_indices is None:
             raise ValueError('Extra cache and indices must be supplied together')
         scopes.append((extra_k_cache, extra_indices, extra_topk_length))
-    dedup_lib = _get_dedup_lib() if (verify_tokens > 1 and batch >= verify_tokens and batch % verify_tokens == 0) else None
+    reuse = (verify_tokens == 8 and batch in (8, 16, 24)
+             and _os.environ.get("SGLANG_C550_SMALL_DEDUP") == "triton")
+    dedup_lib = _get_dedup_lib() if (not reuse and verify_tokens > 1 and batch >= verify_tokens and batch % verify_tokens == 0) else None
     scope_plan = []
     count = 0
     for _c, _i, _l in scopes:
-        _w = _i.reshape(batch, -1).shape[1]
-        _use_dedup = (dedup_lib is not None and _c.dtype != torch.bfloat16 and _c.shape[-1] == 528 and _w >= 128)
+        _w = _i.numel() // batch
+        _use_dedup = (dedup_lib is not None and _c.dtype != torch.bfloat16 and _c.shape[-1] == 528 and _w >= 128
+                      and _w * verify_tokens <= 6144 and _i.dtype == torch.int32
+                      and (_l is None or _l.dtype == torch.int32))
         if _use_dedup:
             _b_req = batch // verify_tokens
             _max_u = min(verify_tokens * _w, 6144)
@@ -204,12 +262,13 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
                 idx_c = index.contiguous()
                 len_c = length.contiguous() if length is not None else None
                 raw_flat = raw.as_strided((raw.shape[0] * raw.stride(0),), (1,)).view(torch.uint8)
-                ht_keys = torch.full((b_req, 16384), -1, device=index.device, dtype=torch.int32)
-                ht_vals = torch.full((b_req, 16384), -1, device=index.device, dtype=torch.int32)
+                ht_keys, ht_vals = torch.full(
+                    (2, b_req, 16384), -1, device=index.device, dtype=torch.int32
+                ).unbind(0)
                 uniq = torch.empty((b_req, max_u), device=index.device, dtype=torch.int32)
                 rcnt = torch.zeros((b_req,), device=index.device, dtype=torch.int32)
                 lut = _get_fp8_lut(index.device)
-                selected = dedup_lib.fast if (verify_tokens == 8 and idx_c.shape[1] in (128,512) and b_req in (4,6,7,8)) else dedup_lib
+                selected = _select_library(dedup_lib, verify_tokens, idx_c.shape[1], b_req)
                 rc = selected.dedup_gather_528(
                     raw_flat.data_ptr(), lut.data_ptr(),
                     idx_c.data_ptr(), len_c.data_ptr() if len_c is not None else 0,
@@ -221,6 +280,12 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
                 )
                 if rc != 0:
                     raise RuntimeError(f"dedup_gather_528 failed: {rc}")
+            elif reuse and cache.shape[-1] == 528 and index.shape[1] in (128, 512):
+                gather_single(
+                    raw, index.contiguous(), page, workspace[offset:end], 528,
+                    length.contiguous() if length is not None else None, mapped,
+                    cache.shape[0] * page, offset, reuse=True,
+                )
             else:
                 gather_quantized(raw, index.contiguous(), page, workspace[offset:end], cache.shape[-1],
                                  length.contiguous() if length is not None else None, mapped,
@@ -242,7 +307,8 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
         mapped = torch.arange(offset, end, device=index.device, dtype=torch.int32).reshape_as(index)
         rebased.append(torch.where(valid, mapped, -1))
         offset = end
-    mapped = torch.cat(rebased, dim=-1).unsqueeze(1).contiguous()
+    mapped = rebased[0] if len(rebased) == 1 else torch.cat(rebased, dim=-1)
+    mapped = mapped.unsqueeze(1).contiguous()
     heads = q.shape[2]
     if heads > 64:
         raise ValueError('This C550 adapter currently supports up to 64 query heads')
@@ -259,6 +325,8 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
         sm_scale=softmax_scale, d_v=head_dim_v, attn_sink=sink,
     )
     out, lse_log2 = out[:, :heads], lse_log2[:, :heads]
+    if output_only and out.stride(-1) == 1 and 0 < mapped.shape[-1] <= 1024:
+        return _output_only(out, mapped)
     active = (mapped >= 0).any(dim=-1).squeeze(1)
     out = torch.where(active[:, None, None], out, 0)
     lse_log2 = torch.where(active[:, None], lse_log2, -float('inf'))

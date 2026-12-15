@@ -395,6 +395,16 @@ else:
 
 
 @triton.jit
+def _read_slots(slots, req, row, col, valid, L, R: tl.constexpr, S: tl.constexpr):
+    if R:
+        rid = tl.load(req + row).to(tl.int64)
+        token = tl.load(slots + rid * S + col * R, valid, other=0)
+        return token.to(tl.int64) // R
+    else:
+        return tl.load(slots + row * L + col, valid, other=0).to(tl.int64)
+
+
+@triton.jit
 def shared_logits(
     req_ptr,
     q_ptr,
@@ -413,6 +423,8 @@ def shared_logits(
     HALF_D: tl.constexpr,
     BLOCK_L: tl.constexpr,
     G: tl.constexpr,
+    R: tl.constexpr = 0,
+    S: tl.constexpr = 0,
 ):
     b = tl.program_id(0)*G+G-1
     n_vis = tl.load(lens_ptr + b)
@@ -425,9 +437,7 @@ def shared_logits(
         for lb in range(tl.program_id(1), tl.cdiv(tl.minimum(L,n_vis),BLOCK_L), tl.num_programs(1)):
             offs_l = lb * BLOCK_L + tl.arange(0, BLOCK_L)
             valid = offs_l < tl.minimum(n_vis, L)
-            slot = tl.load(
-                slots_ptr + b * L + offs_l, mask=offs_l < L, other=0
-            ).to(tl.int64)
+            slot = _read_slots(slots_ptr, req_ptr, b, offs_l, valid, L, R, S)
             page = slot // page_size
             off = slot % page_size
             row_base = page * row_stride
@@ -485,9 +495,7 @@ def shared_logits(
             for lb in range(tl.program_id(1), tl.cdiv(tl.minimum(L,n_vis),BLOCK_L), tl.num_programs(1)):
                 offs_l = lb * BLOCK_L + tl.arange(0, BLOCK_L)
                 valid = offs_l < tl.minimum(n_vis, L)
-                slot = tl.load(
-                    slots_ptr + b * L + offs_l, mask=offs_l < L, other=0
-                ).to(tl.int64)
+                slot = _read_slots(slots_ptr, req_ptr, b, offs_l, valid, L, R, S)
                 page = slot // page_size
                 off = slot % page_size
                 row_base = page * row_stride
@@ -535,6 +543,25 @@ def shared_logits(
 
 
 
+def direct_slots_enabled(q, req, mapping, ratio):
+    return (
+        os.environ.get("SGLANG_C550_DIRECT_INDEX") == "1"
+        and q.shape[0] in (8, 16, 24, 32)
+        and q.shape[1:] == (32, 128)
+        and req.numel() == q.shape[0]
+        and mapping.stride(1) == 1
+        and ratio in (1, 2)
+        and not supports_fp4_to_fp_scaled(q.device)
+    )
+
+
+def _direct_grid(rows, length):
+    block = int(os.environ.get("SGLANG_C550_INDEX_TILE", "64"))
+    if block not in (32, 64, 128):
+        raise ValueError("SGLANG_C550_INDEX_TILE must be 32, 64 or 128")
+    return block, min(triton.cdiv(length, block), 1024 // (rows // 8))
+
+
 def fp4_index_logits_decode(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -543,6 +570,9 @@ def fp4_index_logits_decode(
     table: torch.Tensor,
     page_size: int,
     req=None,
+    *,
+    direct_ratio=0,
+    direct_length=None,
 ) -> torch.Tensor:
     """Return ``[B, L]`` FP4 index logits using the supported internal kernel.
 
@@ -553,10 +583,15 @@ def fp4_index_logits_decode(
     assert q.dtype == torch.bfloat16 and q.shape[-1] == INDEX_HEAD_DIM
     batch, heads, _ = q.shape
     length = slots.shape[1]
+    if direct_ratio:
+        assert direct_slots_enabled(q, req, slots, direct_ratio)
+        assert 0 <= direct_length <= length // direct_ratio
+        length = direct_length
     assert table.dtype == torch.uint8 and table.dim() == 2
     q = q.contiguous()
     weights = weights.to(torch.bfloat16).contiguous()
-    slots = slots.contiguous()
+    if not direct_ratio:
+        slots = slots.contiguous()
     lens = lens.to(torch.int64).contiguous()
     out = torch.empty((batch, length), dtype=torch.float32, device=q.device)
     if length == 0:
@@ -569,7 +604,13 @@ def fp4_index_logits_decode(
 
     out.fill_(float("-inf"))
     if req is not None and batch % 8 == 0 and heads == 32 and req.numel()==batch and kernel is _fp4_index_logits_kernel_manual:
-        shared_logits[(batch//8,256)](req.contiguous(),q,weights,slots,lens,table,out,length,page_size,table.stride(0),q.stride(0),q.stride(1),weights.stride(0),H=32,HALF_D=64,BLOCK_L=64,G=8,num_warps=4,num_stages=1)
+        block, grid = _direct_grid(batch, length) if direct_ratio else (64, 256)
+        shared_logits[(batch // 8, grid)](
+            req.contiguous(), q, weights, slots, lens, table, out, length,
+            page_size, table.stride(0), q.stride(0), q.stride(1), weights.stride(0),
+            H=32, HALF_D=64, BLOCK_L=block, G=8, R=direct_ratio,
+            S=slots.stride(0) if direct_ratio else 0, num_warps=4, num_stages=1,
+        )
         return out
     grid = lambda meta: (batch, min(32,triton.cdiv(length, meta["BLOCK_L"]))) if kernel is _fp4_index_logits_kernel_manual else (batch,triton.cdiv(length, meta["BLOCK_L"]))
     kernel[grid](

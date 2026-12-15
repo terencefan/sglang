@@ -6,9 +6,15 @@ import triton.language as tl
 _weights = {}
 _bytes = 0
 _seen = set()
+_eligible_bytes = 0
 
-def prepare(weight, scale):
-    global _bytes
+
+def cache_limit():
+    return max(0, int(os.environ.get("SGLANG_C550_DENSE_MIB", "3072"))) * 1024**2
+
+
+def prepare(weight, scale, *, name=""):
+    global _bytes, _eligible_bytes
     if os.environ.get("PD_ROLE", "").lower() == "prefill":
         return
     if os.environ.get("ELASTIC_DECODE_C550_DENSE", "1") == "0":
@@ -21,7 +27,16 @@ def prepare(weight, scale):
     if scale.dtype not in (torch.float32,torch.bfloat16,torch.float16):
         return
     key=(weight.data_ptr(),scale.data_ptr())
-    if key in _weights or _bytes+n*k*2>3*1024**3:
+    if key in _weights:
+        return
+    size = n * k * 2
+    limit = cache_limit()
+    _eligible_bytes += size
+    fits = _bytes + size <= limit
+    if os.environ.get("SGLANG_C550_DENSE_AUDIT") == "1":
+        print(f"C550 dense name={name} shape={n}x{k} bytes={size} eligible={_eligible_bytes} "
+              f"resident={_bytes + (size if fits else 0)} cap={limit} cached={fits}", flush=True)
+    if not fits:
         return
     buf=torch.empty_like(weight,dtype=torch.bfloat16,memory_format=torch.contiguous_format)
     for i in range(0,n,128):

@@ -2,6 +2,7 @@ import functools
 import importlib
 import logging
 import math
+import os
 import threading
 from typing import Tuple
 
@@ -2804,6 +2805,19 @@ def hc_mix_stats_sinkhorn_deepgemm(
         num_warps=1,
     )
     return pre, post, comb
+
+
+def hc_combine_head(x_flat: torch.Tensor, pre: torch.Tensor, hc: int) -> torch.Tensor:
+    # _hc_combine_kernel widens each element before the multiply. Avoid a
+    # separate full FP32 cast buffer for the final target and draft heads.
+    direct = (
+        _is_maca
+        and os.environ.get("SGLANG_C550_HC_HEAD") == "1"
+        and x_flat.dtype == torch.bfloat16
+        and x_flat.stride(1) == 1
+        and 0 < x_flat.shape[0] <= 32
+    )
+    return hc_combine(x_flat if direct else x_flat.float(), pre, hc, x_flat.dtype)
 
 
 def hc_combine(
