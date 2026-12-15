@@ -45,6 +45,7 @@ from sglang.srt.disaggregation.checksum import (
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from sglang.srt.disaggregation.decode_consensus import check_queue, tp_min
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
@@ -1035,6 +1036,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> List[Req]:
         # TODO refactor the scheduling part, reuse with the unified engine logic as much as possible
 
+        check_queue(self.gloo_group, "resume", self.retracted_queue, rids_to_check)
+        if not self.retracted_queue:
+            return []
         # allocate memory
         resumed_reqs = []
         indices_to_remove = set()
@@ -1052,24 +1056,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if rids_to_check is not None and req.rid not in rids_to_check:
                 continue
 
-            if self.req_to_token_pool.available_size() <= 0:
-                break
-
             full_required, swa_required = self._prealloc_required_tokens(req)
-            if not self._prealloc_reservation_fits(
-                full_required,
-                swa_required,
-                full_allocatable_tokens=full_allocatable_tokens,
-                swa_allocatable_tokens=swa_allocatable_tokens,
-            ):
+            fits = (
+                self.req_to_token_pool.available_size() > 0
+                and self._prealloc_reservation_fits(
+                    full_required,
+                    swa_required,
+                    full_allocatable_tokens=full_allocatable_tokens,
+                    swa_allocatable_tokens=swa_allocatable_tokens,
+                )
+            )
+            if not tp_min(self.gloo_group, [fits])[0]:
                 break
 
             if self.token_to_kv_pool_allocator.prealloc_fits_assumes_reclaim():
                 full_len, swa_len = self._prealloc_kv_lens(req)
-                if (
-                    self._reclaim_swa_tail_capacity(swa_len, req.rid, full_len=full_len)
-                    is not None
-                ):
+                error = self._reclaim_swa_tail_capacity(
+                    swa_len, req.rid, full_len=full_len
+                )
+                if not tp_min(self.gloo_group, [error is None])[0]:
                     break
 
             resumed_reqs.append(req)
@@ -1108,6 +1113,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
     ) -> None:
+        # Sort by priority before any index-based bookkeeping so that both the
+        # abort-scan loop and the preallocation loop operate on the same order.
+        if self.scheduler.enable_priority_scheduling:
+            priority_sign = (
+                1 if self.scheduler.schedule_low_priority_values_first else -1
+            )
+            self.queue.sort(key=lambda r: r.req.priority * priority_sign)
+
+        check_queue(
+            self.gloo_group,
+            "handshake",
+            self.queue,
+            rids_to_check,
+            pp_good_rids,
+            pp_bad_rids,
+        )
         if not self.queue:
             return
 
@@ -1132,7 +1153,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if poll == KVPoll.Bootstrapping:
-                pass
+                decode_req.waiting_for_input = False
             elif poll == KVPoll.WaitingForInput:
                 decode_req.waiting_for_input = True
                 decode_req.req.time_stats.set_bootstrap_done_time()
@@ -1361,19 +1382,32 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         reserved_restore_tokens = self._hicache_pending_restore_tokens()
         full_allocatable_tokens -= reserved_restore_tokens
-        # Sort by priority before any index-based bookkeeping so that both the
-        # abort-scan loop and the preallocation loop operate on the same order.
-        if self.scheduler.enable_priority_scheduling:
-            priority_sign = (
-                1 if self.scheduler.schedule_low_priority_values_first else -1
-            )
-            self.queue.sort(key=lambda r: r.req.priority * priority_sign)
-
+        # A local abort takes precedence over readiness, including when
+        # admission is blocked by an earlier request.
+        states = tp_min(
+            self.gloo_group,
+            [
+                KVPoll.Failed
+                if isinstance(dr.req.finished_reason, FINISH_ABORT)
+                else (
+                    KVPoll.WaitingForInput
+                    if dr.waiting_for_input
+                    else KVPoll.Bootstrapping
+                )
+                for dr in self.queue
+            ],
+        )
         # First, remove all failed requests from the queue
         for i, decode_req in enumerate(self.queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
-            if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
+            if states[i] == KVPoll.Failed:
+                if not isinstance(decode_req.req.finished_reason, FINISH_ABORT):
+                    prepare_abort(
+                        decode_req.req,
+                        "Decode aborted on another TP rank",
+                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
                 if not getattr(decode_req.req, "finished_output", False):
                     self.scheduler.output_streamer.stream_output(
                         [decode_req.req],
@@ -1428,25 +1462,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if i in indices_to_remove:
                 continue
 
-            if not decode_req.waiting_for_input:
+            if states[i] != KVPoll.WaitingForInput:
                 continue
 
-            if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
-                break
-
-            if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(
-                decode_req.req, running_loras
-            ):
-                continue
-
-            if (
+            can_schedule = (
+                not self.scheduler.enable_lora
+                or self.scheduler.can_schedule_lora_req(decode_req.req, running_loras)
+            )
+            use_host = (
                 get_disagg().disaggregation_decode_host_receive_threshold > 0
                 and not decode_req.is_rebootstrap
                 and not _is_fake_transfer(decode_req.req)
                 and decode_req.kv_receiver.supports_host_destination
                 and self.scheduler.pool_stats_observer.get_pool_stats().full_token_usage
                 >= get_disagg().disaggregation_decode_host_receive_threshold
-            ):
+            )
+            has_metadata, can_schedule, use_host, has_device = tp_min(
+                self.gloo_group,
+                [
+                    self.req_to_metadata_buffer_idx_allocator.available_size() > 0,
+                    can_schedule,
+                    use_host,
+                    self.req_to_token_pool.available_size() > 0
+                    and hisparse_req_budget > 0,
+                ],
+            )
+            if not has_metadata:
+                break
+            if not can_schedule:
+                continue
+            if use_host:
                 if not self._pre_alloc_host(decode_req):
                     break
                 preallocated_reqs.append(decode_req)
@@ -1455,7 +1500,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     running_loras.add(decode_req.req.lora_id)
                 continue
 
-            if self.req_to_token_pool.available_size() <= 0:
+            if not has_device:
                 break
 
             # Hybrid models (e.g. K3 with KDA): guard against prealloc
@@ -1464,15 +1509,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # the radix tree first (only if it manages mamba states;
             # ChunkCache.evict is a no-op), else stop.
             mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
-            if mamba_allocator is not None and mamba_allocator.available_size() <= 0:
-                supports_mamba = self.tree_cache.supports_mamba()
-                if supports_mamba and hasattr(self.tree_cache, "evict"):
-                    self.tree_cache.evict(EvictParams(num_tokens=0, mamba_num=1))
+            if mamba_allocator is not None:
                 if mamba_allocator.available_size() <= 0:
+                    supports_mamba = self.tree_cache.supports_mamba()
+                    if supports_mamba and hasattr(self.tree_cache, "evict"):
+                        self.tree_cache.evict(EvictParams(num_tokens=0, mamba_num=1))
+                (available,) = tp_min(
+                    self.gloo_group, [mamba_allocator.available_size()]
+                )
+                if available <= 0:
                     break
-
-            if hisparse_req_budget <= 0:
-                break
 
             # Memory estimation: don't add if the projected memory cannot be met
             # TODO: add new_token ratio
@@ -1574,39 +1620,44 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             elif swa_allocatable_tokens is not None:
                 swa_required_for_admission = full_required_for_admission
 
-            if not self._prealloc_reservation_fits(
+            fits = self._prealloc_reservation_fits(
                 full_required_for_admission,
                 swa_required_for_admission,
                 full_allocatable_tokens=full_allocatable_tokens,
                 swa_allocatable_tokens=swa_allocatable_tokens,
-            ):
+            )
+            # Never publish different prefix promises, or commit a local
+            # allocation before the last rank has voted after locking.
+            fits, lo, neg_hi, total_lo, neg_total_hi = tp_min(
+                self.gloo_group,
+                [fits, prefix_len, -prefix_len, total_prefix_len, -total_prefix_len],
+            )
+            error = None
+            if lo != -neg_hi or total_lo != -neg_total_hi:
+                error = f"Inconsistent decode prefix across TP ranks for {decode_req.req.rid}"
+            elif fits and swa_allocatable_tokens is not None:
+                error = self._reclaim_swa_tail_capacity(
+                    swa_len, decode_req.req.rid, full_len=required_alloc_tokens
+                )
+                if not tp_min(self.gloo_group, [error is None])[0]:
+                    error = error or "Decode KV reclaim failed on another TP rank"
+            if error is not None or not fits:
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self._release_matched_prefix_lock(decode_req.req)
-                break
-
-            if swa_allocatable_tokens is not None:
-                reclaim_error = self._reclaim_swa_tail_capacity(
-                    swa_len,
-                    decode_req.req.rid,
-                    full_len=required_alloc_tokens,
+                if error is None:
+                    break
+                logger.error(error)
+                prepare_abort(
+                    decode_req.req, error, status_code=HTTPStatus.SERVICE_UNAVAILABLE
                 )
-                if reclaim_error is not None:
-                    if prefix_match is not None and prefix_match.l1_prefix_len > 0:
-                        self._release_matched_prefix_lock(decode_req.req)
-                    logger.error(reclaim_error)
-                    prepare_abort(
-                        decode_req.req,
-                        reclaim_error,
-                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
-                    )
-                    self.scheduler.output_streamer.stream_output(
-                        [decode_req.req], decode_req.req.return_logprob
-                    )
-                    decode_req.kv_receiver.clear()
-                    decode_req.kv_receiver = None
-                    failed_reqs.append(decode_req)
-                    indices_to_remove.add(i)
-                    continue
+                self.scheduler.output_streamer.stream_output(
+                    [decode_req.req], decode_req.req.return_logprob
+                )
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+                failed_reqs.append(decode_req)
+                indices_to_remove.add(i)
+                continue
             dst_kv_indices = self._pre_alloc(
                 decode_req.req,
                 prefix_indices,
@@ -1854,10 +1905,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not self.tree_cache.disable
         ):
             self.tree_cache.evict_host(required_tokens)
-        if self.host_pool.available_size() < required_tokens:
-            return False
-        host_indices = self.host_pool.alloc(num_tokens)
-        if host_indices is None:
+        host_indices = (
+            self.host_pool.alloc(num_tokens)
+            if self.host_pool.available_size() >= required_tokens
+            else None
+        )
+        if not tp_min(self.gloo_group, [host_indices is not None])[0]:
+            if host_indices is not None:
+                self.host_pool.free(host_indices)
             return False
         assert decode_req.req.kv.retraction_backup is None
         # All sidecars share the primary KV indices.
@@ -1890,8 +1945,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return True
 
     def allocate_host_staged(self, decode_req: DecodeRequest) -> bool:
-        if self.req_to_token_pool.available_size() <= 0:
-            return False
         req = decode_req.req
         retractable_tokens = sum(
             len(r.origin_input_ids) + len(r.output_ids)
@@ -1905,14 +1958,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             0,
             retractable_tokens,
         )
-        if not self._prealloc_reservation_fits(
-            required_tokens,
-            0,
-            full_allocatable_tokens=self._allocatable_token_budgets(
-                retractable_tokens=retractable_tokens, count_retracted=True
-            ),
-            swa_allocatable_tokens=None,
-        ):
+        fits = (
+            self.req_to_token_pool.available_size() > 0
+            and self._prealloc_reservation_fits(
+                required_tokens,
+                0,
+                full_allocatable_tokens=self._allocatable_token_budgets(
+                    retractable_tokens=retractable_tokens, count_retracted=True
+                ),
+                swa_allocatable_tokens=None,
+            )
+        )
+        if not tp_min(self.gloo_group, [fits])[0]:
             return False
         self._pre_alloc(req)
         decode_req.host_staged = False
@@ -2747,6 +2804,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
 
     def pop_transferred(self, rids_to_check: Optional[List[str]] = None) -> List[Req]:
+        check_queue(self.gloo_group, "transfer", self.queue, rids_to_check)
         if not self.queue:
             return []
 
@@ -2764,31 +2822,38 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         else:
             polls = self._poll_with_metadata_gate()
 
+        # Staging bypasses the restore wrapper. In both paths a local
+        # restore failure must dominate even an in-progress receiver.
+        if self.scheduler.enable_decode_hicache:
+            for i, dr in enumerate(self.queue):
+                if dr.hicache_restore_status == HiCacheRestoreResult.FAILED:
+                    polls[i] = KVPoll.Failed
+                elif dr.hicache_restore_status == HiCacheRestoreResult.PENDING:
+                    polls[i] = min(polls[i], KVPoll.Transferring)
+            polls = tp_min(self.gloo_group, polls)
+
         transferred_reqs = []
         indices_to_remove = set()
         # Queue-removed but held for deferred release; excluded from the metadata
         # teardown below.
         deferred_indices = set()
+        failed_indices = []
+        release_votes = []
         for i, (decode_req, poll) in enumerate(zip(self.queue, polls)):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
                 continue
 
-            hicache_restore_status = decode_req.hicache_restore_status
-            if (
-                poll == KVPoll.Failed
-                or hicache_restore_status == HiCacheRestoreResult.FAILED
-            ):
+            if poll == KVPoll.Failed:
                 error_message = (
                     f"Decode transfer failed for request rank={self.tp_rank} "
                     f"{decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 )
                 is_propagated = False
-                if poll == KVPoll.Failed:
-                    try:
-                        decode_req.kv_receiver.failure_exception()
-                    except Exception as e:
-                        error_message += f" with exception {e}"
-                        is_propagated = getattr(e, "is_from_another_rank", False)
+                try:
+                    decode_req.kv_receiver.failure_exception()
+                except Exception as e:
+                    error_message += f" with exception {e}"
+                    is_propagated = getattr(e, "is_from_another_rank", False)
                 self._clean_hicache_prefetch_resources(decode_req)
                 # Mute error message for propagated exceptions to avoid duplicate logging
                 if is_propagated:
@@ -2823,28 +2888,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     # already hold destinations; this path always reaches
                     # _do_release, which clears the tracker.
                     decode_req.kv_receiver.ensure_abort_notified(force_arm=True)
-                if requires_host_drain or (
-                    deferrable and decode_req.kv_receiver.abort_notified
-                ):
-                    # Host pages always await a drain ack. A receiver that could
-                    # not notify (metadata never published, so no prefill holds
-                    # its destination info) has nothing in flight and releases
-                    # immediately below.
-                    self._defer_release(decode_req)
-                    deferred_indices.add(i)
-                    indices_to_remove.add(i)
-                else:
-                    # release pre-allocated kv cache, but don't insert into the tree since it's failed
-                    self._release_request(decode_req)
-                    decode_req.kv_receiver.clear()
-                    decode_req.kv_receiver = None
-                    indices_to_remove.add(i)
+                failed_indices.append(i)
+                release_votes.append(
+                    not (
+                        requires_host_drain
+                        or (deferrable and decode_req.kv_receiver.abort_notified)
+                    )
+                )
+                indices_to_remove.add(i)
                 if self.scheduler.metrics_reporter.enable_metrics:
                     self.scheduler.metrics_collector.increment_transfer_failed_reqs()
                 continue
             elif poll == KVPoll.Success:
                 if self.enable_host_receive and decode_req.host_staged:
-                    if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
+                    if self._abort_on_any_rank(decode_req):
                         self.scheduler.output_streamer.stream_output(
                             [decode_req.req], decode_req.req.return_logprob
                         )
@@ -2857,15 +2914,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         decode_req
                     ):
                         continue
-                if (
-                    self.scheduler.enable_decode_hicache
-                    and hicache_restore_status == HiCacheRestoreResult.PENDING
-                ):
-                    continue
                 self._commit_transfer_to_req(decode_req)
                 indices_to_remove.add(i)
-                # Check if request was aborted due to corruption
-                if isinstance(decode_req.req.finished_reason, FINISH_ABORT):
+                # A local metadata corruption must not split the waiting batch.
+                if self._abort_on_any_rank(decode_req):
                     self.scheduler.output_streamer.stream_output(
                         [decode_req.req],
                         decode_req.req.return_logprob,
@@ -2888,6 +2940,19 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 pass
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
+
+        # One vote for the entire failure burst. Hold each destination on
+        # every rank if even one peer needs to wait for outstanding writes.
+        release_now = tp_min(self.gloo_group, release_votes)
+        for i, can_release in zip(failed_indices, release_now):
+            decode_req = self.queue[i]
+            if can_release:
+                self._release_request(decode_req)
+                decode_req.kv_receiver.clear()
+                decode_req.kv_receiver = None
+            else:
+                self._defer_release(decode_req)
+                deferred_indices.add(i)
 
         for i in indices_to_remove:
             if i in deferred_indices:
@@ -2912,11 +2977,25 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
         return transferred_reqs
 
+    def _abort_on_any_rank(self, decode_req: DecodeRequest) -> bool:
+        aborted = isinstance(decode_req.req.finished_reason, FINISH_ABORT)
+        if tp_min(self.gloo_group, [not aborted])[0]:
+            return False
+        if not aborted:
+            prepare_abort(
+                decode_req.req,
+                "Decode transfer aborted on another TP rank",
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+            )
+        return True
+
     def _defer_release(self, decode_req: DecodeRequest) -> None:
         deadline = time.monotonic() + self.deferred_kv_release_timeout
         # Require an ack from every notified prefill rank (dummy-proof). Snapshot
         # now -- the receiver may be cleared by resolve time.
-        required_acks = len(decode_req.kv_receiver.bootstrap_infos)
+        required_acks = len(
+            getattr(decode_req.kv_receiver, "bootstrap_infos", None) or ()
+        )
         self._deferred_releases.append(
             (decode_req, deadline, decode_req.metadata_buffer_index, required_acks)
         )
@@ -2938,42 +3017,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def resolve_deferred_releases(self) -> None:
         """Release drained transfers; device destinations may also time out."""
+        check_queue(
+            self.gloo_group, "drain", (item[0] for item in self._deferred_releases)
+        )
         if not self._deferred_releases:
             return
-        host_ready = torch.tensor(
-            [
-                req.kv_receiver.kv_mgr.is_abort_release_safe(
-                    req.req.bootstrap_room, acks
-                )
-                for req, _, _, acks in self._deferred_releases
-                if self.enable_host_receive and req.host_staged
-            ],
-            dtype=torch.int32,
-        )
-        if host_ready.numel() and torch.distributed.get_world_size(self.gloo_group) > 1:
-            # Admission must see identical host capacity and page order on every rank.
-            torch.distributed.all_reduce(
-                host_ready, op=torch.distributed.ReduceOp.MIN, group=self.gloo_group
-            )
-        host_ready = iter(host_ready.tolist())
+        # ACKs and monotonic deadlines are local. Releasing device pages
+        # independently changes both the next admission and allocator order.
         now = time.monotonic()
+        ready = []
+        for dr, deadline, _, acks in self._deferred_releases:
+            drained = dr.kv_receiver.kv_mgr.is_abort_release_safe(
+                dr.req.bootstrap_room, acks
+            )
+            can_timeout = not (self.enable_host_receive and dr.host_staged)
+            ready.append(2 if drained else int(can_timeout and now >= deadline))
         still_held = []
         to_release = []
-        for decode_req, deadline, idx, required_acks in self._deferred_releases:
-            room = decode_req.req.bootstrap_room
-            if self.enable_host_receive and decode_req.host_staged:
-                if next(host_ready):
-                    to_release.append((decode_req, idx, room, True))
-                else:
-                    # A timeout cannot prove that a remote write has stopped.
-                    still_held.append((decode_req, deadline, idx, required_acks))
+        for item, state in zip(self._deferred_releases, tp_min(self.gloo_group, ready)):
+            if not state:
+                still_held.append(item)
                 continue
-            kv_mgr = decode_req.kv_receiver.kv_mgr
-            drained = kv_mgr.is_abort_release_safe(room, required_acks)
-            if not drained and now < deadline:
-                still_held.append((decode_req, deadline, idx, required_acks))
-            else:
-                to_release.append((decode_req, idx, room, drained))
+            dr, _, idx, _ = item
+            to_release.append((dr, idx, dr.req.bootstrap_room, state == 2))
         # Commit the survivors before releasing so a _do_release exception can't
         # leave a released entry in the list (double-free / None receiver on retry).
         self._deferred_releases = still_held

@@ -10,6 +10,7 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.decode_consensus import check_queue
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import P2PWork
@@ -1771,6 +1772,15 @@ class SchedulerPPMixin:
         """
         Used by PP, get the required rids with the given poll statuses.
         """
+        if not is_send:
+            # PP polls decode receivers before pop_preallocated/pop_transferred.
+            phase = (
+                "pp-transfer"
+                if KVPoll.Success in poll_statuses_group[0]
+                else "pp-handshake"
+            )
+            check_queue(self.attn_tp_cpu_group, phase, req_queue)
+            check_queue(self.attn_cp_cpu_group, phase, req_queue)
         polls = poll_and_all_reduce_attn_cp_tp_group(
             [req.disagg_kv_sender if is_send else req.kv_receiver for req in req_queue],
             self.attn_cp_cpu_group,
