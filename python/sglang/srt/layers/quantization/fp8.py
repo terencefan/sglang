@@ -1015,8 +1015,20 @@ class Fp8LinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
-            from sglang.kernels.ops.gemm.c550_dense import prepare
-            prepare(layer.weight, layer.weight_scale_inv, name=getattr(layer, "prefix", ""))
+            # Only the plain 32x32 block path consumes the decoded cache.
+            # MXFP8 uses per-row UE8M0 or is converted to 128x128 blocks.
+            if (
+                is_maca()
+                and not self.use_mxfp8
+                and tuple(self.weight_block_size) == (32, 32)
+            ):
+                from sglang.kernels.ops.gemm.c550_dense import prepare
+
+                prepare(
+                    layer.weight,
+                    layer.weight_scale_inv,
+                    name=getattr(layer, "prefix", ""),
+                )
         else:
             layer.weight = Parameter(layer.weight.data, requires_grad=False)
 

@@ -205,7 +205,6 @@ def _output_only(out, mapped):
 
 def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scale,
            extra_k_cache=None, extra_indices=None, extra_topk_length=None, verify_tokens=1, output_only=False):
-    from flash_mla import flash_mla_sparse_fwd
     from sglang.kernels.ops.attention.dsv4.dequant_k_cache import gather_k_cache_paged
     from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 
@@ -314,6 +313,19 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
         raise ValueError('This C550 adapter currently supports up to 64 query heads')
     query = q.squeeze(1).contiguous()
     sink = attn_sink
+    if (
+        output_only
+        and heads in (8, 16)
+        and sink is not None
+        and sink.numel() == heads
+        and 0 < mapped.shape[-1] <= 1024
+        and _os.environ.get("SGLANG_C550_SPARSE_UNPAD_HEADS") == "1"
+    ):
+        from sglang.kernels.ops.attention.dsv4.c550_sparse_heads import split_attention
+
+        return split_attention(query, workspace, mapped, sink, softmax_scale)
+
+    from flash_mla import flash_mla_sparse_fwd
     if heads < 64:
         padded = query.new_zeros((batch, 64, 512))
         padded[:, :heads].copy_(query)

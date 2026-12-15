@@ -2239,7 +2239,17 @@ class MQALayer(MqaAttentionBase):
                 k_rope = rope_pool.new_empty((x.shape[0], rope_pool.shape[-1]))
             kernel_num_heads = self.n_local_heads
         else:
-            kernel_num_heads = self._kernel_num_heads(x.shape[0])
+            unpad = getattr(attn_backend, "c550_unpad_verify", None)
+            if (
+                self.is_dsv41
+                and self.attn_tp_size == 8
+                and self.head_dim == 512
+                and unpad is not None
+                and unpad(forward_batch, x.shape[0], self.n_local_heads)
+            ):
+                kernel_num_heads = self.n_local_heads
+            else:
+                kernel_num_heads = self._kernel_num_heads(x.shape[0])
             if kernel_num_heads != self.n_local_heads:
                 # Backends without an exact-head specialization retain the existing
                 # padded shape. attn_sink is sliced to this rank and padded to match.

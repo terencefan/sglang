@@ -738,6 +738,9 @@ def test_all_c550_intra_repo_imports_resolve():
     in our C550/Mooncake/PD production files resolves to a real symbol in the fork."""
     checked_files = [
         "sglang/kernels/ops/attention/dsv4/fp4_indexer_maca.py",
+        "../scripts/c550_decode_r2_bench.py",
+        "../scripts/c550_decode_deep_bench.py",
+        "sglang/kernels/ops/attention/dsv4/c550_sparse_heads.py",
         "sglang/kernels/ops/attention/dsv4/maca_fp8_sparse_decode.py",
         "sglang/kernels/ops/gemm/c550_dense.py",
         "sglang/kernels/ops/layernorm/hc_combine_norm.py",

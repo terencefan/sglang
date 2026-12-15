@@ -296,7 +296,8 @@ def index(bs, run, length):
 
 def dense(bs, run):
     from sglang.kernels.ops.gemm import c550_dense as cache
-    from sglang.kernels.ops.gemm.fp8_kernel import w8a8_block_fp8_matmul_triton as mm
+    from sglang.kernels.ops.gemm import fp8_kernel
+    mm = fp8_kernel.w8a8_block_fp8_matmul_triton
     from sglang.kernels.ops.moe.weighted_combine import _weighted_six
 
     m = bs * 8
@@ -336,10 +337,15 @@ def dense(bs, run):
         before = run(project)
         cache.prepare(w, sw)
         assert (w.data_ptr(), sw.data_ptr()) in cache._weights
+        with patch.object(
+            fp8_kernel, "prepare_block_fp8_matmul_inputs",
+            side_effect=AssertionError("cache hit fell through to Triton"),
+        ):
+            trial = run(project)
         compare(
             f"dense/cache-hit {n}x{k} (if all miss)",
             before,
-            run(project),
+            trial,
             40,
             dense=True,
         )
@@ -375,6 +381,7 @@ def main():
         patch.dict(
             os.environ,
             PD_ROLE="decode",
+            ELASTIC_PREFILL_FP8_BF16_CEIL="0",
             ELASTIC_DECODE_C550_DENSE="1",
             SGLANG_METAX_FP8_BF16_DOT="1",
             SGLANG_C550_DENSE_MIB="3072",

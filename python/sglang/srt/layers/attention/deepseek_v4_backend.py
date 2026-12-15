@@ -3558,6 +3558,30 @@ class DeepseekV4AttnBackend(
             cache_k=swa_k,
         )
 
+    def c550_unpad_verify(self, forward_batch, rows, heads):
+        return (
+            _is_maca
+            and heads == 8
+            and os.getenv("SGLANG_C550_SPARSE_UNPAD_HEADS") == "1"
+            and os.getenv("SGLANG_METAX_FP8_KV_BF16_WORKSPACE") == "1"
+            and self.token_to_kv_pool.dtype is torch.float8_e4m3fn
+            and not self.trtllm_attn
+            and self._c550_small_verify(forward_batch, rows)
+        )
+
+    def _c550_small_verify(self, forward_batch, rows):
+        return (
+            self.is_dsv41
+            and forward_batch.forward_mode.is_target_verify()
+            and self.speculative_num_draft_tokens == 8
+            and rows in (8, 16, 24)
+            and rows == forward_batch.batch_size * 8
+            and getattr(
+                getattr(forward_batch, "spec_info", None), "ragged_verify_layout", None
+            )
+            is None
+        )
+
     def forward(self, q, k, v, layer, forward_batch, *args, **kwargs):
         result = self._forward_attention(q, k, v, layer, forward_batch, *args, **kwargs)
         window = self.token_to_kv_pool.request_window
@@ -3771,20 +3795,16 @@ class DeepseekV4AttnBackend(
             )
             if use_maca_selected_fp8:
                 from sglang.kernels.ops.attention.dsv4.maca_fp8_sparse_decode import decode
-                small_verify = (
-                    self.is_dsv41
-                    and forward_batch.forward_mode.is_target_verify()
-                    and self.speculative_num_draft_tokens == 8
-                    and q.shape[0] in (8, 16, 24)
-                    and q.shape[0] == forward_batch.batch_size * 8
-                    and getattr(getattr(forward_batch, "spec_info", None), "ragged_verify_layout", None) is None
-                )
+                small_verify = self._c550_small_verify(forward_batch, q.shape[0])
                 dedup = small_verify and os.environ.get("SGLANG_C550_SMALL_DEDUP") in (
                     "generic", "shared", "triton"
                 )
                 o = decode(
                     verify_tokens=8 if dedup else 1,
-                    output_only=small_verify and os.environ.get("SGLANG_C550_ATTN_OUT") == "1",
+                    output_only=small_verify and (
+                        os.environ.get("SGLANG_C550_ATTN_OUT") == "1"
+                        or self.c550_unpad_verify(forward_batch, q.shape[0], q.shape[2])
+                    ),
                     q=q, k_cache=swa_k_cache, indices=swa_page_indices,
                     topk_length=swa_topk_lengths, attn_sink=attn_sink,
                     head_dim_v=self.head_dim_v, softmax_scale=self.softmax_scale,

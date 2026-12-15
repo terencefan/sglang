@@ -1444,8 +1444,10 @@ def triton_w8a8_block_fp8_linear(
 ) -> torch.Tensor:
     if input_scale is None:
         from sglang.kernels.ops.gemm.c550_dense import from_input
-        fused=from_input(input,weight,weight_scale,block_size,bias,act_scale_ue8m0)
-        if fused is not None:return fused
+
+        fused = from_input(input, weight, weight_scale, block_size, bias, act_scale_ue8m0)
+        if fused is not None:
+            return fused
     if input_scale is not None:
         # Pre-quantized input: ``input`` is already fp8 and ``input_scale`` is
         # its per-group scale (row-major (M, cdiv(K, 128))). Produced on HIP by
@@ -1453,6 +1455,16 @@ def triton_w8a8_block_fp8_linear(
         # GEMM directly. Skip re-quantization and emit bf16.
         q_input = input.view(-1, input.shape[-1])
         x_scale = input_scale
+        # Flatten leading token dimensions together for both the cached
+        # projection and the uncached block kernel. Preserve packed layouts.
+        if (
+            _is_maca
+            and tuple(block_size) == (32, 32)
+            and input_scale.dtype == torch.float32
+            and input_scale.ndim > 2
+            and input_scale.shape[:-1] == input.shape[:-1]
+        ):
+            x_scale = input_scale.reshape(-1, input_scale.shape[-1])
         output_dtype = torch.bfloat16
         output_shape = [*input.shape[:-1], weight.shape[0]]
     else:

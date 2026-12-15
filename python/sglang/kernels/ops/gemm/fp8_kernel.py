@@ -81,11 +81,23 @@ def _w8a8_block_fp8_matmul(
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     needs_masking: tl.constexpr,
+    SPLIT_K: tl.constexpr = 1,
 ):
     """Triton-accelerated function used to perform linear operations (dot
     product) on input tensors `A` and `B` with block-wise quantization, and store the result in output
     tensor `C`.
     """
+
+    # C550 partitions only whole 32-wide quantization groups.
+    if SPLIT_K > 1:
+        split = tl.program_id(1)
+        K = K // SPLIT_K
+        start = split * K
+        A += start * stride_ak
+        B += start * stride_bk
+        As += (start // group_k) * stride_As_k
+        Bs += (start // group_k) * stride_Bs_k
+        C += split * M * N
 
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
@@ -774,6 +786,38 @@ def w8a8_mxfp8_matmul_deepgemm(
     return C
 
 
+def _c550_small_m_config(m, n, k, block_n, block_k):
+    if (
+        not _MACA_BF16_DOT.value
+        or os.getenv("SGLANG_C550_FP8_SMALL_M") != "1"
+        or os.getenv("PD_ROLE", "").lower() == "prefill"
+        or not 1 <= m <= 32
+        or (block_n, block_k) != (32, 32)
+        or n % 32
+        or k % 32
+    ):
+        return None
+    # Aim for >= 224 workgroups on narrow outputs. Avoid a reduction
+    # for short contractions. Never split a scale group across CTAs.
+    splits = 1
+    while (
+        n // 32 * splits < 224
+        and splits < 8
+        and k >= 1024 * splits
+        and k % (64 * splits) == 0
+    ):
+        splits *= 2
+    return {
+        "BLOCK_SIZE_M": 16 if m <= 16 else 32,
+        "BLOCK_SIZE_N": 32,
+        "BLOCK_SIZE_K": 32,
+        "GROUP_SIZE_M": 1,
+        "num_warps": 2,
+        "num_stages": 2,
+        "SPLIT_K": splits,
+    }
+
+
 def w8a8_block_fp8_matmul_triton(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -813,7 +857,10 @@ def w8a8_block_fp8_matmul_triton(
 
     block_n, block_k = block_size
 
-    configs = get_w8a8_block_fp8_configs(N, K, block_size[0], block_size[1])
+    small = None
+    if _MACA_BF16_DOT.value and As.dtype == Bs.dtype == torch.float32:
+        small = _c550_small_m_config(M, N, K, block_n, block_k)
+    configs = None if small else get_w8a8_block_fp8_configs(N, K, block_n, block_k)
     if configs:
         # If an optimal configuration map has been found, look up the
         # optimal config
@@ -846,11 +893,11 @@ def w8a8_block_fp8_matmul_triton(
     if _MACA_BF16_DOT.value:
         kernel = _w8a8_block_fp8_matmul
         hopper_tuned = False
-        config = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": block_n,
+        config = small or {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": block_n,
                   "BLOCK_SIZE_K": block_k, "GROUP_SIZE_M": 32,
                   "num_warps": 4, "num_stages": 3}
 
-    split_k = config.get("SPLIT_K", 1) if hopper_tuned else 1
+    split_k = config.get("SPLIT_K", 1) if hopper_tuned or small else 1
     if split_k > 1:
         assert split_k & (split_k - 1) == 0
         partials = torch.empty((split_k, M, N), device=A.device, dtype=torch.float32)
@@ -863,7 +910,7 @@ def w8a8_block_fp8_matmul_triton(
         blocks = triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(
             N, META["BLOCK_SIZE_N"]
         )
-        return (blocks, split_k) if hopper_tuned else (blocks,)
+        return (blocks, split_k) if hopper_tuned or split_k > 1 else (blocks,)
 
     kernel[grid](
         A,
