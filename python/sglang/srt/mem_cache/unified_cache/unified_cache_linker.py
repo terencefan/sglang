@@ -19,15 +19,12 @@ The tree only needs a handful of guarded hooks:
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
-import os
 import torch
-import copy
-from . import elastic_safe_load
-
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -47,6 +44,8 @@ from sglang.srt.mem_cache.unified_cache.components import (
 )
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 
+from . import elastic_safe_load
+
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
@@ -65,6 +64,7 @@ class UnifiedCacheLinker(ABC):
     """External KV store reached directly from the device pools."""
 
     layer_done_counter: object
+    supports_safe_preload = False
 
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
@@ -77,7 +77,8 @@ class UnifiedCacheLinker(ABC):
         and generally non-contiguous -- returning just the local maximum would
         let the tree pick a length that is invalid on another rank.
 
-        Local to this rank; the tree intersects the sets across ranks.
+        The tree intersects rank-local sets unless the backend already
+        broadcast the shared result.
         """
 
     @abstractmethod
@@ -193,7 +194,10 @@ class UnifiedCacheLinkerWrapper:
     # ---- match: probe the remote store and report host_hit_length ----
 
     def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
-        if getattr(req, "_elastic_l3_miss", False) or (os.environ.get("PD_ROLE", "") != "prefill" and os.environ.get("ELASTIC_DECODE_L3_RESTORE", "1") == "0"):
+        if getattr(req, "_elastic_l3_miss", False) or (
+            os.environ.get("PD_ROLE", "") != "prefill"
+            and os.environ.get("ELASTIC_DECODE_L3_RESTORE", "1") == "0"
+        ):
             return result
         cache = self.cache
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
@@ -259,6 +263,13 @@ class UnifiedCacheLinkerWrapper:
         length that only some ranks can restore. On a 0/1 mask MIN is AND, which
         makes the reduction an intersection.
         """
+        # CP rank zero already broadcast the complete sparse set.
+        if getattr(self.cache_linker, "_elastic_shared_lookup", False):
+            return max(
+                (p for p in restorable if device_hit_pages < p <= num_pages),
+                default=0,
+            )
+
         mask = torch.zeros(num_pages + 1, dtype=torch.int)
         for pages in restorable:
             if device_hit_pages < pages <= num_pages:
@@ -299,46 +310,36 @@ class UnifiedCacheLinkerWrapper:
         if hit is None:
             return empty_indices, req.last_node
 
-        device_hit_len = hit.device_hit_len
-        tail_hashes = hit.tail_hashes
-        prefix_len = device_hit_len + len(tail_hashes) * cache.page_size
+        req._elastic_linker_preloaded = False
+        if elastic_safe_load.enabled(self.cache_linker):
+            return elastic_safe_load.load_back(self, req, hit)
 
-        # Build per-component linker transfers.
-        component_transfers: list[tuple[TreeComponent, PoolTransfer]] = []
+        prefix_len = hit.device_hit_len + len(hit.tail_hashes) * cache.page_size
+        transfers = []
+        if self._prepare_load(req, hit, transfers, prefix_len) is None:
+            self._update_load(ExternalLinkerLoadPhase.ABORT, req, transfers, prefix_len)
+            req._elastic_l3_miss = True
+            return empty_indices, req.last_node
+        return self._publish_load(req, hit, transfers, prefix_len, preloaded=False)
+
+    def _prepare_load(self, req, hit, component_transfers, prefix_len):
+        """Keep partial allocations visible to the caller for ABORT."""
         for component in self._components:
             transfer = component.build_external_linker_transfer(
-                LinkerTransferPhase.LOAD, None, tail_hashes
+                LinkerTransferPhase.LOAD, None, hit.tail_hashes
             )
             if transfer is None:
-                self._update_load(
-                    ExternalLinkerLoadPhase.ABORT,
-                    req,
-                    component_transfers,
-                    prefix_len,
-                )
-                return empty_indices, req.last_node
+                return None
             component_transfers.append((component, transfer))
 
-        full_transfer = component_transfers[0][1]
-        assert full_transfer.name == PoolName.KV
-        old_kv = copy.copy(req.kv) if req.kv is not None else None
-        if old_kv is not None:
-            old_kv.component_evicted_seqlens = req.kv.component_evicted_seqlens.copy()
-        prepared_transfers = self._update_load(
-            ExternalLinkerLoadPhase.PREPARE,
-            req,
-            component_transfers,
-            prefix_len,
+        assert component_transfers[0][1].name == PoolName.KV
+        return self._update_load(
+            ExternalLinkerLoadPhase.PREPARE, req, component_transfers, prefix_len
         )
 
-        if not elastic_safe_load.preload(cache, self.cache_linker, req.rid, prepared_transfers):
-            self._update_load(ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len)
-            req.kv = old_kv
-            req._elastic_l3_miss = True
-            req._elastic_linker_preloaded = False
-            return empty_indices, req.last_node
-        req._elastic_linker_preloaded = True
-
+    def _publish_load(self, req, hit, component_transfers, prefix_len, *, preloaded):
+        cache = self.cache
+        full_transfer = component_transfers[0][1]
         # Components omitted from the linker do not run their PREPARE hook.
         # Keep a non-restorable SWA range as tombstones instead of rebuilding
         # it from an uninitialized FULL-to-SWA mapping during cache.insert().
@@ -373,7 +374,7 @@ class UnifiedCacheLinkerWrapper:
                     if mamba_transfer is not None
                     else None
                 ),
-                prev_prefix_len=device_hit_len,
+                prev_prefix_len=hit.device_hit_len,
                 component_evicted_seqlens=(
                     req.kv.component_evicted_seqlens.copy()
                     if req.kv is not None
@@ -392,7 +393,7 @@ class UnifiedCacheLinkerWrapper:
         canonical_tail = cache.tree_core.collect_full_device_indices(
             insert_result.last_device_node, req.last_node
         )
-        assert canonical_tail.numel() == len(tail_hashes) * cache.page_size
+        assert canonical_tail.numel() == len(hit.tail_hashes) * cache.page_size
         load_transfers = self._update_load(
             ExternalLinkerLoadPhase.COMMIT,
             req,
@@ -402,7 +403,11 @@ class UnifiedCacheLinkerWrapper:
             canonical_full=canonical_tail,
         )
 
-        # Direct DMA and rank broadcasts completed before the tree publication.
+        # Native DMA targets only pages adopted by this insert. The scheduler
+        # starts the batch and the forward pass waits one layer at a time.
+        if not preloaded:
+            self._queue_load(req.rid, insert_result.last_device_node, load_transfers)
+        req._elastic_linker_preloaded = preloaded
 
         cache.tree_core.mark_external_cache_stored_path(
             insert_result.last_device_node, req.last_node

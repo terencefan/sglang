@@ -93,6 +93,8 @@ class LayerWiseLoadCounter:
 
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
+    supports_safe_preload = True
+
     def __init__(
         self,
         server_args,

@@ -11,12 +11,11 @@ import ast
 import importlib.util
 import json
 import os
-from pathlib import Path
 import queue
 import random
 import sys
-import threading
 import time
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -49,6 +48,9 @@ def _install_fake_torch(monkeypatch):
             )
             self.is_cuda = str(device).startswith("cuda")
             self.recorded_streams = []
+
+        def tolist(self):
+            return list(self._data)
 
         def item(self):
             if isinstance(self._data, (list, tuple)):
@@ -245,6 +247,7 @@ def test_mooncake_direct_linker_explicit_observer_and_no_monkeypatch():
     assert "start_observer(self)" in src
     assert "_elastic_instrument" not in src
     assert "self._elastic_shared_lookup = shared_cp" in src
+    assert "supports_safe_preload = True" in src
     assert "broadcast_object_list" in src
 
 
@@ -483,16 +486,6 @@ def test_elastic_replication_select_segments_and_put_buffers(tmp_path, monkeypat
 
 def test_elastic_safe_load_preload_success_and_rollback(monkeypatch):
     _install_fake_torch(monkeypatch)
-    fake_utils = ModuleType("sglang.srt.utils")
-    fake_utils.get_device_module = lambda: SimpleNamespace(
-        current_stream=lambda: SimpleNamespace(synchronize=lambda: None)
-    )
-    for mod_name, mod_obj in [
-        ("sglang", ModuleType("sglang")),
-        ("sglang.srt", ModuleType("sglang.srt")),
-        ("sglang.srt.utils", fake_utils),
-    ]:
-        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
     safe_load = _load_module_from_path(
         "sglang_test_safe_load",
         "sglang/srt/mem_cache/unified_cache/elastic_safe_load.py",
@@ -693,3 +686,375 @@ def test_maca_pd_linker_restore_preloaded_and_l3_miss_paths(monkeypatch):
     out2 = restore_mod.restore_before_decode_admission(cache2, req2, res2, fake_match)
     assert out2.host_hit_length == 0
     assert rematch_calls == [False]
+
+
+@pytest.fixture
+def linker_runtime(monkeypatch):
+    """Import the real wrapper with small CPU stand-ins for its dependencies."""
+    torch, stream = _install_fake_torch(monkeypatch)
+    torch.int64 = "int64"
+    torch.cat = lambda parts: parts[-1]
+    monkeypatch.delenv("MUXI_RUN_ROOT", raising=False)
+    monkeypatch.delenv("ELASTIC_SAFE_L3_LOAD", raising=False)
+    monkeypatch.setenv("ELASTIC_SAFE_L3_LOAD_BATCH", "1")
+    monkeypatch.setenv("PD_ROLE", "prefill")
+    directory = "sglang/srt/mem_cache/unified_cache/"
+    safe = _load_module_from_path("test_safe", directory + "elastic_safe_load.py")
+
+    def stub(name, **attrs):
+        name = "sglang.srt.mem_cache." + name
+        module = ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    stub("allocator.swa", is_swa_req_ring=lambda pool: False)
+    stub(
+        "base_prefix_cache",
+        DecLockRefParams=object,
+        InsertParams=SimpleNamespace,
+        InitLoadBackParams=SimpleNamespace,
+        MatchResult=object,
+    )
+    stub(
+        "hicache_storage",
+        PoolName=SimpleNamespace(KV="kv", MAMBA="mamba"),
+        PoolTransfer=object,
+    )
+    stub("radix_cache", RadixKey=object)
+    stub("utils", get_storage_hash_str=str)
+    stub("unified_cache", elastic_safe_load=safe)
+    stub(
+        "unified_cache.components",
+        ComponentType=SimpleNamespace(FULL=0, SWA=1),
+        ExternalLinkerLoadPhase=SimpleNamespace(
+            ABORT="abort", PREPARE="prepare", COMMIT="commit"
+        ),
+        LinkerTransferPhase=SimpleNamespace(LOAD="load"),
+        TreeComponent=object,
+    )
+    module = _load_module_from_path(
+        "sglang.srt.mem_cache.unified_cache.test_wrapper",
+        directory + "unified_cache_linker.py",
+    )
+    calls = []
+    votes = []
+
+    class MooncakeDirectLinker:
+        supports_safe_preload = True
+
+        def load(self, rid, transfers):
+            calls.append(("queue", rid, transfers[0].keys))
+            self.pending_loads[rid] = transfers
+            return True
+
+        def start_layer_wise_loading(self):
+            calls.append("start")
+            self.completed_loads.put(list(self.pending_loads))
+            self.pending_loads.clear()
+            counter.futures[1] = [
+                SimpleNamespace(result=lambda timeout: calls.append("dma"))
+            ]
+            return 1
+
+    backend = MooncakeDirectLinker()
+    backend.pending_loads = {}
+    backend.stats = {}
+    backend.storage = SimpleNamespace(store=object())
+    backend.completed_loads = queue.Queue()
+    backend.broadcast_loads = {}
+    backend.load_queue = SimpleNamespace(join=lambda: calls.append("join"))
+    backend.num_completed_loads = backend.completed_loads.qsize
+    backend.pop_completed_load = backend.completed_loads.get_nowait
+    counter = backend.layer_done_counter = SimpleNamespace(
+        futures={},
+        num_layers=1,
+        set_consumer=lambda idx: calls.append("consume"),
+        wait_until=lambda layer: calls.append("wait"),
+    )
+
+    def update(phase, req, full, transfer, prefix_len, **kwargs):
+        calls.append(phase)
+        if phase == "prepare":
+            req.kv.component_evicted_seqlens["swa"] = prefix_len
+        return transfer
+
+    component = SimpleNamespace(
+        component_type=0,
+        build_external_linker_transfer=lambda phase, node, keys: SimpleNamespace(
+            name="kv", keys=keys, device_indices=[1, 2]
+        ),
+        update_external_linker_load=update,
+    )
+
+    def insert(params):
+        calls.append("insert")
+        return SimpleNamespace(last_device_node=42, adopted_ranges={0: [(1, 2)]})
+
+    class Tail(list):
+        def numel(self):
+            return len(self)
+
+    cache = SimpleNamespace(
+        tree_components=[0],
+        components={0: component},
+        _components_tuple=(component,),
+        tree_core=SimpleNamespace(
+            empty_match_result=SimpleNamespace(device_indices=[]),
+            collect_full_device_indices=lambda *args: Tail([1, 2]),
+            mark_external_cache_stored_path=lambda *args: calls.append("stored"),
+        ),
+        page_size=1,
+        token_to_kv_pool_allocator=SimpleNamespace(available_size=lambda: 1000),
+        insert=insert,
+        inc_lock_ref=lambda node: SimpleNamespace(to_dec_params=lambda: "pin"),
+        dec_lock_ref=lambda node, params: calls.append("release"),
+        _all_reduce_attn_groups=lambda tensor, op: votes.append(tensor.tolist()),
+    )
+    wrapper = cache.linker = module.UnifiedCacheLinkerWrapper(cache, backend)
+    wrapper._select_adopted_pages = lambda indices, ranges, length, keys=None: (
+        indices[1:],
+        keys[1:] if keys else [],
+    )
+
+    def request(i):
+        req = SimpleNamespace(
+            rid=str(i),
+            kv=SimpleNamespace(component_evicted_seqlens={"swa": 0}),
+            last_node=0,
+            priority=0,
+            prefix_indices=SimpleNamespace(to=lambda dtype: []),
+            origin_input_ids=[1, 2, 3],
+        )
+
+        def match(tree):
+            wrapper.hit_markers[req.rid] = module.ExternalCacheHitMarker(
+                "key", ["a", "b"], 0
+            )
+
+        req.init_next_round_input = match
+        return req
+
+    return SimpleNamespace(
+        cache=cache,
+        wrapper=wrapper,
+        backend=backend,
+        safe=safe,
+        request=request,
+        calls=calls,
+        votes=votes,
+        stream=stream,
+    )
+
+
+def test_shared_cp_sparse_prefix_skips_intersection(linker_runtime):
+    rt = linker_runtime
+    rt.backend._elastic_shared_lookup = True
+    sync = rt.wrapper._sync_restorable_prefix
+    assert sync([9, 4, 2, -1, 3], num_pages=5, device_hit_pages=2) == 4
+    assert sync([0, 2, 6], num_pages=5, device_hit_pages=2) == 0
+    assert sync([], num_pages=5, device_hit_pages=0) == 0
+    assert rt.votes == []
+
+
+@pytest.mark.parametrize("count", [2, 8, 32])
+def test_batch_constant_collectives(linker_runtime, count):
+    rt = linker_runtime
+    requests = [rt.request(i) for i in range(count)]
+    assert rt.safe.preload_batch(rt.cache, requests, count, 0) == 0
+    assert rt.votes == []
+    assert rt.safe.preload_batch(rt.cache, requests, count) == count
+    assert rt.votes == [[600] + [1] * count, [1] * count, [1]]
+    assert rt.calls.count("start") == 1
+    assert rt.calls.index("wait") < rt.calls.index("insert")
+    assert rt.backend.completed_loads.empty()
+    assert all(req._elastic_linker_preloaded for req in requests)
+    assert rt.stream.synced == 0
+
+
+def test_batch_peer_queue_veto_and_dma_rollback(linker_runtime):
+    rt = linker_runtime
+    requests = [rt.request(i) for i in range(3)]
+
+    def reduce(tensor, op):
+        rt.votes.append(tensor.tolist())
+        if len(rt.votes) == 1:
+            tensor._data[1] = 0  # peer skipped first candidate
+        else:
+            tensor._data[-1] = 0  # peer rejected last queue, then DMA failed
+
+    rt.cache._all_reduce_attn_groups = reduce
+    assert rt.safe.preload_batch(rt.cache, requests) == 0
+    assert rt.votes == [[600, 1, 1, 1], [0, 1, 1], [1]]
+    assert rt.calls.count("abort") == 2
+    assert "insert" not in rt.calls and "wait" not in rt.calls
+    assert not rt.backend.pending_loads and not rt.backend.layer_done_counter.futures
+    assert rt.backend.completed_loads.empty()
+    assert all(req.kv.component_evicted_seqlens == {"swa": 0} for req in requests)
+    assert all(req._elastic_l3_miss for req in requests[1:])
+
+
+def test_safe_prepare_exception_rolls_back(linker_runtime):
+    rt = linker_runtime
+    req = rt.request(0)
+    req.init_next_round_input(rt.cache)
+
+    def fail(*args):
+        raise MemoryError
+
+    rt.wrapper._components += (SimpleNamespace(build_external_linker_transfer=fail),)
+    assert rt.wrapper.load_back(req) == ([], 0)
+    assert rt.calls == ["abort"]
+    assert rt.votes == [[0]]
+    assert req._elastic_l3_miss and not req._elastic_linker_preloaded
+
+
+@pytest.mark.parametrize("safe", [False, True])
+def test_load_strategy_and_decode_admission(linker_runtime, monkeypatch, safe):
+    rt = linker_runtime
+    monkeypatch.setenv("ELASTIC_SAFE_L3_LOAD", str(int(safe)))
+    req = rt.request(0)
+    req.init_next_round_input(rt.cache)
+    if not safe:
+        assert rt.safe.preload_batch(rt.cache, [req, rt.request(1)]) == 0
+        assert not rt.votes and not rt.calls
+
+    def init_load_back(params):
+        result = rt.wrapper.load_back(params.req)
+        if safe:
+            assert rt.calls.index("wait") < rt.calls.index("insert")
+            assert ("queue", "0", ["a", "b"]) in rt.calls
+            assert not rt.wrapper.pending_loads
+        else:
+            assert ("queue", "0", ["b"]) in rt.calls
+            assert rt.wrapper.pending_loads == {"0": (42, "pin")}
+            assert "start" not in rt.calls and not rt.votes
+        assert rt.stream.synced == 0
+        return result
+
+    rt.cache.init_load_back = init_load_back
+    rt.cache.supports_mamba = lambda: False
+    rt.cache.ready_to_load_host_cache = rt.wrapper.start_layer_wise_loading
+    rt.cache.check_hicache_events = lambda: rt.wrapper.drain_loads(
+        rt.wrapper.num_completed_loads()
+    )
+
+    def rematch(cache, req, ids, **kwargs):
+        assert kwargs["include_req"] is False
+        assert "wait" in rt.calls
+        return "resident"
+
+    restore = _load_module_from_path(
+        "test_restore", "sglang/srt/disaggregation/maca_pd_linker_restore.py"
+    )
+    result = SimpleNamespace(device_indices=[], best_match_node=0, host_hit_length=2)
+    assert (
+        restore.restore_before_decode_admission(rt.cache, req, result, rematch)
+        == "resident"
+    )
+    assert rt.calls.count("start") == 1
+    assert not rt.wrapper.pending_loads and not req._elastic_linker_preloaded
+    assert rt.calls.count("release") == int(not safe)
+    assert rt.stream.synced == 0
+
+
+@pytest.mark.parametrize("multi_buffer", [False, True])
+def test_single_replica_put_no_master_probes(tmp_path, monkeypatch, multi_buffer):
+    from unittest.mock import Mock
+
+    rep = _load_module_from_path(
+        "test_rep", "sglang/srt/mem_cache/storage/mooncake_store/elastic_replication.py"
+    )
+    topology = tmp_path / "segments.json"
+    topology.write_text(
+        json.dumps(
+            {
+                "observed_at": time.time(),
+                "segments": [
+                    {"name": "seg", "node_uid": "node", "ready": True, "ip": "10.0.0.1"}
+                ],
+            }
+        )
+    )
+    monkeypatch.setenv("ELASTIC_STORE_TOPOLOGY", str(topology))
+    monkeypatch.setenv("ELASTIC_REQUIRE_TOPOLOGY", "1")
+    monkeypatch.setenv("ELASTIC_MOONCAKE_REPLICAS", "1")
+    monkeypatch.setenv("ELASTIC_L3_WRITE_RETRIES", "3")
+    store = Mock()
+    put = store.batch_put_from_multi_buffers if multi_buffer else store.batch_put_from
+    put.return_value = [0]
+    assert rep.put_buffers(
+        store, SimpleNamespace, ["k"], [100], [64], multi_buffer=multi_buffer
+    ) == [0]
+    put.assert_called_once()
+    assert put.call_args.args[-1].replica_num == 1
+    store.batch_get_replica_desc.assert_not_called()
+    store.batch_is_exist.assert_not_called()
+
+
+def test_safe_broadcast_event_before_publication(linker_runtime):
+    rt = linker_runtime
+    backend = rt.backend
+    backend.broadcast_loads[1] = object()
+    backend.broadcast_events = []
+
+    def broadcast(layer):
+        backend.broadcast_loads.pop(1)
+        event = SimpleNamespace(synchronize=lambda: rt.calls.append("event"))
+        backend.broadcast_events.append((event, ["0"]))
+
+    backend.layer_done_counter.wait_until = broadcast
+    req = rt.request(0)
+    req.init_next_round_input(rt.cache)
+    rt.wrapper.load_back(req)
+    assert rt.calls.index("join") < rt.calls.index("event") < rt.calls.index("insert")
+    assert rt.stream.synced == 0
+
+
+def test_batch_misses_only_vote_on_admission(linker_runtime):
+    rt = linker_runtime
+    requests = [rt.request(i) for i in range(8)]
+    for req in requests:
+        req.init_next_round_input(rt.cache)
+        req.init_next_round_input = lambda cache: None
+    assert rt.safe.preload_batch(rt.cache, requests) == 0
+    assert rt.votes == [[600] + [1] * 8]
+    assert not rt.wrapper.hit_markers and not rt.calls
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_replica_retry_only_probes_failed_keys(monkeypatch, attempts):
+    from unittest.mock import Mock
+
+    rep = _load_module_from_path(
+        "test_rep", "sglang/srt/mem_cache/storage/mooncake_store/elastic_replication.py"
+    )
+    monkeypatch.delenv("ELASTIC_STORE_TOPOLOGY", raising=False)
+    monkeypatch.delenv("ELASTIC_REQUIRE_TOPOLOGY", raising=False)
+    monkeypatch.setenv("ELASTIC_MOONCAKE_REPLICAS", "1")
+    monkeypatch.setenv("ELASTIC_L3_WRITE_RETRIES", str(attempts))
+    monkeypatch.setattr(rep.time, "sleep", lambda delay: None)
+    store = Mock()
+    store.batch_put_from.side_effect = [[0, -1, -2], [0]]
+    store.batch_is_exist.return_value = [1, 0]
+    result = rep.put_buffers(
+        store, SimpleNamespace, ["a", "b", "c"], [1, 2, 3], [64] * 3
+    )
+    if attempts == 1:
+        assert result == [0, -1, -2]
+        store.batch_is_exist.assert_not_called()
+    else:
+        assert result == [0, 0, 0]
+        store.batch_is_exist.assert_called_once_with(["b", "c"])
+        assert store.batch_put_from.call_args.args[0] == ["c"]
+    store.batch_get_replica_desc.assert_not_called()
+
+
+def test_backend_without_safe_preload_uses_native_queue(linker_runtime):
+    rt = linker_runtime
+    rt.backend.supports_safe_preload = False
+    requests = [rt.request(0), rt.request(1)]
+    assert rt.safe.preload_batch(rt.cache, requests) == 0
+    requests[0].init_next_round_input(rt.cache)
+    rt.wrapper.load_back(requests[0])
+    assert rt.wrapper.pending_loads == {"0": (42, "pin")}
+    assert not rt.votes and "start" not in rt.calls
