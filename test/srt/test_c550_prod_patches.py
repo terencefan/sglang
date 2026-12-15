@@ -710,6 +710,136 @@ def test_maca_pd_linker_restore_preloaded_and_l3_miss_paths(monkeypatch):
     assert rematch_calls == [False]
 
 
+def test_all_c550_intra_repo_imports_resolve():
+    """Verify every intra-repo `from sglang... import sym` (including lazy imports)
+    in our C550/Mooncake/PD production files resolves to a real symbol in the fork."""
+    checked_files = [
+        "sglang/kernels/ops/gemm/c550_dense.py",
+        "sglang/kernels/ops/gemm/fp8_kernel.py",
+        "sglang/kernels/ops/gemm/maca_packed_fp4.py",
+        "sglang/srt/c550/dense.py",
+        "sglang/srt/c550/fp8_bf16_ceil.py",
+        "sglang/srt/c550/indexer_fused.py",
+        "sglang/srt/c550/moe_fused_situ.py",
+        "sglang/srt/c550/moe_w13.py",
+        "sglang/srt/c550/so_loader.py",
+        "sglang/srt/disaggregation/common/conn.py",
+        "sglang/srt/disaggregation/decode.py",
+        "sglang/srt/disaggregation/maca_pd_linker_restore.py",
+        "sglang/srt/entrypoints/http_server.py",
+        "sglang/srt/layers/attention/dsv4/sparse_prefill_utils.py",
+        "sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py",
+        "sglang/srt/layers/moe/moe_runner/deep_gemm.py",
+        "sglang/srt/layers/quantization/fp8.py",
+        "sglang/srt/layers/quantization/fp8_utils.py",
+        "sglang/srt/mem_cache/maca_indexer_dequant.py",
+        "sglang/srt/mem_cache/storage/mooncake_store/elastic_linker_observe.py",
+        "sglang/srt/mem_cache/storage/mooncake_store/elastic_replication.py",
+        "sglang/srt/mem_cache/storage/mooncake_store/mooncake_direct_linker.py",
+        "sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py",
+        "sglang/srt/mem_cache/unified_cache/elastic_safe_load.py",
+        "sglang/srt/mem_cache/unified_cache/linker_mla_dedup.py",
+        "sglang/srt/mem_cache/unified_cache/unified_cache_linker.py",
+    ]
+
+    cache_exports: dict[Path, set[str]] = {}
+
+    def exported_names(mod_path: Path, seen: set[Path] | None = None) -> set[str]:
+        if mod_path in cache_exports:
+            return cache_exports[mod_path]
+        seen = seen or set()
+        if mod_path in seen:
+            return set()
+        seen.add(mod_path)
+        tree = ast.parse(mod_path.read_text(), filename=str(mod_path))
+        names: set[str] = set()
+        rel_parts = mod_path.relative_to(PYTHON_ROOT).with_suffix("").parts
+        pkg_parts = rel_parts[:-1] if mod_path.name == "__init__.py" else rel_parts[:-1]
+
+        def collect(body):
+            for node in body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(node.name)
+                elif isinstance(node, ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            names.add(t.id)
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    names.add(node.target.id)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        names.add(alias.asname or alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name == "*":
+                            # Follow intra-repo star-imports
+                            if node.level > 0:
+                                base = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                                sub = ".".join(base + ((node.module,) if node.module else ()))
+                            else:
+                                sub = node.module or ""
+                            if sub.startswith("sglang."):
+                                sf = PYTHON_ROOT / Path(*sub.split(".")).with_suffix(".py")
+                                sp = PYTHON_ROOT / Path(*sub.split(".")) / "__init__.py"
+                                if sf.exists():
+                                    names.update(exported_names(sf, seen))
+                                elif sp.exists():
+                                    names.update(exported_names(sp, seen))
+                        else:
+                            names.add(alias.asname or alias.name)
+                elif isinstance(node, (ast.If, ast.Try, ast.With)):
+                    for attr in ("body", "orelse", "handlers", "finalbody"):
+                        sub = getattr(node, attr, None)
+                        if not sub:
+                            continue
+                        if attr == "handlers":
+                            for h in sub:
+                                collect(h.body)
+                        else:
+                            collect(sub)
+
+        collect(tree.body)
+        cache_exports[mod_path] = names
+        return names
+
+    missing = []
+    for rel in checked_files:
+        f = PYTHON_ROOT / rel
+        tree = ast.parse(f.read_text(), filename=str(f))
+        rel_parts = f.relative_to(PYTHON_ROOT).with_suffix("").parts
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            if node.level > 0:
+                base = rel_parts[:-node.level]
+                mod_name = ".".join(base + ((node.module,) if node.module else ()))
+            else:
+                mod_name = node.module or ""
+            if not mod_name.startswith("sglang."):
+                continue
+            target_file = PYTHON_ROOT / Path(*mod_name.split(".")).with_suffix(".py")
+            target_pkg = PYTHON_ROOT / Path(*mod_name.split(".")) / "__init__.py"
+            if target_file.exists():
+                syms = exported_names(target_file)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    if alias.name not in syms:
+                        missing.append((rel, node.lineno, mod_name, alias.name))
+            elif target_pkg.exists():
+                pkg_dir = target_pkg.parent
+                syms = exported_names(target_pkg)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    sub_py = pkg_dir / (alias.name + ".py")
+                    sub_pkg = pkg_dir / alias.name / "__init__.py"
+                    if alias.name not in syms and not sub_py.exists() and not sub_pkg.exists():
+                        missing.append((rel, node.lineno, mod_name, alias.name))
+
+    assert not missing, f"Broken intra-repo imports found: {missing}"
+
+
 @pytest.fixture
 def linker_runtime(monkeypatch):
     """Import the real wrapper with small CPU stand-ins for its dependencies."""
