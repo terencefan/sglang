@@ -858,7 +858,9 @@ class DeepGemmRunnerCore(MoeRunnerCore):
             m_indices,
         )
 
-        dispose_tensor(hidden_states)
+        from sglang.kernels.ops.gemm.c550_multitile import prepared
+        if not prepared(w13_weight):
+            dispose_tensor(hidden_states)
 
         # Act: (M, N) -> (M, N/2)
         if self.config.activation == "situ":
@@ -1480,7 +1482,9 @@ def pre_permute_standard_to_deep_gemm(
     if (direct_bf16 and os.environ.get("SGLANG_METAX_FP4_COMPACT") == "1"
             and expert_start == 0 and runner_config.num_local_experts == quant_info.w13_weight.shape[0]):
         from sglang.kernels.ops.gemm.maca_packed_fp4 import pack_compact
-        packed, inverse, tiles = pack_compact(hidden_states, topk_ids, num_experts)
+        from sglang.kernels.ops.gemm.c550_multitile import prepared, pack_rows
+        pack = pack_rows if prepared(quant_info.w13_weight) else pack_compact
+        packed, inverse, tiles = pack(hidden_states, topk_ids, num_experts)
         running_state.update(topk_ids=topk_ids, topk_weights=topk_weights,
                              hidden_states_shape=hidden_states_shape,
                              hidden_states_dtype=hidden_states_dtype,

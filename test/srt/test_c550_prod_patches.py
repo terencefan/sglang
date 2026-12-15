@@ -208,6 +208,29 @@ def test_c550_dense_prepare_skips_prefill_role(monkeypatch):
     assert mod._weights == {}
 
 
+def test_c550_multitile_prepare_layer_skips_prefill_and_missing_lib(monkeypatch):
+    """Decode-only C550 multitile preparation must be a strict no-op on Prefill or without C550_EXPERT_LIBRARY."""
+    _install_fake_torch(monkeypatch)
+    fake_triton = ModuleType("triton")
+    fake_triton.jit = lambda fn: fn
+    fake_triton.language = SimpleNamespace(constexpr=object)
+    monkeypatch.setitem(sys.modules, "triton", fake_triton)
+    monkeypatch.setitem(sys.modules, "triton.language", fake_triton.language)
+
+    mod = _load_module_from_path(
+        "sglang_test_c550_multitile", "sglang/kernels/ops/gemm/c550_multitile.py"
+    )
+    sentinel = SimpleNamespace()  # accessing any attribute would raise AttributeError
+
+    monkeypatch.setenv("PD_ROLE", "prefill")
+    monkeypatch.setenv("C550_EXPERT_LIBRARY", "/tmp/fake.so")
+    mod.prepare_layer(sentinel)
+
+    monkeypatch.setenv("PD_ROLE", "decode")
+    monkeypatch.delenv("C550_EXPERT_LIBRARY", raising=False)
+    mod.prepare_layer(sentinel)
+
+
 # ---------------------------------------------------------------------------
 # Block 2: Mooncake L3 & Unified Cache optimizations
 # ---------------------------------------------------------------------------
@@ -714,9 +737,14 @@ def test_all_c550_intra_repo_imports_resolve():
     """Verify every intra-repo `from sglang... import sym` (including lazy imports)
     in our C550/Mooncake/PD production files resolves to a real symbol in the fork."""
     checked_files = [
+        "sglang/kernels/ops/attention/dsv4/fp4_indexer_maca.py",
+        "sglang/kernels/ops/attention/dsv4/maca_fp8_sparse_decode.py",
         "sglang/kernels/ops/gemm/c550_dense.py",
+        "sglang/kernels/ops/gemm/c550_multitile.py",
         "sglang/kernels/ops/gemm/fp8_kernel.py",
         "sglang/kernels/ops/gemm/maca_packed_fp4.py",
+        "sglang/kernels/ops/moe/ep_moe_kernels.py",
+        "sglang/kernels/ops/moe/weighted_combine.py",
         "sglang/srt/c550/dense.py",
         "sglang/srt/c550/fp8_bf16_ceil.py",
         "sglang/srt/c550/indexer_fused.py",
@@ -727,7 +755,10 @@ def test_all_c550_intra_repo_imports_resolve():
         "sglang/srt/disaggregation/decode.py",
         "sglang/srt/disaggregation/maca_pd_linker_restore.py",
         "sglang/srt/entrypoints/http_server.py",
+        "sglang/srt/layers/attention/deepseek_v4_backend.py",
         "sglang/srt/layers/attention/dsv4/sparse_prefill_utils.py",
+        "sglang/srt/layers/attention/dsv4/v41_indexer/index_slots.py",
+        "sglang/srt/layers/attention/dsv4/v41_indexer/index_write.py",
         "sglang/srt/layers/attention/dsv4/v41_indexer/scoring.py",
         "sglang/srt/layers/moe/moe_runner/deep_gemm.py",
         "sglang/srt/layers/quantization/fp8.py",
@@ -740,6 +771,7 @@ def test_all_c550_intra_repo_imports_resolve():
         "sglang/srt/mem_cache/unified_cache/elastic_safe_load.py",
         "sglang/srt/mem_cache/unified_cache/linker_mla_dedup.py",
         "sglang/srt/mem_cache/unified_cache/unified_cache_linker.py",
+        "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py",
     ]
 
     cache_exports: dict[Path, set[str]] = {}

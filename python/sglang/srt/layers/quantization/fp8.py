@@ -2062,6 +2062,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     .contiguous()
                 )
 
+                from sglang.kernels.ops.gemm.c550_multitile import prepare_layer
+                prepare_layer(layer)
+
                 if get_moe_a2a_backend().is_megamoe():
                     from sglang.srt.layers.moe.mega_moe import (
                         build_mega_moe_experts_weights,

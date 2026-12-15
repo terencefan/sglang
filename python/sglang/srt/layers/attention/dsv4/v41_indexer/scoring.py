@@ -542,6 +542,8 @@ def decode_scores(
     # V4 reserves the replay bound in metadata; visibility stays on device.
     # A capture-time length read would both synchronize and truncate replay.
     lmax = min(metadata.max_compressed_seq_len, req_to_token.shape[1] // ratio)
+    if _mx_cols is not None:
+        lmax = min(lmax, _mx_cols // ratio)
     if lmax == 0:
         return None
 
@@ -583,12 +585,10 @@ def decode_scores(
         )
         return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=None, scores=scores)
 
-    j = torch.arange(lmax, device=pos.device)
-    slots = req_to_token[req[:, None], (j * ratio)[None, :]].to(torch.int64) // ratio
+    from .index_slots import slots as prepare_slots
+    slots = prepare_slots(req_to_token,req,lens,lmax,ratio)
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
-    valid = j[None, :] < lens[:, None]
-    slots = slots.masked_fill(~valid, 0)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     scores = fp4_index_logits_decode(
         q,
@@ -596,7 +596,7 @@ def decode_scores(
         slots,
         lens,
         table,
-        table.shape[1] // kind.slot_bytes(indexer.index_head_dim),
+        table.shape[1] // kind.slot_bytes(indexer.index_head_dim), req=req,
     )
     return DecodeScores(bs=bs, lmax=lmax, lens=lens, slots=slots, scores=scores)
 
@@ -604,6 +604,10 @@ def decode_scores(
 def write_decode(inputs: DecodeInputs, d: DecodeScores, idx: torch.Tensor) -> None:
     assert d.slots is not None, "paged INT8 uses topk_transform_paged"
     k = idx.shape[1]
+    if idx.shape[1] <= 2048 and idx.stride(1)==1 and d.slots.stride(1)==1 and inputs.out_page_indices.stride(1)==1 and (inputs.out_raw_indices is None or inputs.out_raw_indices.stride(1)==1):
+        from .index_write import write_sorted
+        write_sorted(idx,d.lens,d.slots,inputs.out_page_indices,inputs.out_raw_indices)
+        return
     idx = idx.sort(dim=-1).values
     reach = idx < d.lens[:, None]
     inputs.out_page_indices[: d.bs, :k] = torch.where(
@@ -611,3 +615,5 @@ def write_decode(inputs: DecodeInputs, d: DecodeScores, idx: torch.Tensor) -> No
     ).to(torch.int32)
     if inputs.out_raw_indices is not None:
         inputs.out_raw_indices[: d.bs, :k] = torch.where(reach, idx, -1).to(torch.int32)
+
+_mx_cols = None

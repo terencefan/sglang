@@ -247,17 +247,11 @@ def _fp4_index_logits_kernel_manual(
     BLOCK_L: tl.constexpr,
 ):
     b = tl.program_id(0)
-    lb = tl.program_id(1)
-    offs_l = lb * BLOCK_L + tl.arange(0, BLOCK_L)
+    n_vis = tl.load(lens_ptr + b)
     offs_h = tl.arange(0, H)
     offs_i = tl.arange(0, HALF_D)
-
-    n_vis = tl.load(lens_ptr + b)
-    # Read the live device length on every graph replay. Entirely invisible
-    # tiles need only initialize output; partial tiles keep all BF16 rounds.
-    if lb * BLOCK_L >= n_vis:
-        tl.store(out_ptr + b * L + offs_l, float("-inf"), mask=offs_l < L)
-    else:
+    for lb in range(tl.program_id(1), tl.cdiv(tl.minimum(L,n_vis),BLOCK_L), tl.num_programs(1)):
+        offs_l = lb * BLOCK_L + tl.arange(0, BLOCK_L)
         valid = offs_l < tl.minimum(n_vis, L)
         slot = tl.load(
             slots_ptr + b * L + offs_l, mask=offs_l < L, other=0
@@ -306,21 +300,6 @@ def _fp4_index_logits_kernel_manual(
         logit = tl.sum(s, axis=1).to(tl.bfloat16).to(tl.float32)
         logit = tl.where(valid, logit, float("-inf"))
         tl.store(out_ptr + b * L + offs_l, logit, mask=offs_l < L)
-
-
-_fp4_index_logits_kernel_manual = triton.autotune(
-    configs=(
-        _make_manual_autotune_configs()
-        if _AUTOTUNE_ENABLED
-        else list(MANUAL_BEST_CONFIGS.values())
-    ),
-    key=["H", "L"],
-    prune_configs_by=(
-        None
-        if _AUTOTUNE_ENABLED
-        else {"early_config_prune": _best_manual_config}
-    ),
-)(_fp4_index_logits_kernel_manual)
 
 
 if HAS_FP4_TO_FP_SCALED:
@@ -415,6 +394,147 @@ else:
     _fp4_index_logits_kernel_cvt = None
 
 
+@triton.jit
+def shared_logits(
+    req_ptr,
+    q_ptr,
+    w_ptr,
+    slots_ptr,
+    lens_ptr,
+    table_ptr,
+    out_ptr,
+    L,
+    page_size,
+    row_stride,
+    stride_qb,
+    stride_qh,
+    stride_wb,
+    H: tl.constexpr,
+    HALF_D: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    G: tl.constexpr,
+):
+    b = tl.program_id(0)*G+G-1
+    n_vis = tl.load(lens_ptr + b)
+    rid = tl.load(req_ptr+b)
+    rows = b-G+1+tl.arange(0,G)
+    same = (tl.load(req_ptr+rows)==rid) & (tl.load(lens_ptr+rows)<=n_vis)
+    if tl.min(same.to(tl.int32),axis=0)==1:
+        offs_h = tl.arange(0, H)
+        offs_i = tl.arange(0, HALF_D)
+        for lb in range(tl.program_id(1), tl.cdiv(tl.minimum(L,n_vis),BLOCK_L), tl.num_programs(1)):
+            offs_l = lb * BLOCK_L + tl.arange(0, BLOCK_L)
+            valid = offs_l < tl.minimum(n_vis, L)
+            slot = tl.load(
+                slots_ptr + b * L + offs_l, mask=offs_l < L, other=0
+            ).to(tl.int64)
+            page = slot // page_size
+            off = slot % page_size
+            row_base = page * row_stride
+
+            pay = tl.load(
+                table_ptr
+                + row_base[:, None]
+                + off[:, None] * PAYLOAD_BYTES
+                + offs_i[None, :],
+                mask=valid[:, None],
+                other=0,
+            )
+            low = _e2m1_decode(pay & 0x0F)
+            high = _e2m1_decode((pay >> 4) & 0x0F)
+            sc_idx = offs_i // 16
+            exps = tl.load(
+                table_ptr
+                + row_base[:, None]
+                + page_size * PAYLOAD_BYTES
+                + off[:, None] * SCALE_BYTES
+                + sc_idx[None, :],
+                mask=valid[:, None],
+                other=127,
+            )
+            scale = tl.cast(exps.to(tl.int32) << 23, tl.float32, bitcast=True)
+            k_low = (low * scale).to(tl.bfloat16)
+            k_high = (high * scale).to(tl.bfloat16)
+
+            keys = tl.interleave(k_low, k_high)
+            for j in tl.static_range(G):
+                row = b-G+1+j
+                q = tl.load(
+                    q_ptr
+                    + row * stride_qb
+                    + offs_h[None, :] * stride_qh
+                    + tl.arange(0, 2 * HALF_D)[:, None]
+                )
+
+                acc = tl.dot(keys, q)
+                s = acc.to(tl.bfloat16).to(tl.float32)
+                s = tl.maximum(s, 0.0)
+                w = tl.load(w_ptr + row * stride_wb + offs_h).to(tl.float32)
+                s = (s * w[None, :]).to(tl.bfloat16).to(tl.float32)
+                logit = tl.sum(s, axis=1).to(tl.bfloat16).to(tl.float32)
+                logit = tl.where(offs_l < tl.load(lens_ptr + row), logit, float("-inf"))
+                tl.store(out_ptr + row * L + offs_l, logit, mask=offs_l < L)
+
+
+    else:
+        for z in range(0,G):
+            b = tl.program_id(0)*G+z
+            n_vis = tl.load(lens_ptr + b)
+            offs_h = tl.arange(0, H)
+            offs_i = tl.arange(0, HALF_D)
+            for lb in range(tl.program_id(1), tl.cdiv(tl.minimum(L,n_vis),BLOCK_L), tl.num_programs(1)):
+                offs_l = lb * BLOCK_L + tl.arange(0, BLOCK_L)
+                valid = offs_l < tl.minimum(n_vis, L)
+                slot = tl.load(
+                    slots_ptr + b * L + offs_l, mask=offs_l < L, other=0
+                ).to(tl.int64)
+                page = slot // page_size
+                off = slot % page_size
+                row_base = page * row_stride
+
+                pay = tl.load(
+                    table_ptr
+                    + row_base[:, None]
+                    + off[:, None] * PAYLOAD_BYTES
+                    + offs_i[None, :],
+                    mask=valid[:, None],
+                    other=0,
+                )
+                low = _e2m1_decode(pay & 0x0F)
+                high = _e2m1_decode((pay >> 4) & 0x0F)
+                sc_idx = offs_i // 16
+                exps = tl.load(
+                    table_ptr
+                    + row_base[:, None]
+                    + page_size * PAYLOAD_BYTES
+                    + off[:, None] * SCALE_BYTES
+                    + sc_idx[None, :],
+                    mask=valid[:, None],
+                    other=127,
+                )
+                scale = tl.cast(exps.to(tl.int32) << 23, tl.float32, bitcast=True)
+                k_low = (low * scale).to(tl.bfloat16)
+                k_high = (high * scale).to(tl.bfloat16)
+
+                keys = tl.interleave(k_low, k_high)
+                q = tl.load(
+                    q_ptr
+                    + b * stride_qb
+                    + offs_h[None, :] * stride_qh
+                    + tl.arange(0, 2 * HALF_D)[:, None]
+                )
+
+                acc = tl.dot(keys, q)
+                s = acc.to(tl.bfloat16).to(tl.float32)
+                s = tl.maximum(s, 0.0)
+                w = tl.load(w_ptr + b * stride_wb + offs_h).to(tl.float32)
+                s = (s * w[None, :]).to(tl.bfloat16).to(tl.float32)
+                logit = tl.sum(s, axis=1).to(tl.bfloat16).to(tl.float32)
+                logit = tl.where(valid, logit, float("-inf"))
+                tl.store(out_ptr + b * L + offs_l, logit, mask=offs_l < L)
+
+
+
 def fp4_index_logits_decode(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -422,6 +542,7 @@ def fp4_index_logits_decode(
     lens: torch.Tensor,
     table: torch.Tensor,
     page_size: int,
+    req=None,
 ) -> torch.Tensor:
     """Return ``[B, L]`` FP4 index logits using the supported internal kernel.
 
@@ -446,7 +567,11 @@ def fp4_index_logits_decode(
         assert _fp4_index_logits_kernel_cvt is not None
         kernel = _fp4_index_logits_kernel_cvt
 
-    grid = lambda meta: (batch, triton.cdiv(length, meta["BLOCK_L"]))
+    out.fill_(float("-inf"))
+    if req is not None and batch % 8 == 0 and heads == 32 and req.numel()==batch and kernel is _fp4_index_logits_kernel_manual:
+        shared_logits[(batch//8,256)](req.contiguous(),q,weights,slots,lens,table,out,length,page_size,table.stride(0),q.stride(0),q.stride(1),weights.stride(0),H=32,HALF_D=64,BLOCK_L=64,G=8,num_warps=4,num_stages=1)
+        return out
+    grid = lambda meta: (batch, min(32,triton.cdiv(length, meta["BLOCK_L"]))) if kernel is _fp4_index_logits_kernel_manual else (batch,triton.cdiv(length, meta["BLOCK_L"]))
     kernel[grid](
         q,
         weights,
@@ -462,5 +587,6 @@ def fp4_index_logits_decode(
         weights.stride(0),
         H=heads,
         HALF_D=INDEX_HEAD_DIM // 2,
+        **({"BLOCK_L":32,"num_warps":2,"num_stages":1} if kernel is _fp4_index_logits_kernel_manual else {}),
     )
     return out

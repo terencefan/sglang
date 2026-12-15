@@ -999,6 +999,11 @@ def post_reorder_deepgemm(
     hidden_size,
     routed_scaling_factor: float,
 ):
+    if topk == 6 and hidden_size == 5120 and num_tokens > 0 and all(t.is_contiguous() for t in (down_output,output,src2dst,topk_weights)):
+        from .weighted_combine import _weighted_six
+        block = 1024 if num_tokens >= 32 else 256
+        _weighted_six[(triton.cdiv(5120,block),num_tokens)](down_output,topk_weights,output,src2dst,block,routed_scaling_factor,num_warps=4 if block==1024 else 2)
+        return
     grid, block_dim = _get_launch_config_2d(down_output.device, num_tokens, hidden_size)
     post_reorder_deepgemm_triton_kernel[grid](
         down_output,

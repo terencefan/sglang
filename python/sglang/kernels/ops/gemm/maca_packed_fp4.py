@@ -137,3 +137,10 @@ def compact_gemm(lhs, rhs, out, tiles):
             a, a, b, sb, out, tiles, m, n, k, *a.stride(), 0, 0,
             *b.stride(), *sb.stride(), *out.stride(), False, False,
             sb.dtype == torch.uint8, 16, 64, 32, True, num_warps=4, num_stages=2)
+
+_standard_compact = compact_gemm
+def compact_gemm(lhs, rhs, out, tiles):
+    from sglang.kernels.ops.gemm.c550_multitile import prepared, project
+    if prepared(rhs[0]):
+        return project(lhs, rhs, out, tiles)
+    return _standard_compact(lhs, rhs, out, tiles)

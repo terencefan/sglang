@@ -1162,6 +1162,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                             variant_label,
                             attention_variant,
                         )
+                        if (not self.model_runner.is_draft_worker and self.captured_req_width == 8
+                                and not self.ragged_verify_mode and 1 <= bs <= 8
+                                and attention_variant is None):
+                            from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
+                            before = scoring._mx_cols
+                            try:
+                                scoring._mx_cols = 131072
+                                print("MX capture",bs,flush=True)
+                                self.capture_one_shape(bs,forward,stream_idx,variant_label,"mx128")
+                            finally:
+                                scoring._mx_cols = before
         _set_capture_attention_variant(None)
 
     def capture_one_shape(
@@ -1533,7 +1544,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
-            output = self.backend.replay(self._replay_graph_key, forward_batch)
+            key = self._replay_graph_key
+            if (not self.model_runner.is_draft_worker and self.captured_req_width == 8
+                    and not self.ragged_verify_mode and key.attention_variant is None
+                    and key.size <= 8 and forward_batch.forward_mode.is_target_verify()):
+                small = dataclasses.replace(key, attention_variant="mx128")
+                positions = forward_batch.positions
+                if positions is not None and positions.numel() and self.backend.can_run(forward_batch, small):
+                    top = int(positions.max().item())
+                    if 0 <= top < 131072:
+                        key = small
+                    seen = self.__dict__.setdefault("_mx_seen", set())
+                    tag = (key.size, key.attention_variant)
+                    if tag not in seen:
+                        seen.add(tag)
+                        print("MX replay", tag, top, flush=True)
+            output = self.backend.replay(key, forward_batch)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

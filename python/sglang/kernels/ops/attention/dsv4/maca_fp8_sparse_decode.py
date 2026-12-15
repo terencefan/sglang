@@ -11,51 +11,146 @@ import triton.language as tl
 
 
 @triton.jit
-def _gather(U8, FP8, BF16, IDS, OUT, PAGE: tl.constexpr, STRIDE: tl.constexpr,
+def _gather_single(U8, FP8, BF16, IDS, OUT, LENGTH, MAPPED, WIDTH: tl.constexpr, LIMIT: tl.constexpr, OFFSET: tl.constexpr, HAS_LENGTH: tl.constexpr, PAGE: tl.constexpr, STRIDE: tl.constexpr,
             OUT_STRIDE: tl.constexpr, FORMAT: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     token = tl.load(IDS + row).to(tl.int64)
     col = tl.arange(0, 512)
-    page = token // PAGE
-    slot = token % PAGE
-    base = page * STRIDE
-    if FORMAT == 584:
-        value = tl.load(FP8 + base + slot * 576 + col, col < 448, 0.0).to(tl.float32)
-        scale = tl.load(U8 + base + PAGE * 576 + slot * 8 + col // 64,
-                        col < 448, 127).to(tl.float32)
-        nope = value * tl.exp2(scale - 127.0)
-        rope = tl.load(BF16 + base // 2 + slot * 288 + 224 + tl.maximum(col - 448, 0),
-                       col >= 448, 0.0).to(tl.float32)
-        value = tl.where(col < 448, nope, rope)
-    elif FORMAT == 528:
-        value = tl.load(FP8 + base + slot * 512 + col).to(tl.float32)
-        scale = tl.load(U8 + base + PAGE * 512 + slot * 16 + col // 32).to(tl.float32)
-        value *= tl.exp2(scale - 127.0)
+    valid = (token >= 0) & (token < LIMIT)
+    if HAS_LENGTH:
+        valid &= row % WIDTH < tl.load(LENGTH + row // WIDTH)
+    tl.store(MAPPED + row, tl.where(valid, row + OFFSET, -1))
+    if valid:
+        page = token // PAGE
+        slot = token % PAGE
+        base = page * STRIDE
+        if FORMAT == 584:
+            value = tl.load(FP8 + base + slot * 576 + col, col < 448, 0.0).to(tl.float32)
+            scale = tl.load(U8 + base + PAGE * 576 + slot * 8 + col // 64,
+                            col < 448, 127).to(tl.float32)
+            nope = value * tl.exp2(scale - 127.0)
+            rope = tl.load(BF16 + base // 2 + slot * 288 + 224 + tl.maximum(col - 448, 0),
+                           col >= 448, 0.0).to(tl.float32)
+            value = tl.where(col < 448, nope, rope)
+        elif FORMAT == 528:
+            value = tl.load(FP8 + base + slot * 512 + col).to(tl.float32)
+            scale = tl.load(U8 + base + PAGE * 512 + slot * 16 + col // 32).to(tl.float32)
+            value *= tl.exp2(scale - 127.0)
+        else:
+            packed = tl.load(U8 + base + slot * 256 + col // 2).to(tl.uint8)
+            nibble = (packed >> ((col % 2) * 4)) & 15
+            exponent = (nibble >> 1) & 3
+            mantissa = (nibble & 1).to(tl.float32)
+            magnitude = tl.where(exponent == 0, mantissa * 0.5,
+                                 (1.0 + mantissa * 0.5) * tl.exp2(exponent.to(tl.float32) - 1.0))
+            value = tl.where((nibble & 8) != 0, -magnitude, magnitude)
+            scale = tl.load(FP8 + base + PAGE * 256 + slot * 32 + col // 16).to(tl.float32)
+            value *= scale
+        tl.store(OUT + row * OUT_STRIDE + col, value.to(tl.bfloat16))
     else:
-        packed = tl.load(U8 + base + slot * 256 + col // 2).to(tl.uint8)
-        nibble = (packed >> ((col % 2) * 4)) & 15
-        exponent = (nibble >> 1) & 3
-        mantissa = (nibble & 1).to(tl.float32)
-        magnitude = tl.where(exponent == 0, mantissa * 0.5,
-                             (1.0 + mantissa * 0.5) * tl.exp2(exponent.to(tl.float32) - 1.0))
-        value = tl.where((nibble & 8) != 0, -magnitude, magnitude)
-        scale = tl.load(FP8 + base + PAGE * 256 + slot * 32 + col // 16).to(tl.float32)
-        value *= scale
-    tl.store(OUT + row * OUT_STRIDE + col, value.to(tl.bfloat16))
+        tl.store(OUT + row * OUT_STRIDE + col, 0.)
 
 
-def gather_quantized(cache, ids, page, out, format_bytes):
+
+def gather_single(cache, ids, page, out, format_bytes, length, mapped, limit, offset):
     raw = cache.as_strided((cache.shape[0] * cache.stride(0),), (1,)).view(torch.uint8)
     if ids.numel():
-        _gather[(ids.numel(),)](
-            raw, raw.view(torch.float8_e4m3fn), raw.view(torch.bfloat16), ids, out,
+        _gather_single[(ids.numel(),)](
+            raw, raw.view(torch.float8_e4m3fn), raw.view(torch.bfloat16), ids, out, length if length is not None else ids, mapped,
+            WIDTH=ids.shape[1], LIMIT=limit, OFFSET=offset, HAS_LENGTH=length is not None,
             PAGE=page, STRIDE=cache.stride(0), OUT_STRIDE=out.stride(0),
             FORMAT=format_bytes, num_warps=4,
         )
 
 
+@triton.jit
+def _gather(U8, FP8, BF16, IDS, OUT, LENGTH, MAPPED, WIDTH: tl.constexpr, LIMIT: tl.constexpr, OFFSET: tl.constexpr, HAS_LENGTH: tl.constexpr, PAGE: tl.constexpr, STRIDE: tl.constexpr,
+            OUT_STRIDE: tl.constexpr, FORMAT: tl.constexpr):
+    rows = tl.program_id(0) * 4 + tl.arange(0, 4)
+    row = rows[:, None].to(tl.int64)
+    token = tl.load(IDS + row).to(tl.int64)
+    col = tl.arange(0, 512)[None, :]
+    valid = (token >= 0) & (token < LIMIT)
+    if HAS_LENGTH:
+        valid &= row % WIDTH < tl.load(LENGTH + row // WIDTH)
+    tl.store(MAPPED + row, tl.where(valid, row + OFFSET, -1))
+    if tl.sum(tl.reshape(valid, (4,)).to(tl.int32), 0) > 0:
+        token = tl.where(valid,token,0)
+        page = token // PAGE
+        slot = token % PAGE
+        base = page * STRIDE
+        if FORMAT == 584:
+            value = tl.load(FP8 + base + slot * 576 + col, col < 448, 0.0).to(tl.float32)
+            scale = tl.load(U8 + base + PAGE * 576 + slot * 8 + col // 64,
+                            col < 448, 127).to(tl.float32)
+            nope = value * tl.exp2(scale - 127.0)
+            rope = tl.load(BF16 + base // 2 + slot * 288 + 224 + tl.maximum(col - 448, 0),
+                           col >= 448, 0.0).to(tl.float32)
+            value = tl.where(col < 448, nope, rope)
+        elif FORMAT == 528:
+            value = tl.load(FP8 + base + slot * 512 + col).to(tl.float32)
+            scale = tl.load(U8 + base + PAGE * 512 + slot * 16 + col // 32).to(tl.float32)
+            value *= tl.exp2(scale - 127.0)
+        else:
+            packed = tl.load(U8 + base + slot * 256 + col // 2).to(tl.uint8)
+            nibble = (packed >> ((col % 2) * 4)) & 15
+            exponent = (nibble >> 1) & 3
+            mantissa = (nibble & 1).to(tl.float32)
+            magnitude = tl.where(exponent == 0, mantissa * 0.5,
+                                 (1.0 + mantissa * 0.5) * tl.exp2(exponent.to(tl.float32) - 1.0))
+            value = tl.where((nibble & 8) != 0, -magnitude, magnitude)
+            scale = tl.load(FP8 + base + PAGE * 256 + slot * 32 + col // 16).to(tl.float32)
+            value *= scale
+        tl.store(OUT + row * OUT_STRIDE + col, tl.where(valid,value,0.).to(tl.bfloat16))
+    else:
+        tl.store(OUT + row * OUT_STRIDE + col, 0.)
+
+
+
+def gather_quantized(cache, ids, page, out, format_bytes, length, mapped, limit, offset):
+    raw = cache.as_strided((cache.shape[0] * cache.stride(0),), (1,)).view(torch.uint8)
+    if ids.numel():
+        if ids.numel() % 4:
+            return gather_single(cache, ids, page, out, format_bytes, length, mapped, limit, offset)
+        _gather[(ids.numel()//4,)](
+            raw, raw.view(torch.float8_e4m3fn), raw.view(torch.bfloat16), ids, out, length if length is not None else ids, mapped,
+            WIDTH=ids.shape[1], LIMIT=limit, OFFSET=offset, HAS_LENGTH=length is not None,
+            PAGE=page, STRIDE=cache.stride(0), OUT_STRIDE=out.stride(0),
+            FORMAT=format_bytes, num_warps=4,
+        )
+
+
+
+import ctypes as _ctypes
+import os as _os
+_DEDUP_LIB = None
+_FP8_LUTS = {}
+
+def _get_dedup_lib():
+    global _DEDUP_LIB
+    if _DEDUP_LIB is None:
+        so = _os.environ.get("C550_SPARSE_GATHER_LIBRARY")
+        if so and _os.path.isfile(so):
+            lib = _ctypes.CDLL(so)
+            fast = _ctypes.CDLL(_os.path.join(_os.path.dirname(so), "shared.cu.so"))
+            fast.dedup_gather_528.argtypes = [_ctypes.c_void_p]*10 + [_ctypes.c_int]*7 + [_ctypes.c_size_t]*2 + [_ctypes.c_void_p]
+            lib.fast = fast
+            lib.dedup_gather_528.argtypes = [_ctypes.c_void_p]*10 + [_ctypes.c_int]*7 + [_ctypes.c_size_t]*2 + [_ctypes.c_void_p]
+            _DEDUP_LIB = lib
+        else:
+            _DEDUP_LIB = False
+    return _DEDUP_LIB if _DEDUP_LIB is not False else None
+
+def _get_fp8_lut(device):
+    lut = _FP8_LUTS.get(device)
+    if lut is None:
+        u8 = torch.arange(256, dtype=torch.uint8, device=device)
+        lut = u8.view(torch.float8_e4m3fn).to(torch.bfloat16).view(torch.uint16).contiguous()
+        _FP8_LUTS[device] = lut
+    return lut
+
 def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scale,
-           extra_k_cache=None, extra_indices=None, extra_topk_length=None):
+           extra_k_cache=None, extra_indices=None, extra_topk_length=None, verify_tokens=1):
     from flash_mla import flash_mla_sparse_fwd
     from sglang.kernels.ops.attention.dsv4.dequant_k_cache import gather_k_cache_paged
     from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
@@ -70,11 +165,24 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
         if extra_k_cache is None or extra_indices is None:
             raise ValueError('Extra cache and indices must be supplied together')
         scopes.append((extra_k_cache, extra_indices, extra_topk_length))
-    count = sum(index.numel() for _, index, _ in scopes)
+    dedup_lib = _get_dedup_lib() if (verify_tokens > 1 and batch >= verify_tokens and batch % verify_tokens == 0) else None
+    scope_plan = []
+    count = 0
+    for _c, _i, _l in scopes:
+        _w = _i.reshape(batch, -1).shape[1]
+        _use_dedup = (dedup_lib is not None and _c.dtype != torch.bfloat16 and _c.shape[-1] == 528 and _w >= 128)
+        if _use_dedup:
+            _b_req = batch // verify_tokens
+            _max_u = min(verify_tokens * _w, 6144)
+            scope_plan.append((True, _b_req, _max_u, _b_req * _max_u))
+            count += _b_req * _max_u
+        else:
+            scope_plan.append((False, 0, 0, _i.numel()))
+            count += _i.numel()
     workspace = torch.empty((count, 1, 512), device=q.device, dtype=torch.bfloat16)
     rebased = []
     offset = 0
-    for cache, index, length in scopes:
+    for (cache, index, length), (use_dedup, b_req, max_u, alloc_rows) in zip(scopes, scope_plan):
         if cache.ndim != 4 or cache.shape[2] != 1 or index.shape[0] != batch:
             raise ValueError('Unexpected paged cache or sparse index shape')
         page = cache.shape[1]
@@ -87,6 +195,39 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
             layout = layouts[cache.shape[-1]]
         raw = cache.as_strided((cache.shape[0], cache.stride(0)), (cache.stride(0), 1))
         index = index.reshape(batch, -1)
+        if cache.dtype != torch.bfloat16:
+            if length is not None and length.numel()!=batch:
+                raise ValueError('Expected one candidate length per query')
+            end = offset + alloc_rows
+            mapped = torch.empty(index.shape, device=index.device, dtype=torch.int32)
+            if use_dedup:
+                idx_c = index.contiguous()
+                len_c = length.contiguous() if length is not None else None
+                raw_flat = raw.as_strided((raw.shape[0] * raw.stride(0),), (1,)).view(torch.uint8)
+                ht_keys = torch.full((b_req, 16384), -1, device=index.device, dtype=torch.int32)
+                ht_vals = torch.full((b_req, 16384), -1, device=index.device, dtype=torch.int32)
+                uniq = torch.empty((b_req, max_u), device=index.device, dtype=torch.int32)
+                rcnt = torch.zeros((b_req,), device=index.device, dtype=torch.int32)
+                lut = _get_fp8_lut(index.device)
+                selected = dedup_lib.fast if (verify_tokens == 8 and idx_c.shape[1] in (128,512) and b_req in (4,6,7,8)) else dedup_lib
+                rc = selected.dedup_gather_528(
+                    raw_flat.data_ptr(), lut.data_ptr(),
+                    idx_c.data_ptr(), len_c.data_ptr() if len_c is not None else 0,
+                    mapped.data_ptr(), ht_keys.data_ptr(), ht_vals.data_ptr(),
+                    uniq.data_ptr(), rcnt.data_ptr(), workspace[offset:end].data_ptr(),
+                    b_req, verify_tokens, idx_c.shape[1], cache.shape[0]*page, max_u, offset,
+                    page, raw.stride(0), workspace.stride(0),
+                    torch.cuda.current_stream(index.device).cuda_stream,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"dedup_gather_528 failed: {rc}")
+            else:
+                gather_quantized(raw, index.contiguous(), page, workspace[offset:end], cache.shape[-1],
+                                 length.contiguous() if length is not None else None, mapped,
+                                 cache.shape[0]*page, offset)
+            rebased.append(mapped)
+            offset = end
+            continue
         valid = (index >= 0) & (index < cache.shape[0] * page)
         if length is not None:
             if length.numel() != batch:
@@ -96,10 +237,7 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
         # Read a valid row for masked slots, then exclude them from attention.
         safe = torch.where(valid, index, 0).reshape(-1).contiguous()
         end = offset + safe.numel()
-        if cache.dtype == torch.bfloat16:
-            gather_k_cache_paged(raw, safe, page_size=page, out=workspace[offset:end], layout=layout)
-        else:
-            gather_quantized(raw, safe, page, workspace[offset:end], cache.shape[-1])
+        gather_k_cache_paged(raw, safe, page_size=page, out=workspace[offset:end], layout=layout)
         workspace[offset:end].masked_fill_(~valid.reshape(-1, 1, 1), 0)
         mapped = torch.arange(offset, end, device=index.device, dtype=torch.int32).reshape_as(index)
         rebased.append(torch.where(valid, mapped, -1))
