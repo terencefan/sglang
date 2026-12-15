@@ -1,3 +1,4 @@
+import os
 import torch
 import triton
 import triton.language as tl
@@ -8,6 +9,10 @@ _seen = set()
 
 def prepare(weight, scale):
     global _bytes
+    if os.environ.get("PD_ROLE", "").lower() == "prefill":
+        return
+    if os.environ.get("ELASTIC_DECODE_C550_DENSE", "1") == "0":
+        return
     if weight.ndim != 2 or weight.dtype != torch.float8_e4m3fn or not weight.is_cuda:
         return
     n,k=weight.shape

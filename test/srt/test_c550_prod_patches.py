@@ -186,6 +186,28 @@ def test_c550_moe_w13_eligible_and_missing_so_fallback(monkeypatch):
     assert res is False
 
 
+def test_c550_dense_prepare_skips_prefill_role(monkeypatch):
+    """Decode-only 3 GiB BF16 dense weight cache must never allocate on Prefill."""
+    fake_torch, _ = _install_fake_torch(monkeypatch)
+    fake_triton = ModuleType("triton")
+    fake_triton.jit = lambda fn: fn
+    fake_triton.language = SimpleNamespace(constexpr=object)
+    monkeypatch.setitem(sys.modules, "triton", fake_triton)
+    monkeypatch.setitem(sys.modules, "triton.language", fake_triton.language)
+
+    mod = _load_module_from_path(
+        "sglang_test_c550_dense", "sglang/kernels/ops/gemm/c550_dense.py"
+    )
+    weight = fake_torch.Tensor([], dtype=fake_torch.float8_e4m3fn, device="cuda:0", shape=(25600, 6144))
+    weight.ndim = 2
+    scale = fake_torch.Tensor([], dtype="float32", device="cuda:0", shape=(800, 192))
+
+    monkeypatch.setenv("PD_ROLE", "prefill")
+    mod.prepare(weight, scale)
+    assert mod._bytes == 0
+    assert mod._weights == {}
+
+
 # ---------------------------------------------------------------------------
 # Block 2: Mooncake L3 & Unified Cache optimizations
 # ---------------------------------------------------------------------------
