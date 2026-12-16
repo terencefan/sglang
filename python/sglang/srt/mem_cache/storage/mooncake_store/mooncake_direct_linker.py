@@ -321,9 +321,20 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 for rid, transfers in self.pending_loads.items()
             ]
             digest = hashlib.sha256(repr(plan).encode()).digest()
-            digests = [None] * torch.distributed.get_world_size(self.tp_group)
-            torch.distributed.all_gather_object(digests, digest, group=self.tp_group)
-            if any(other != digest for other in digests):
+            h0 = int.from_bytes(digest[:8], "little") & 0x7FFFFFFFFFFFFFFF
+            h1 = int.from_bytes(digest[8:16], "little") & 0x7FFFFFFFFFFFFFFF
+            digest_vec = torch.tensor(
+                [h0, -h0, h1, -h1], dtype=torch.int64, device="cpu"
+            )
+            torch.distributed.all_reduce(
+                digest_vec,
+                op=torch.distributed.ReduceOp.MIN,
+                group=self.tp_group,
+            )
+            if (
+                int(digest_vec[0]) != -int(digest_vec[1])
+                or int(digest_vec[2]) != -int(digest_vec[3])
+            ):
                 logger.warning("MLA linker load plans differ; using all-rank reads.")
                 broadcaster = None
         if not self.pending_loads:
@@ -368,8 +379,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             device_module.current_stream().wait_event(ready_event)
         # KV access may wait several times per layer, or skip sparse layers.
         # Launch each broadcast exactly once, in order, on the forward stream.
-        for layer in range(first, threshold + 1):
-            self.mla_broadcaster.broadcast_loaded_layer(layer, prepared)
+        if threshold > first and hasattr(
+            self.mla_broadcaster, "broadcast_loaded_layers"
+        ):
+            self.mla_broadcaster.broadcast_loaded_layers(first, threshold, prepared)
+        else:
+            for layer in range(first, threshold + 1):
+                self.mla_broadcaster.broadcast_loaded_layer(layer, prepared)
         if threshold == self.num_layers - 1:
             event = device_module.Event()
             event.record()

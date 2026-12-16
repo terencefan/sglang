@@ -87,3 +87,79 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
                         buffers, self.kv_staging, indices,
                         buffers[buffer_index].shape[1], buffer_index,
                     )
+
+    def broadcast_loaded_layers(
+        self, first_layer: int, last_layer: int, prepared
+    ) -> None:
+        """Pack multiple ready layers into kv_staging to coalesce MCCL broadcasts."""
+        staging = self.kv_staging
+        staging_cap = staging.numel()
+        stream = device_module.current_stream()
+        recorded_pools = set()
+        pending_ops = []
+        used = 0
+
+        def flush() -> None:
+            nonlocal used
+            if used == 0:
+                return
+            if self.is_src:
+                for layer_buf, idx_slice, offset, byte_len, row_bytes in pending_ops:
+                    out_rows = staging[offset : offset + byte_len].view(-1, row_bytes)
+                    torch.index_select(layer_buf, 0, idx_slice, out=out_rows)
+            torch.distributed.broadcast(
+                staging[:used], src=self.src_global_rank, group=self.group
+            )
+            if not self.is_src:
+                for layer_buf, idx_slice, offset, byte_len, row_bytes in pending_ops:
+                    src_rows = staging[offset : offset + byte_len].view(-1, row_bytes)
+                    layer_buf.index_copy_(0, idx_slice, src_rows)
+            pending_ops.clear()
+            used = 0
+
+        for layer_id in range(first_layer, last_layer + 1):
+            for name, pool in self.pools.items():
+                layer = pool.layer_mapping.get(layer_id)
+                if layer is None or name not in prepared:
+                    continue
+                indices, _ = prepared[name]
+                n = indices.shape[0]
+                if n == 0:
+                    continue
+                if name not in recorded_pools:
+                    recorded_pools.add(name)
+                    if indices.is_cuda:
+                        indices.record_stream(stream)
+                buffer_indices = (layer,) if isinstance(layer, int) else layer
+                for buffers in self.buffers[name]:
+                    for buffer_index in buffer_indices:
+                        layer_buf = buffers[buffer_index]
+                        row_bytes = layer_buf.shape[1]
+                        assert staging_cap >= row_bytes
+                        pos = 0
+                        while pos < n:
+                            aligned_used = ((used + 15) & ~15) if used > 0 else 0
+                            avail_rows = (
+                                (staging_cap - aligned_used) // row_bytes
+                                if staging_cap > aligned_used
+                                else 0
+                            )
+                            if avail_rows == 0:
+                                flush()
+                                aligned_used = 0
+                                avail_rows = staging_cap // row_bytes
+                            cur = min(avail_rows, n - pos)
+                            idx_slice = indices[pos : pos + cur]
+                            byte_len = cur * row_bytes
+                            pending_ops.append(
+                                (
+                                    layer_buf,
+                                    idx_slice,
+                                    aligned_used,
+                                    byte_len,
+                                    row_bytes,
+                                )
+                            )
+                            used = aligned_used + byte_len
+                            pos += cur
+        flush()

@@ -1842,9 +1842,24 @@ class Scheduler(
     def _drain_async_l3(self, messages=(), *, force_abort=False):
         rid = getattr(self, "_async_l3_rid", None)
         if rid is not None:
+            import os
+
             from sglang.srt.mem_cache.unified_cache import elastic_safe_load
 
-            waiting = self.waiting_queue
+            bootstrap_q = (
+                getattr(
+                    getattr(self, "disagg_prefill_bootstrap_queue", None),
+                    "queue",
+                    None,
+                )
+                if os.environ.get("ELASTIC_ASYNC_L3_BOOTSTRAP_PREFETCH", "1") == "1"
+                else None
+            )
+            waiting = (
+                [*self.waiting_queue, *bootstrap_q]
+                if bootstrap_q
+                else self.waiting_queue
+            )
             for msg in messages:
                 if isinstance(msg, (ShutdownReq, FlushCacheReqInput)):
                     force_abort = True
@@ -1857,6 +1872,53 @@ class Scheduler(
                 self.tree_cache, waiting, force_abort=force_abort
             )
             self._async_l3_rid = None
+
+    def _async_l3_candidates(self):
+        bootstrap_q = (
+            getattr(
+                getattr(self, "disagg_prefill_bootstrap_queue", None),
+                "queue",
+                None,
+            )
+            if os.environ.get("ELASTIC_ASYNC_L3_BOOTSTRAP_PREFETCH", "1") == "1"
+            else None
+        )
+        if bootstrap_q:
+            return [*self.waiting_queue, *bootstrap_q]
+        return self.waiting_queue
+
+    def _maybe_start_async_l3_idle(self) -> bool:
+        """Overlap Mooncake L3 prefetch with PD Decode bootstrap handshake when GPU is idle."""
+        if (
+            os.environ.get("ELASTIC_ASYNC_L3_PREFETCH") != "1"
+            or os.environ.get("ELASTIC_ASYNC_L3_BOOTSTRAP_PREFETCH", "1") != "1"
+            or not self.is_generation
+            or self.disaggregation_mode != DisaggregationMode.PREFILL
+            or not get_parallel().enable_prefill_cp
+            or get_parallel().pp_size != 1
+            or self.gracefully_exit
+            or getattr(self, "_async_l3_rid", None) is not None
+        ):
+            return False
+        candidates = self._async_l3_candidates()
+        if not candidates:
+            return False
+        from sglang.srt.mem_cache.unified_cache import elastic_safe_load
+
+        sig = tuple(
+            r.rid
+            for r in candidates
+            if elastic_safe_load.eligible_for_lookup_cache(r)
+        )
+        if not sig or sig == getattr(self, "_idle_async_l3_probed_sig", None):
+            return False
+        self._idle_async_l3_probed_sig = sig
+        if elastic_safe_load.maybe_start_async_prefetch(
+            self.tree_cache, candidates
+        ):
+            self._async_l3_rid = sig[0]
+            return True
+        return False
 
     def release_host_resources(self) -> None:
         self._drain_async_l3(force_abort=True)
@@ -4410,6 +4472,7 @@ class Scheduler(
                 self.maybe_send_cached_prefix_chunk(req)
 
         # The current batch already owns its KV slots and has left the queue.
+        self._idle_async_l3_probed_sig = None
         if (
             os.environ.get("ELASTIC_ASYNC_L3_PREFETCH") == "1"
             and self.is_generation
@@ -4419,12 +4482,14 @@ class Scheduler(
             and not self.gracefully_exit
             and getattr(self, "_async_l3_rid", None) is None
         ):
-            from sglang.srt.mem_cache.unified_cache import elastic_safe_load
+            candidates = self._async_l3_candidates()
+            if candidates:
+                from sglang.srt.mem_cache.unified_cache import elastic_safe_load
 
-            if elastic_safe_load.maybe_start_async_prefetch(
-                self.tree_cache, self.waiting_queue
-            ):
-                self._async_l3_rid = self.waiting_queue[0].rid
+                if elastic_safe_load.maybe_start_async_prefetch(
+                    self.tree_cache, candidates
+                ):
+                    self._async_l3_rid = candidates[0].rid
 
         # Run forward
         if self.is_generation:

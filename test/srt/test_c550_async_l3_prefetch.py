@@ -551,3 +551,309 @@ def test_wave_pins_survive_peer_cancel(wave):
     assert rt.calls.index("join") < rt.calls.index("abort") < rt.calls.index("release")
     assert not waiting[1]._elastic_linker_preloaded and not waiting[1]._elastic_l3_miss
     assert rt.calls.count("insert") == 3
+
+
+def test_bootstrap_queue_idle_prefetch_and_drain(wave, monkeypatch):
+    """Exercise Scheduler's real bootstrap-queue idle prefetch and drain hooks."""
+    import __future__
+
+    import ast
+    import os
+    from types import SimpleNamespace
+
+    from test_c550_prod_patches import PYTHON_ROOT
+
+    source = (PYTHON_ROOT / "sglang/srt/managers/scheduler.py").read_text()
+    wanted = {
+        "_drain_async_l3",
+        "_async_l3_candidates",
+        "_maybe_start_async_l3_idle",
+    }
+    hooks = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert len(hooks) == 3
+    disagg_mode = SimpleNamespace(PREFILL="prefill", DECODE="decode")
+    scope = {
+        "os": os,
+        "DisaggregationMode": disagg_mode,
+        "get_parallel": lambda: SimpleNamespace(enable_prefill_cp=True, pp_size=1),
+        **{
+            name: type(name, (), {})
+            for name in ("AbortReq", "ShutdownReq", "FlushCacheReqInput")
+        },
+    }
+    exec(  # noqa: S102
+        compile(
+            ast.Module(body=hooks, type_ignores=[]),
+            "scheduler.py",
+            "exec",
+            flags=__future__.annotations.compiler_flag,
+        ),
+        scope,
+    )
+
+    rt = wave
+    req0 = rt.request(10)
+    req1 = rt.request(20)
+    sched = SimpleNamespace(
+        tree_cache=rt.cache,
+        waiting_queue=[],
+        disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[req0, req1]),
+        is_generation=True,
+        disaggregation_mode="prefill",
+        gracefully_exit=False,
+        _async_l3_rid=None,
+        _idle_async_l3_probed_sig=None,
+    )
+    sched._async_l3_candidates = lambda: scope["_async_l3_candidates"](sched)
+
+    assert scope["_maybe_start_async_l3_idle"](sched)
+    assert sched._async_l3_rid == req0.rid
+    assert len(rt.backend._async_prefetch.loads) == 2
+
+    abort_msg = scope["AbortReq"]()
+    abort_msg.abort_all = False
+    abort_msg.rid = req1.rid
+    scope["_drain_async_l3"](sched, [abort_msg])
+    assert sched._async_l3_rid is None
+    assert req0._elastic_linker_preloaded
+    assert not req1._elastic_linker_preloaded
+
+    del sched.disagg_prefill_bootstrap_queue.queue[1]
+    votes_before = len(rt.votes)
+    assert not scope["_maybe_start_async_l3_idle"](sched)
+    assert len(rt.votes) == votes_before
+
+    req2 = rt.request(30)
+    sched.disagg_prefill_bootstrap_queue.queue.append(req2)
+    assert scope["_maybe_start_async_l3_idle"](sched)
+    assert sched._async_l3_rid == req2.rid
+    scope["_drain_async_l3"](sched)
+    assert req2._elastic_linker_preloaded
+
+
+def test_linker_mla_dedup_packed_multilayer_broadcast():
+    """Verify multi-layer + multi-pool packing matches per-layer data byte-for-byte."""
+    import __future__
+
+    import ast
+    from types import SimpleNamespace
+
+    import torch
+    from test_c550_prod_patches import PYTHON_ROOT
+
+    src = (
+        PYTHON_ROOT / "sglang/srt/mem_cache/unified_cache/linker_mla_dedup.py"
+    ).read_text()
+    cls_node = next(
+        n
+        for n in ast.parse(src).body
+        if isinstance(n, ast.ClassDef) and n.name == "LinkerMLADedupBroadcaster"
+    )
+    fn_node = next(
+        item
+        for item in cls_node.body
+        if isinstance(item, ast.FunctionDef) and item.name == "broadcast_loaded_layers"
+    )
+    bcast_payloads = []
+
+    def fake_bcast(tensor, src, group):
+        bcast_payloads.append(tensor.clone())
+
+    fake_dist = SimpleNamespace(broadcast=fake_bcast)
+    fake_torch = SimpleNamespace(
+        index_select=torch.index_select,
+        distributed=fake_dist,
+    )
+    ns = {
+        "torch": fake_torch,
+        "device_module": SimpleNamespace(current_stream=lambda: "stream"),
+    }
+    exec(  # noqa: S102
+        compile(
+            ast.Module(body=[fn_node], type_ignores=[]),
+            "linker_mla_dedup.py",
+            "exec",
+            flags=__future__.annotations.compiler_flag,
+        ),
+        ns,
+    )
+    broadcast_loaded_layers = ns["broadcast_loaded_layers"]
+
+    torch.manual_seed(7)
+    src_kv = [torch.randint(0, 256, (16, 128), dtype=torch.uint8) for _ in range(3)]
+    src_idx = [torch.randint(0, 256, (16, 70), dtype=torch.uint8) for _ in range(3)]
+    src_idx_pair = torch.randint(0, 256, (16, 36), dtype=torch.uint8)
+
+    for cap, expected_bcasts in ((8192, 1), (420, 7)):
+        bcast_payloads.clear()
+        pools = {
+            "KV": SimpleNamespace(layer_mapping={0: 0, 1: 1, 2: 2}),
+            "IDX": SimpleNamespace(layer_mapping={0: (0, 3), 1: 1, 2: 2}),
+        }
+        src_obj = SimpleNamespace(
+            is_src=True,
+            src_global_rank=0,
+            group="pg",
+            pools=pools,
+            buffers={
+                "KV": [src_kv],
+                "IDX": [[src_idx[0], src_idx[1], src_idx[2], src_idx_pair]],
+            },
+            kv_staging=torch.zeros(cap, dtype=torch.uint8),
+        )
+        src_indices_kv = torch.tensor([1, 5, 9, 12], dtype=torch.int64)
+        src_indices_idx = torch.tensor([2, 4, 8, 15], dtype=torch.int64)
+        broadcast_loaded_layers(
+            src_obj,
+            0,
+            2,
+            {"KV": (src_indices_kv, None), "IDX": (src_indices_idx, None)},
+        )
+        assert len(bcast_payloads) == expected_bcasts
+
+        replay = iter(bcast_payloads)
+
+        def recv_bcast(tensor, src, group, _it=replay):
+            payload = next(_it)
+            assert tensor.numel() == payload.numel()
+            tensor.copy_(payload)
+
+        fake_dist.broadcast = recv_bcast
+        dst_kv = [torch.zeros((16, 128), dtype=torch.uint8) for _ in range(3)]
+        dst_idx = [torch.zeros((16, 70), dtype=torch.uint8) for _ in range(3)]
+        dst_idx_pair = torch.zeros((16, 36), dtype=torch.uint8)
+        dst_obj = SimpleNamespace(
+            is_src=False,
+            src_global_rank=0,
+            group="pg",
+            pools=pools,
+            buffers={
+                "KV": [dst_kv],
+                "IDX": [[dst_idx[0], dst_idx[1], dst_idx[2], dst_idx_pair]],
+            },
+            kv_staging=torch.zeros(cap, dtype=torch.uint8),
+        )
+        dst_indices_kv = torch.tensor([14, 3, 7, 0], dtype=torch.int64)
+        dst_indices_idx = torch.tensor([11, 6, 1, 13], dtype=torch.int64)
+        broadcast_loaded_layers(
+            dst_obj,
+            0,
+            2,
+            {"KV": (dst_indices_kv, None), "IDX": (dst_indices_idx, None)},
+        )
+        for layer in range(3):
+            assert torch.equal(
+                dst_kv[layer][dst_indices_kv], src_kv[layer][src_indices_kv]
+            )
+            assert torch.equal(
+                dst_idx[layer][dst_indices_idx], src_idx[layer][src_indices_idx]
+            )
+        assert torch.equal(
+            dst_idx_pair[dst_indices_idx], src_idx_pair[src_indices_idx]
+        )
+        fake_dist.broadcast = fake_bcast
+
+
+def test_mooncake_linker_digest_min_allreduce_and_multilayer_dispatch():
+    """Verify 4-int64 MIN digest check and multi-layer broadcast dispatch."""
+    import __future__
+
+    import ast
+    import hashlib
+    import queue
+    from types import SimpleNamespace
+
+    import torch
+    from test_c550_prod_patches import PYTHON_ROOT
+
+    src = (
+        PYTHON_ROOT
+        / "sglang/srt/mem_cache/storage/mooncake_store/mooncake_direct_linker.py"
+    ).read_text()
+    cls_node = next(
+        n
+        for n in ast.parse(src).body
+        if isinstance(n, ast.ClassDef) and n.name == "MooncakeDirectLinker"
+    )
+    fns = [
+        item
+        for item in cls_node.body
+        if isinstance(item, ast.FunctionDef)
+        and item.name in ("start_layer_wise_loading", "_broadcast_loaded_layers")
+    ]
+    mismatch = False
+    reduces = []
+
+    def fake_all_reduce(vec, op, group):
+        reduces.append((vec.tolist(), op, group))
+        if mismatch:
+            vec[1] -= 1
+
+    ns = {
+        "hashlib": hashlib,
+        "torch": SimpleNamespace(
+            tensor=torch.tensor,
+            cat=torch.cat,
+            int64=torch.int64,
+            distributed=SimpleNamespace(
+                all_reduce=fake_all_reduce,
+                ReduceOp=SimpleNamespace(MIN="MIN"),
+            ),
+        ),
+        "logger": SimpleNamespace(warning=lambda *a, **kw: None),
+        "device_module": SimpleNamespace(
+            current_stream=lambda: SimpleNamespace(wait_event=lambda e: None),
+            Event=lambda: SimpleNamespace(record=lambda: None),
+        ),
+    }
+    exec(  # noqa: S102
+        compile(
+            ast.Module(body=fns, type_ignores=[]),
+            "mooncake_direct_linker.py",
+            "exec",
+            flags=__future__.annotations.compiler_flag,
+        ),
+        ns,
+    )
+
+    calls = []
+    broadcaster = SimpleNamespace(
+        is_src=True,
+        prepare_broadcast=lambda d, s: "prep",
+        broadcast_loaded_layer=lambda l, p: calls.append(("single", l, p)),
+        broadcast_loaded_layers=lambda f, t, p: calls.append(("multi", f, t, p)),
+    )
+    transfer = SimpleNamespace(
+        name="KV", keys=["k1"], host_indices=torch.tensor([1, 2])
+    )
+    linker = SimpleNamespace(
+        mla_broadcaster=broadcaster,
+        tp_group="tp_pg",
+        pending_loads={"r1": [transfer]},
+        freeze_gc_once=lambda: None,
+        layer_done_counter=SimpleNamespace(
+            update_producer=lambda: 5, complete=lambda i, l: None
+        ),
+        num_layers=4,
+        broadcast_loads={},
+        broadcast_events=[],
+        load_queue=queue.Queue(),
+        stats={"load": 0},
+    )
+    assert ns["start_layer_wise_loading"](linker) == 5
+    assert len(reduces) == 1
+    assert 5 in linker.broadcast_loads
+
+    ns["_broadcast_loaded_layers"](linker, 5, 0)
+    ns["_broadcast_loaded_layers"](linker, 5, 3)
+    assert calls == [("single", 0, "prep"), ("multi", 1, 3, "prep")]
+    assert 5 not in linker.broadcast_loads
+
+    mismatch = True
+    linker.pending_loads = {"r2": [transfer]}
+    assert ns["start_layer_wise_loading"](linker) == 5
+    assert 5 not in linker.broadcast_loads

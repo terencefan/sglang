@@ -696,6 +696,7 @@ class SchedulerDisaggregationPrefillMixin:
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
             else:
+                self._maybe_start_async_l3_idle()
                 self._sched_idled = True
                 self.on_idle()
 
@@ -748,6 +749,7 @@ class SchedulerDisaggregationPrefillMixin:
                 tmp_batch, tmp_result = self.result_queue.popleft()
                 self.process_batch_result(tmp_batch, tmp_result)
             elif batch is None:
+                self._maybe_start_async_l3_idle()
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
 
