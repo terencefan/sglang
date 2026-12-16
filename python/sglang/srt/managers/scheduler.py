@@ -1844,16 +1844,17 @@ class Scheduler(
         if rid is not None:
             from sglang.srt.mem_cache.unified_cache import elastic_safe_load
 
-            force_abort = force_abort or any(
-                isinstance(msg, (ShutdownReq, FlushCacheReqInput))
-                or (
-                    isinstance(msg, AbortReq)
-                    and (msg.abort_all or rid.startswith(msg.rid))
-                )
-                for msg in messages
-            )
+            waiting = self.waiting_queue
+            for msg in messages:
+                if isinstance(msg, (ShutdownReq, FlushCacheReqInput)):
+                    force_abort = True
+                elif isinstance(msg, AbortReq):
+                    if msg.abort_all:
+                        force_abort = True
+                    else:
+                        waiting = [r for r in waiting if not r.rid.startswith(msg.rid)]
             elastic_safe_load.drain_async_prefetch(
-                self.tree_cache, self.waiting_queue, force_abort=force_abort
+                self.tree_cache, waiting, force_abort=force_abort
             )
             self._async_l3_rid = None
 
@@ -3350,6 +3351,8 @@ class Scheduler(
 
     def _release_aborted_request(self, req: Req) -> None:
         """Drop the cache-side state an aborted request left behind."""
+        if getattr(req, "_elastic_l3_lookup", None) is not None:
+            req._elastic_l3_lookup = None
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
 
     def _abort_on_queued_limit(self, recv_req: Req) -> bool:
@@ -4093,6 +4096,8 @@ class Scheduler(
         if len(can_run_list) == 0:
             return None, running_batch
 
+        for admitted in can_run_list:
+            elastic_safe_load.invalidate(admitted)
         can_run_set = set(can_run_list)
         retries = self.tree_cache.storage_prefetch_retries
         if self.enable_hicache_storage and retries is not None:

@@ -195,3 +195,92 @@ def compact_gather(ids, combined, k):
         triton.next_power_of_2(width),
     )
     return selected, rebased
+
+
+def cp_visible_lengths(lengths, extends, counts, rank, size):
+    """Newest local row per request in interleaved global extend order.
+
+    Tail-only layers retain a suffix of each request in the original layout.
+    A rank with no local rows must not dequantize that request.
+    """
+    if (
+        lengths is None
+        or extends is None
+        or len(lengths) != len(extends)
+        or len(counts) != len(lengths)
+    ):
+        return None
+    end = 0
+    visible = []
+    for length, extend, count in zip(lengths, extends, counts):
+        end += extend
+        lag = (end - 1 - rank) % size
+        if count and (lag + (count - 1) * size >= extend or length < extend):
+            return None
+        visible.append(length - lag if count else 0)
+    return visible
+
+
+@triton.jit
+def _gather_fp4(
+    Buf,
+    Map,
+    Request,
+    Slots,
+    Out,
+    L,
+    S0,
+    S1,
+    STRIDE: tl.constexpr,
+    P: tl.constexpr,
+    RATIO: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    dims = tl.arange(0, 128)
+    rid = tl.load(Request).to(tl.int64)
+    token = tl.load(Map + rid * S0 + rows * RATIO * S1, rows < L, other=0)
+    slot = token.to(tl.int64) // RATIO
+    tl.store(Slots + rows, slot, rows < L)
+    base = (slot // P) * STRIDE
+    off = slot % P
+    raw = tl.load(Buf + (base + off * 64)[:, None] + dims[None, :] // 2).to(tl.int32)
+    code = (raw >> ((dims[None, :] % 2) * 4)) & 15
+    # Exact E2M1 values without copying the CPU lookup table per request.
+    e = (code >> 1) & 3
+    m = (code & 1).to(tl.float32)
+    magnitude = tl.where(e == 0, m, 1.0 + m * 0.5) * ((e + 126) << 23).to(
+        tl.float32, bitcast=True
+    )
+    exp = (
+        tl.load(Buf + (base + P * 64 + off * 4)[:, None] + dims[None, :] // 32).to(
+            tl.int32
+        )
+        & 255
+    )
+    scale = tl.where(exp == 0, 0x00400000, exp << 23).to(tl.float32, bitcast=True)
+    value = tl.where(code >= 8, -magnitude, magnitude) * scale
+    tl.store(Out + rows[:, None] * 128 + dims[None, :], value, rows[:, None] < L)
+
+
+def gather_fp4(buf, mapping, request, length, ratio, page):
+    """Return physical slots and BF16 K with one launch and no host reads."""
+    assert buf.ndim == 2 and buf.dtype in (torch.uint8, torch.int8)
+    assert buf.stride(1) == 1 and buf.size(1) >= page * 68
+    slots = mapping.new_empty(length, dtype=torch.int64)
+    keys = buf.new_empty((length, 128), dtype=torch.bfloat16)
+    _gather_fp4[(triton.cdiv(length, 32),)](
+        buf,
+        mapping,
+        request,
+        slots,
+        keys,
+        length,
+        *mapping.stride(),
+        buf.stride(0),
+        page,
+        ratio,
+        32,
+        num_warps=4,
+    )
+    return slots, keys

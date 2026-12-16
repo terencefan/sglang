@@ -257,6 +257,15 @@ class SchedulePolicy:
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
 
+    def _match_for_load_snapshot(self) -> bool:
+        # Skipping the stats-only scan selects the inquirer's existing recent
+        # hit-rate estimator. A device-only match would count L3 hits as misses.
+        return self.tree_cache.supports_fast_match_prefix() and not (
+            os.getenv("ELASTIC_L3_SKIP_LOAD_INQUIRY_LOOKUP") == "1"
+            and os.getenv("PD_ROLE", "prefill") == "prefill"
+            and getattr(self.tree_cache, "linker", None) is not None
+        )
+
     def calc_priority(
         self,
         waiting_queue: List[Req],
@@ -271,7 +280,7 @@ class SchedulePolicy:
         # snapshot has it. Skip on decode (never prefills).
         if (
             not isinstance(policy, CacheAwarePolicy)
-            and self.tree_cache.supports_fast_match_prefix()
+            and self._match_for_load_snapshot()
             and get_disagg().disaggregation_mode != "decode"
         ):
             for r in waiting_queue:
@@ -345,7 +354,7 @@ class SchedulePolicy:
         policy = self._determine_active_policy(waiting_queue)
         return (
             isinstance(policy, CacheAwarePolicy)
-            or self.tree_cache.supports_fast_match_prefix()
+            or self._match_for_load_snapshot()
         )
 
     def _validate_and_adjust_policy(

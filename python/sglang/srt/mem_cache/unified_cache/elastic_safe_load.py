@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty
@@ -41,6 +42,95 @@ def lookup(linker, rid, transfers):
     except Exception:
         logger.exception("L3 lookup failed for rid=%s", rid)
         return []
+
+
+@dataclass
+class Probe:
+    req: object
+    key: object
+    device: int
+    hashes: list
+    transfers: list
+
+    def identity(self):
+        # The final storage hash chains all pages, including the device anchor.
+        return (len(self.key), self.device, len(self.hashes), self.hashes[-1])
+
+    def local(self, linker):
+        req = self.req
+        ttl = lookup_ttl()
+        if not eligible_for_lookup_cache(req):
+            invalidate(req)
+            ttl = 0
+        saved = getattr(req, "_elastic_l3_lookup", None)
+        if (
+            ttl
+            and saved
+            and saved[0] == self.identity()
+            and time.monotonic() < saved[1]
+        ):
+            return saved[2]
+        try:
+            pages = (
+                linker._lookup_local(req.rid, self.transfers)
+                if getattr(linker, "_elastic_shared_lookup", False)
+                else linker.lookup(req.rid, self.transfers)
+            )
+        except Exception:
+            logger.exception("L3 probe failed for rid=%s", req.rid)
+            return []
+        if ttl:
+            req._elastic_l3_lookup = (self.identity(), time.monotonic() + ttl, pages)
+        return pages
+
+
+def invalidate(req):
+    if getattr(req, "_elastic_l3_lookup", None) is not None:
+        req._elastic_l3_lookup = None
+
+
+def lookup_ttl():
+    if os.environ.get("PD_ROLE", "prefill") != "prefill":
+        return 0
+    return max(0, int(os.environ.get("ELASTIC_L3_LOOKUP_CACHE_TTL_MS", "0"))) / 1000
+
+
+def probe_pages(wrapper, probes):
+    """One owner broadcast or one packed sparse intersection, even on TTL hits."""
+    linker = wrapper.cache_linker
+    if getattr(linker, "_elastic_shared_lookup", False):
+        import torch
+
+        dist = torch.distributed
+
+        payload = [None]
+        if linker.offload_owner:
+            payload[0] = [
+                max(
+                    (p for p in probe.local(linker) if 0 < p <= len(probe.hashes)),
+                    default=0,
+                )
+                for probe in probes
+            ]
+        dist.broadcast_object_list(
+            payload, src=dist.get_global_rank(linker.tp_group, 0), group=linker.tp_group
+        )
+        return payload[0]
+
+    mask = []
+    for probe in probes:
+        hits = set(probe.local(linker))
+        mask.extend(int(i in hits) for i in range(1, len(probe.hashes) + 1))
+    common = _minimum(wrapper.cache, mask)
+    result = []
+    offset = 0
+    for probe in probes:
+        size = len(probe.hashes)
+        result.append(
+            next((i for i in range(size, 0, -1) if common[offset + i - 1]), 0)
+        )
+        offset += size
+    return result
 
 
 def _discard_completions(linker, rids):
@@ -186,10 +276,24 @@ class _SafeLoad:
     prefix_len: int
     old_kv: object
     transfers: list = field(default_factory=list)
+    pin: object = None
+
+    def pin_prefix(self, cache):
+        if self.hit.device_hit_len:
+            self.pin = (
+                self.req.last_node,
+                cache.inc_lock_ref(self.req.last_node).to_dec_params(),
+            )
+
+    def release(self, cache):
+        if self.pin is not None:
+            cache.dec_lock_ref(*self.pin)
+            self.pin = None
 
     @classmethod
     def create(cls, wrapper, req, hit):
         prefix_len = hit.device_hit_len + len(hit.tail_hashes) * wrapper.cache.page_size
+        invalidate(req)
         old_kv = copy.copy(req.kv)
         if old_kv is not None:
             old_kv.component_evicted_seqlens = req.kv.component_evicted_seqlens.copy()
@@ -243,10 +347,9 @@ def load_back(wrapper, req, hit):
 @dataclass
 class _AsyncPrefetchState:
     # Only the scheduler owns this slot. The worker only sees staged transfers.
-    load: _SafeLoad
+    loads: list
     previous_futures_keys: set
     started_ts: float
-    pin: object
     index: int = -1
     fault_store: object = None
     completed_ts: float = 0.0
@@ -284,19 +387,196 @@ def _abort_async(wrapper, load, failed):
         record_failure(linker, load.req.rid)
 
 
-def maybe_start_async_prefetch(tree_cache, waiting_queue, max_hbm_fraction=0.5):
-    """Stage one waiting request without changing the forward's consumer."""
+def _multi_enabled():
+    return (
+        os.environ.get("ELASTIC_ASYNC_L3_PREFETCH") == "1"
+        and int(os.environ.get("ELASTIC_ASYNC_L3_PREFETCH_MAX_SEQS", "1")) > 1
+    )
+
+
+def eligible_for_lookup_cache(req):
+    if (
+        _cancelled(req)
+        or getattr(req, "is_chunked", 0)
+        or getattr(req, "_elastic_l3_miss", False)
+        or getattr(req, "inflight_middle_chunks", 0)
+        or getattr(req, "_elastic_linker_preloaded", False)
+    ):
+        return False
+    return True
+
+
+def _stage_wave(tree_cache, waiting_queue, width, fraction, token_cap=0):
+    """Fixed-width votes. No remote collective inside a request's radix walk."""
+    wrapper = _wrapper(tree_cache)
+    cache, linker = wrapper.cache, wrapper.cache_linker
+    available = getattr(
+        getattr(cache, "token_to_kv_pool_allocator", None), "available_size", None
+    )
+    budget = (
+        int(available() * fraction)
+        if callable(available) and not linker.pending_loads
+        else 0
+    )
+    candidates = []
+    for req in waiting_queue:
+        if not eligible_for_lookup_cache(req):
+            invalidate(req)
+            continue
+        candidates.append(req)
+        if len(candidates) == width:
+            break
+    flags = [1] * len(candidates)
+    budget, *flags = _minimum(cache, [budget, *flags, *([0] * (width - len(flags)))])
+    if budget <= 0 or not any(flags):
+        return []
+
+    probes = {}
+    hits = {}
+    # Check request order, device anchors and mask sizes before any RPC.
+    # Paired MIN(x), MIN(-x) detect mismatches without a second round.
+    signatures = [0] * (width * 4)
+    wrapper._elastic_probes = probes
+    try:
+        for i, req in enumerate(candidates):
+            if not flags[i]:
+                continue
+            wrapper.hit_markers.pop(req.rid, None)
+            try:
+                req.init_next_round_input(tree_cache)
+            except Exception:
+                logger.exception("Speculative prefix match failed for %s", req.rid)
+                probes.pop(req.rid, None)
+                continue
+            hit = wrapper.hit_markers.pop(req.rid, None)
+            probe = probes.get(req.rid)
+            if hit:
+                hits[i] = hit
+            identity = None
+            if probe:
+                identity = probe.identity()
+            elif hit and hit.tail_hashes:
+                identity = (
+                    hit.device_hit_len,
+                    len(hit.tail_hashes),
+                    hit.tail_hashes[-1],
+                )
+            sig = zlib.crc32(repr((req.rid, identity)).encode()) & 0x7FFFFFFF
+            size = len(probe.hashes) if probe else 0
+            signatures[4 * i : 4 * i + 4] = [sig, -sig, size, -size]
+    finally:
+        wrapper._elastic_probes = None
+    agreed = _minimum(cache, signatures)
+    indices = [
+        i
+        for i in range(width)
+        if flags[i]
+        and agreed[4 * i]
+        and agreed[4 * i] == -agreed[4 * i + 1]
+        and agreed[4 * i + 2] == -agreed[4 * i + 3]
+    ]
+    pending = [i for i in indices if candidates[i].rid in probes]
+    if pending:
+        batch = [probes[candidates[i].rid] for i in pending]
+        for i, probe, pages in zip(pending, batch, probe_pages(wrapper, batch)):
+            if pages:
+                hits[i] = wrapper.probe_hit(probe, pages)
+
+    loads = {}
+    limited = token_cap > 0
+    for i in indices:
+        req = candidates[i]
+        hit = hits.get(i)
+        tokens = len(hit.tail_hashes) * cache.page_size if hit else 0
+        if limited:
+            device = (
+                hit.device_hit_len
+                if hit
+                else getattr(req.prefix_indices, "numel", lambda: 0)()
+            )
+            token_cap -= max(
+                0,
+                len(getattr(req, "full_untruncated_fill_ids", req.origin_input_ids))
+                - device
+                - tokens,
+            )
+            if token_cap < 0:
+                break
+        if tokens > budget:
+            break
+        if tokens:
+            budget -= tokens
+            loads[i] = _SafeLoad.create(wrapper, req, hit)
+
+    # Pin every prefix before any allocation can evict another candidate.
+    for i, load in list(loads.items()):
+        try:
+            load.pin_prefix(cache)
+        except Exception:
+            logger.exception("Cannot pin L3 prefix for %s", load.req.rid)
+            del loads[i]
+    queued = [0] * width
+    for i, load in loads.items():
+        queued[i] = int(bool(_queue(linker, load.req.rid, load.prepare(wrapper))))
+    accepted = _minimum(cache, queued)
+    staged = []
+    for i, load in loads.items():
+        if accepted[i]:
+            staged.append(load)
+        else:
+            _abort_async(wrapper, load, failed=True)
+            load.release(cache)
+    return staged
+
+
+def maybe_start_async_prefetch(tree_cache, waiting_queue, max_hbm_fraction=None):
+    """Stage one wave without changing the forward's consumer."""
     if (
         os.environ.get("ELASTIC_ASYNC_L3_PREFETCH") != "1"
         or os.environ.get("PD_ROLE", "prefill") != "prefill"
-        or not 0 < max_hbm_fraction <= 1
     ):
+        return False
+    if max_hbm_fraction is None:
+        max_hbm_fraction = float(
+            os.environ.get("ELASTIC_ASYNC_L3_PREFETCH_HBM_FRACTION", "0.5")
+        )
+    if not 0 < max_hbm_fraction <= 0.85:
         return False
     wrapper = _wrapper(tree_cache)
     linker = getattr(wrapper, "cache_linker", None)
     if not enabled(linker) or getattr(linker, "_async_prefetch", None) is not None:
         return False
 
+    width = max(1, int(os.environ.get("ELASTIC_ASYNC_L3_PREFETCH_MAX_SEQS", "1")))
+    cap = max(0, int(os.environ.get("ELASTIC_ASYNC_L3_PREFETCH_TOKEN_BUDGET", "0")))
+    if width > 1:
+        loads = _stage_wave(tree_cache, waiting_queue, width, max_hbm_fraction, cap)
+    else:
+        loads = _stage_one(
+            tree_cache, wrapper, linker, waiting_queue, max_hbm_fraction, cap
+        )
+    if not loads:
+        return False
+    state = linker._async_prefetch = _AsyncPrefetchState(
+        loads, set(linker.layer_done_counter.futures), time.monotonic()
+    )
+    if _inject_failure():
+        state.fault_store = FaultStore(linker.storage.store)
+        linker.storage.store = state.fault_store
+    try:
+        state.index = linker.start_layer_wise_loading()
+        # Timestamp only. No worker-side collective or cache mutation.
+        futures = linker.layer_done_counter.futures.get(state.index)
+        if futures and hasattr(futures[-1], "add_done_callback"):
+            futures[-1].add_done_callback(state.mark_completed)
+    except Exception:
+        # Other ranks may have started DMA. Keep the slot on every rank and
+        # vote at the same point next round, even for a partial producer.
+        logger.exception("Failed to start async L3 wave")
+    return True
+
+
+def _stage_one(tree_cache, wrapper, linker, waiting_queue, max_hbm_fraction, token_cap):
     cache = wrapper.cache
     allocator = getattr(cache, "token_to_kv_pool_allocator", None)
     available = getattr(allocator, "available_size", None)
@@ -319,45 +599,29 @@ def maybe_start_async_prefetch(tree_cache, waiting_queue, max_hbm_fraction=0.5):
         ],
     )
     if not eligible or budget <= 0:
-        return False
+        return []
 
     wrapper.hit_markers.pop(req.rid, None)
     req.init_next_round_input(tree_cache)
     hit = wrapper.hit_markers.pop(req.rid, None)
     tokens = len(hit.tail_hashes) * cache.page_size if hit else 0
-    if not agree(cache, 0 < tokens <= budget):
-        return False
+    fits = not token_cap or (
+        hit
+        and len(getattr(req, "full_untruncated_fill_ids", req.origin_input_ids))
+        - hit.device_hit_len
+        - tokens
+        <= token_cap
+    )
+    if not agree(cache, bool(fits and 0 < tokens <= budget)):
+        return []
 
     load = _SafeLoad.create(wrapper, req, hit)
-    # Result processing for N can change the radix tree before we insert N+1.
-    pin = (
-        cache.inc_lock_ref(req.last_node).to_dec_params()
-        if hit.device_hit_len
-        else None
-    )
+    load.pin_prefix(cache)
     if not agree(cache, _queue(linker, req.rid, load.prepare(wrapper))):
         _abort_async(wrapper, load, failed=True)
-        if pin is not None:
-            cache.dec_lock_ref(req.last_node, pin)
-        return False
-
-    state = linker._async_prefetch = _AsyncPrefetchState(
-        load, set(linker.layer_done_counter.futures), time.monotonic(), pin
-    )
-    if _inject_failure():
-        state.fault_store = FaultStore(linker.storage.store)
-        linker.storage.store = state.fault_store
-    try:
-        state.index = linker.start_layer_wise_loading()
-        # Timestamp only. No worker-side collective or cache mutation.
-        futures = linker.layer_done_counter.futures.get(state.index)
-        if futures and hasattr(futures[-1], "add_done_callback"):
-            futures[-1].add_done_callback(state.mark_completed)
-    except Exception:
-        # Other ranks may have started DMA. Keep the slot on every rank and
-        # vote at the same point next round, even for a partial producer.
-        logger.exception("Failed to start async L3 load for rid=%s", req.rid)
-    return True
+        load.release(cache)
+        return []
+    return [load]
 
 
 def drain_async_prefetch(tree_cache, waiting_queue=None, force_abort=False):
@@ -368,8 +632,7 @@ def drain_async_prefetch(tree_cache, waiting_queue=None, force_abort=False):
     if state is None:
         return False
 
-    load = state.load
-    req = load.req
+    loads = state.loads
     counter = linker.layer_done_counter
     draining = time.monotonic()
     success = False
@@ -378,19 +641,23 @@ def drain_async_prefetch(tree_cache, waiting_queue=None, force_abort=False):
             wait_for_layers(counter, state.index)
             success = True
     except Exception:
-        logger.exception("Async L3 read failed for rid=%s", req.rid)
+        logger.exception("Async L3 wave failed")
     finally:
         # A failed/expired future does not imply the worker stopped writing.
         linker.load_queue.join()
         if state.fault_store is not None:
             linker.storage.store = state.fault_store.store
 
-    valid = (
-        not force_abort
-        and not _cancelled(req)
-        and (waiting_queue is None or any(item is req for item in waiting_queue))
-    )
-    success, valid = _minimum(wrapper.cache, [int(success), int(valid)])
+    waiting = None if waiting_queue is None else {id(req) for req in waiting_queue}
+    valid = [
+        int(
+            not force_abort
+            and not _cancelled(load.req)
+            and (waiting is None or id(load.req) in waiting)
+        )
+        for load in loads
+    ]
+    success, *valid = _minimum(wrapper.cache, [int(success), *valid])
     stats = linker.stats
     for key in (
         "prefetches",
@@ -405,34 +672,37 @@ def drain_async_prefetch(tree_cache, waiting_queue=None, force_abort=False):
         overlap_end - state.started_ts
     ) * 1000
     try:
-        if success and valid:
+        if success and any(valid):
             finish_broadcast(linker, state.index)
             linker.num_completed_loads()
-            _discard_completions(linker, {req.rid})
-            load.publish(wrapper)
-            stats["elastic_async_prefetches"] += 1
-            return True
-
-        for index in set(counter.futures) - state.previous_futures_keys:
-            counter.futures.pop(index, None)
-            linker.broadcast_loads.pop(index, None)
-        _discard_completions(linker, {req.rid})
-        _abort_async(wrapper, load, failed=not success)
-        return False
+            stats["elastic_async_prefetch_batches"] = (
+                stats.get("elastic_async_prefetch_batches", 0) + 1
+            )
+        else:
+            for index in set(counter.futures) - state.previous_futures_keys:
+                counter.futures.pop(index, None)
+                linker.broadcast_loads.pop(index, None)
+        _discard_completions(linker, {load.req.rid for load in loads})
+        for load, keep in zip(loads, valid):
+            if success and keep:
+                load.publish(wrapper)
+                stats["elastic_async_prefetches"] += 1
+            else:
+                _abort_async(wrapper, load, failed=not success)
+        return bool(success and any(valid))
     finally:
-        if state.pin is not None:
-            wrapper.cache.dec_lock_ref(req.last_node, state.pin)
+        for load in loads:
+            load.release(wrapper.cache)
         linker._async_prefetch = None
         stats["elastic_async_prefetch_wait_ms"] += (time.monotonic() - draining) * 1000
 
 
 def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6):
-    """Vote once on admission, once on staged reads and once on DMA success."""
+    """Coalesce synchronous reads left over after speculative publication."""
     if (
         os.environ.get("ELASTIC_SAFE_L3_LOAD_BATCH") != "1"
         or os.environ.get("PD_ROLE", "prefill") != "prefill"
-        or not waiting_queue
-        or len(waiting_queue) <= 1
+        or (not _multi_enabled() and len(waiting_queue) <= 1)
     ):
         return 0
     wrapper = _wrapper(tree_cache)
@@ -442,10 +712,46 @@ def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6
     cache = wrapper.cache
     allocator = getattr(cache, "token_to_kv_pool_allocator", None)
     available = getattr(allocator, "available_size", None)
-    if not callable(available) or not 0 < max_hbm_fraction <= 1:
+    if (
+        not _multi_enabled() and not callable(available)
+    ) or not 0 < max_hbm_fraction <= 1:
         return 0
     if max_seqs is None:
         max_seqs = max(1, int(os.environ.get("ELASTIC_SAFE_L3_LOAD_MAX_SEQS", "8")))
+    if _multi_enabled():
+        staged = _stage_wave(tree_cache, waiting_queue, max_seqs, max_hbm_fraction)
+    else:
+        staged = _stage_blocking(
+            tree_cache,
+            wrapper,
+            waiting_queue,
+            max_seqs,
+            max_hbm_fraction,
+        )
+    try:
+        if not staged:
+            return 0
+        if not _finish_load(cache, linker, [load.req.rid for load in staged]):
+            for load in staged:
+                load.abort(wrapper)
+                record_failure(linker, load.req.rid)
+            return 0
+        for load in staged:
+            load.publish(wrapper)
+    finally:
+        for load in staged:
+            load.release(cache)
+    stats = linker.stats
+    stats["elastic_batch_preloads"] = stats.get("elastic_batch_preloads", 0) + 1
+    stats["elastic_batch_preload_reqs"] = stats.get(
+        "elastic_batch_preload_reqs", 0
+    ) + len(staged)
+    return len(staged)
+
+
+def _stage_blocking(tree_cache, wrapper, waiting_queue, max_seqs, max_hbm_fraction):
+    cache, linker = wrapper.cache, wrapper.cache_linker
+    available = cache.token_to_kv_pool_allocator.available_size
     candidates = waiting_queue[:max_seqs]
     # Lookup itself can be collective. Agree on the order before entering it.
     eligible = [
@@ -460,7 +766,7 @@ def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6
         cache, [int(available() * max_hbm_fraction), *eligible]
     )
     if not any(eligible) or budget <= 0:
-        return 0
+        return []
 
     # Prefix lengths already agree by broadcast or sparse intersection.
     # Finish those collective lookups before any local allocation can fail
@@ -481,7 +787,7 @@ def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6
         budget -= tokens
 
     if not hits:
-        return 0
+        return []
 
     loads = {}
     queued = [0] * len(candidates)
@@ -503,18 +809,4 @@ def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6
             load.abort(wrapper)
             record_failure(linker, load.req.rid)
 
-    if not staged:
-        return 0
-    if not _finish_load(cache, linker, [load.req.rid for load in staged]):
-        for load in staged:
-            load.abort(wrapper)
-            record_failure(linker, load.req.rid)
-        return 0
-    for load in staged:
-        load.publish(wrapper)
-    stats = linker.stats
-    stats["elastic_batch_preloads"] = stats.get("elastic_batch_preloads", 0) + 1
-    stats["elastic_batch_preload_reqs"] = stats.get(
-        "elastic_batch_preload_reqs", 0
-    ) + len(staged)
-    return len(staged)
+    return staged

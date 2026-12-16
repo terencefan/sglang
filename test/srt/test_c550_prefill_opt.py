@@ -51,6 +51,9 @@ def test_paged_fp4(load, heads, rows, bf16_dot, monkeypatch):
         * torch.where(codes < 8, 1.0, -1.0)
         * scale.repeat_interleave(32, 1)
     ).bfloat16()
+    gathered, keys = op.gather_fp4(buf, mapping, torch.tensor([2]), 43, ratio, page)
+    torch.testing.assert_close(gathered, slots.long())
+    torch.testing.assert_close(keys, k, atol=0, rtol=0)
     ref = ((q @ k.T).relu() * w[:, :, None]).sum(1).float()
     ref.masked_fill_(torch.arange(43)[None, :] >= lens[:, None], -torch.inf)
     torch.testing.assert_close(out, ref, atol=0, rtol=0)
@@ -211,3 +214,137 @@ def test_cp_request_and_write(load, monkeypatch, ratio):
     ns["write_prefill"](inp, request, chunk, ns["prefill_topk"](chunk.scores, 3))
     assert torch.equal(raw, chunk.lens[:, None] - torch.tensor([3, 2, 1]))
     assert torch.equal(pages, raw + length)
+
+
+@pytest.mark.parametrize("extends", [[1315], [614, 616, 609, 619], [1, 2, 3, 4, 8182]])
+def test_cp_visible_lengths(load, extends):
+    op = load(OP)
+    lengths = [256 * (i + 1) + n for i, n in enumerate(extends)]
+    for rank in range(8):
+        offset = 0
+        counts, expected = [], []
+        for n, length in zip(extends, lengths):
+            positions = list(range(length - n + (rank - offset) % 8, length, 8))
+            counts.append(len(positions))
+            expected.append(positions[-1] + 1 if positions else 0)
+            offset += n
+        assert op.cp_visible_lengths(lengths, extends, counts, rank, 8) == expected
+        assert op.cp_visible_lengths(lengths, extends, [], rank, 8) is None
+        assert (
+            op.cp_visible_lengths(lengths, extends, [8192] * len(extends), rank, 8)
+            is None
+        )
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_no_sync_ragged_index(load, monkeypatch, ratio):
+    import __future__
+    import ast
+    import os
+    from test_c550_decode_deep_opt import INDEX, ROOT
+
+    path = ROOT / INDEX / "scoring.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [
+        n
+        for n in tree.body
+        if getattr(n, "name", None)
+        in {"prefill_requests", "_score_chunks", "write_prefill"}
+    ]
+    ns = dict(
+        torch=torch,
+        os=os,
+        _is_maca=True,
+        RequestScores=lambda **kw: NS(direct_ratio=0, **kw),
+        ChunkScores=NS,
+        _TORCH_SCORE_BUDGET_BYTES=1024 * 1024,
+    )
+    exec(
+        compile(tree, str(path), "exec", flags=__future__.annotations.compiler_flag), ns
+    )
+    monkeypatch.setenv("ELASTIC_PREFILL_INDEXER_FUSED", "1")
+    monkeypatch.delenv("SGLANG_C550_PREFILL_INDEXER_QTILE", raising=False)
+    q = torch.arange(5.0).reshape(5, 1, 1)
+    pos = torch.tensor([9, 17, 8, 16, 15])
+    table = torch.arange(4 * 24).reshape(4, 24).int()
+    raw = torch.empty((5, 3), dtype=torch.int32)
+    pages = torch.empty_like(raw)
+    inputs = NS(
+        indexer=NS(
+            queries=lambda *_: q,
+            head_weights=lambda _: q[:, :, 0],
+            index_topk=3,
+            scores=lambda q, k, w: q[:, :, 0] + k[None, :],
+        ),
+        req_rows=None,
+        positions=pos,
+        compress_ratio=ratio,
+        q_lora=None,
+        freqs_cis=torch.empty(24),
+        x=None,
+        layer_id=2,
+        req_pool_indices=torch.tensor([3, 1, 0, 2]),
+        rows_per_request=[2, 0, 2, 1],
+        rows_per_request_device=torch.tensor([2, 0, 2, 1]),
+        cp_visible_lens_cpu=[18, 0, 17, 16],
+        reset_outputs=lambda: (raw.fill_(-1), pages.fill_(-1)),
+        out_page_indices=pages,
+        out_raw_indices=raw,
+    )
+    pool = NS(get_low_ratio_index_k_dequant=lambda layer, slots: slots.float())
+
+    def run():
+        scores = []
+        for request, chunks in ns["prefill_requests"](
+            inputs=inputs, token_to_kv_pool=pool, req_to_token=table
+        ):
+            for chunk in chunks:
+                scores.append(chunk.scores)
+                ns["write_prefill"](
+                    inputs, request, chunk, chunk.scores.topk(3).indices
+                )
+        return raw.clone(), pages.clone(), *scores
+
+    monkeypatch.setenv("SGLANG_C550_PREFILL_INDEXER_NO_SYNC", "0")
+    baseline = run()
+    monkeypatch.setenv("SGLANG_C550_PREFILL_INDEXER_NO_SYNC", "1")
+
+    def forbidden(*args, **kw):
+        raise AssertionError("host readback")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "unique_consecutive", forbidden)
+        for name in ("tolist", "nonzero", "item"):
+            patch.setattr(torch.Tensor, name, forbidden)
+        actual = run()
+    torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
+
+
+def test_prefill_hc_strided_and_combine(load):
+    import ast
+    import triton
+    import triton.language as tl
+    from test_c550_decode_deep_opt import ROOT
+
+    op = load("kernels/ops/layernorm/mhc_post_combine.py")
+    path = ROOT / "kernels/ops/layernorm/hc_combine_norm.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [
+        n
+        for n in tree.body
+        if getattr(n, "name", None) in {"_hc_combine_norm_prefill", "hc_combine_norm"}
+    ]
+    ns = dict(torch=torch, triton=triton, tl=tl)
+    exec(compile(tree, str(path), "exec"), ns)
+    # Exact integer sums isolate the BF16 interpreter's truncating intermediate cast.
+    x = torch.randint(-2, 3, (97, 4, 5120)).bfloat16()
+    pre = torch.randint(-1, 2, (97, 8)).float()[:, :4]
+    weight = torch.randn(5120).bfloat16()
+    first = op.hc_norm_prefill(x[:, 0, :], weight, 1e-6)
+    combined = ns["hc_combine_norm"](x.flatten(1), pre, weight, 1e-6)
+    for out, ref in [
+        (first, x[:, 0, :].float()),
+        (combined, (x.float() * pre[:, :, None]).sum(1)),
+    ]:
+        expected = torch.nn.functional.rms_norm(ref, (5120,), weight.float(), eps=1e-6)
+        torch.testing.assert_close(out.float(), expected, rtol=0.008, atol=1e-5)

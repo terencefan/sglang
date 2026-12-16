@@ -65,10 +65,10 @@ def mhc_post_combine(x, residual, post, comb, pre):
 
 
 @triton.jit
-def _hc_norm_prefill(X, W, Y, EPS: tl.constexpr):
+def _hc_norm_prefill(X, W, Y, SX: tl.constexpr, EPS: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     h = tl.arange(0, 8192)
-    value = tl.load(X + row * 5120 + h, h < 5120, 0).to(tl.float32)
+    value = tl.load(X + row * SX + h, h < 5120, 0).to(tl.float32)
     inv_rms = tl.rsqrt(tl.sum(value * value, 0) / 5120 + EPS)
     weight = tl.load(W + h, h < 5120, 0).to(tl.float32)
     tl.store(Y + row * 5120 + h, value * inv_rms * weight, h < 5120)
@@ -76,10 +76,12 @@ def _hc_norm_prefill(X, W, Y, EPS: tl.constexpr):
 
 def hc_norm_prefill(combined, weight, eps):
     """Keep the original fused prefill norm's arithmetic on collapsed input."""
-    assert 4096 <= combined.shape[0] <= 65536 and combined.shape[1] == 5120
+    assert 1 <= combined.shape[0] <= 65536 and combined.shape[1] == 5120
     assert weight.shape == (5120,)
     assert combined.dtype == weight.dtype == torch.bfloat16
-    assert combined.is_contiguous() and weight.is_contiguous()
+    assert combined.stride(1) == 1 and weight.is_contiguous()
     output = torch.empty_like(combined)
-    _hc_norm_prefill[(combined.shape[0],)](combined, weight, output, eps, num_warps=4)
+    _hc_norm_prefill[(combined.shape[0],)](
+        combined, weight, output, combined.stride(0), eps, num_warps=4
+    )
     return output

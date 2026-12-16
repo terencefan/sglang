@@ -57,12 +57,12 @@ def hc_combine_norm(
 ) -> torch.Tensor:
     """Fuse four-stream combine and RMSNorm for BF16 batches of width 5120."""
     m = x.shape[0]
-    assert (0 < m <= 96 or 4096 <= m <= 65536) and x.shape == (m, 20480)
+    assert 0 < m <= 65536 and x.shape == (m, 20480)
     assert pre.shape == (m, 4) and pre.stride(1) == 1
     assert weight.shape == (5120,) and weight.is_contiguous()
     assert x.dtype == weight.dtype == torch.bfloat16 and x.stride(1) == 1
     y = torch.empty((m, 5120), dtype=x.dtype, device=x.device)
-    if m >= 4096:
+    if m > 96:
         _hc_combine_norm_prefill[(m,)](
             x, pre, weight, y, x.stride(0), pre.stride(0), eps, num_warps=4
         )

@@ -287,3 +287,267 @@ def test_scheduler_control_messages(rt, target):
     assert scheduler._async_l3_rid is None
     assert req._elastic_linker_preloaded == (target == "other")
     assert rt.calls.count("join") == 1
+
+
+@pytest.fixture
+def wave(rt, monkeypatch):
+    monkeypatch.setenv("ELASTIC_ASYNC_L3_PREFETCH_MAX_SEQS", "4")
+    return rt
+
+
+def test_multi_cancel_and_coalesced_tail(wave):
+    rt = wave
+    waiting = [rt.request(i) for i in range(6)]
+    assert rt.safe.maybe_start_async_prefetch(rt.cache, waiting)
+    assert len(rt.backend._async_prefetch.loads) == 4
+    assert len(rt.votes) == 3
+    waiting[1].cancelled = True
+    del waiting[2]
+    assert rt.safe.drain_async_prefetch(rt.cache, waiting)
+    assert rt.votes[-1] == [1, 1, 0, 0, 1]
+    assert rt.calls.index("join") < rt.calls.index("abort")
+    assert rt.calls.count("consume") == rt.calls.count("start") == 1
+    assert rt.backend.stats["elastic_async_prefetch_batches"] == 1
+    assert rt.backend.stats["elastic_async_prefetches"] == 2
+    assert rt.backend.stats["elastic_async_prefetch_aborts"] == 2
+    assert rt.safe.preload_batch(rt.cache, waiting) == 2
+    assert rt.calls.count("start") == 2
+    assert [x[1] for x in rt.calls if isinstance(x, tuple)] == list("012345")
+
+
+@pytest.mark.parametrize(
+    "fraction,cap,count",
+    [
+        ("0.85", "2", 2),
+        ("0.5", "0", 2),
+        ("0.19", "0", 0),
+        ("0.86", "0", 0),
+        ("0", "0", 0),
+        ("0.85", "0", 4),
+    ],
+)
+def test_wave_limits(wave, monkeypatch, fraction, cap, count):
+    rt = wave
+    monkeypatch.setenv("ELASTIC_ASYNC_L3_PREFETCH_HBM_FRACTION", fraction)
+    monkeypatch.setenv("ELASTIC_ASYNC_L3_PREFETCH_TOKEN_BUDGET", cap)
+    rt.cache.token_to_kv_pool_allocator.available_size = lambda: 10
+    waiting = [rt.request(i) for i in range(6)]
+    assert rt.safe.maybe_start_async_prefetch(rt.cache, waiting) == bool(count)
+    assert rt.safe.drain_async_prefetch(rt.cache, waiting) == bool(count)
+    assert rt.calls.count("insert") == count
+
+
+def test_wave_veto_and_empty_rank(wave):
+    rt = wave
+    assert not rt.safe.maybe_start_async_prefetch(rt.cache, [])
+    assert not rt.safe.preload_batch(rt.cache, [])
+    assert rt.votes == [[500] + [0] * 4, [600] + [0] * 8]
+    rt.votes.clear()
+
+    def vote(flags, op):
+        rt.votes.append(flags.tolist())
+        if len(rt.votes) == 1:
+            flags._data[1] = 0  # absent on a peer
+        if len(rt.votes) == 2:
+            flags._data[4] = 0  # mismatched device anchor
+        if len(rt.votes) == 3:
+            flags._data[2] = 0  # peer allocation failure
+
+    rt.cache._all_reduce_attn_groups = vote
+    waiting = [rt.request(i) for i in range(4)]
+    assert rt.safe.maybe_start_async_prefetch(rt.cache, waiting)
+    assert rt.safe.drain_async_prefetch(rt.cache, waiting)
+    assert rt.calls.count("abort") == rt.calls.count("insert") == 1
+    assert waiting[3]._elastic_linker_preloaded
+    assert not waiting[2]._elastic_l3_miss
+
+
+def test_wave_worker_failure_then_blocking_retry(wave):
+    rt = wave
+    original = rt.backend.start_layer_wise_loading
+    threaded_read(rt, fail=True)
+    waiting = [rt.request(i) for i in range(4)]
+    assert rt.safe.maybe_start_async_prefetch(rt.cache, waiting)
+    assert not rt.safe.drain_async_prefetch(rt.cache, waiting)
+    assert rt.calls.index("worker done") < rt.calls.index("abort")
+    assert rt.calls.count("abort") == 4 and not rt.pages
+    assert all(not req._elastic_l3_miss for req in waiting)
+    rt.backend.start_layer_wise_loading = original
+    assert rt.safe.preload_batch(rt.cache, waiting) == 4
+
+
+def test_owner_broadcast_ttl_and_invalidation(wave, monkeypatch):
+    import torch
+
+    rt = wave
+    monkeypatch.setenv("ELASTIC_L3_LOOKUP_CACHE_TTL_MS", "2000")
+    now = [10.0]
+    monkeypatch.setattr(rt.safe.time, "monotonic", lambda: now[0])
+    broadcasts, calls = [], []
+    dist = torch.distributed
+    monkeypatch.setattr(dist, "get_global_rank", lambda group, i: 8, raising=False)
+    monkeypatch.setattr(
+        dist,
+        "broadcast_object_list",
+        lambda payload, **kw: broadcasts.append(payload[0]),
+        raising=False,
+    )
+    linker = rt.backend
+    linker.tp_group = object()
+    linker._elastic_shared_lookup = linker.offload_owner = True
+    linker._lookup_local = lambda rid, transfers: calls.append(rid) or [1, 3, 5]
+    probes = [
+        rt.safe.Probe(rt.request(i), "key", 0, ["a", "b", "c"], []) for i in range(4)
+    ]
+    for _ in range(2):
+        assert rt.safe.probe_pages(rt.wrapper, probes) == [3] * 4
+    assert len(calls) == 4 and len(broadcasts) == 2
+    probes[0].hashes[-1] = "other"
+    probes[1].key = "longer"
+    probes[2].req.is_chunked = 1
+    probes[3].req.cancelled = True
+    rt.safe.probe_pages(rt.wrapper, probes)
+    assert len(calls) == 8
+    assert probes[2].req._elastic_l3_lookup is probes[3].req._elastic_l3_lookup is None
+    now[0] += 2.1
+    rt.safe.probe_pages(rt.wrapper, probes[:1])
+    assert len(calls) == 9
+    req = probes[0].req
+    assert rt.safe.maybe_start_async_prefetch(rt.cache, [req])
+    assert rt.safe.drain_async_prefetch(rt.cache, [req])
+    assert req._elastic_l3_lookup is None
+
+
+def test_deferred_sparse_lookup_wave(wave, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    rt = wave
+    # Exercise the real wrapper.match deferral; the fixture normally supplies
+    # markers directly. LOOKUP transfer metadata owns no reserved pages.
+    module = rt.wrapper.match.__globals__
+    monkeypatch.setattr(
+        module["LinkerTransferPhase"], "LOOKUP", "lookup", raising=False
+    )
+    rt.cache.tree_core.is_eagle = False
+    rt.wrapper._tail_hashes = lambda *args: ["a", "b", "c"]
+    component = rt.wrapper._components[0]
+    reserve = component.build_external_linker_transfer
+    component.build_external_linker_transfer = lambda phase, node, keys: (
+        NS(name="kv", keys=keys) if phase == "lookup" else reserve(phase, node, keys)
+    )
+    rt.backend.lookup = lambda rid, transfers: [2, 3] if rid != "1" else []
+    result = NS(device_indices=NS(numel=lambda: 0))
+    key = NS(maybe_to_bigram_view=lambda eagle: ("key", False))
+    waiting = [rt.request(i) for i in range(4)]
+    for req in waiting:
+        req.init_next_round_input = lambda tree, r=req: rt.wrapper.match(key, r, result)
+
+    def vote(flags, op):
+        rt.votes.append(flags.tolist())
+        if len(rt.votes) == 3:
+            flags._data[2::3] = [0] * 4  # peer cannot restore page 3
+
+    rt.cache._all_reduce_attn_groups = vote
+    assert rt.safe.maybe_start_async_prefetch(rt.cache, waiting)
+    assert rt.safe.drain_async_prefetch(rt.cache, waiting)
+    assert len(rt.votes) == 5
+    assert rt.calls.count("insert") == 3
+    assert rt.calls.count("start") == 1
+    assert rt.wrapper._elastic_probes is None
+
+
+def test_load_only_scan_uses_recent_rate(monkeypatch):
+    import __future__
+    import ast
+    import os
+    from types import SimpleNamespace as NS
+
+    from test_c550_prod_patches import PYTHON_ROOT
+
+    path = PYTHON_ROOT / "sglang/srt/managers/schedule_policy.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef)
+        and n.name
+        in {"calc_priority", "_match_for_load_snapshot", "waiting_queue_prefix_matched"}
+    ]
+    calls = []
+    scope = dict(
+        os=os,
+        CacheAwarePolicy=type("Aware", (), {}),
+        CacheAgnosticPolicy=NS(FCFS="fcfs"),
+        get_disagg=lambda: NS(disaggregation_mode="prefill"),
+        match_prefix_for_req=lambda cache, req, include_req: calls.append(req),
+    )
+    exec(
+        compile(tree, str(path), "exec", flags=__future__.annotations.compiler_flag),
+        scope,
+    )
+    policy = NS(
+        policy="fcfs",
+        enable_priority_scheduling=False,
+        tree_cache=NS(linker=object(), supports_fast_match_prefix=lambda: True),
+        _determine_active_policy=lambda waiting: "fcfs",
+    )
+    policy._match_for_load_snapshot = lambda: scope["_match_for_load_snapshot"](policy)
+    monkeypatch.setenv("PD_ROLE", "prefill")
+    for flag in ["0", "1"]:
+        monkeypatch.setenv("ELASTIC_L3_SKIP_LOAD_INQUIRY_LOOKUP", flag)
+        scope["calc_priority"](policy, [1, 2])
+        assert scope["waiting_queue_prefix_matched"](policy, [1, 2]) == (flag == "0")
+    assert calls == [1, 2]
+
+
+def test_nonowner_receives_boundary_without_rpc(wave, monkeypatch):
+    import torch
+
+    rt = wave
+    monkeypatch.setenv("ELASTIC_L3_LOOKUP_CACHE_TTL_MS", "2000")
+    linker = rt.backend
+    linker._elastic_shared_lookup = True
+    linker.offload_owner = False
+    linker.tp_group = object()
+    linker._lookup_local = lambda *args: pytest.fail("non-owner made an RPC")
+    probe = rt.safe.Probe(rt.request(0), "key", 0, ["a", "b"], [])
+    monkeypatch.setattr(
+        torch.distributed, "get_global_rank", lambda group, i: 16, raising=False
+    )
+
+    def receive(payload, src, group):
+        assert src == 16 and group is linker.tp_group
+        payload[0] = [2]
+
+    monkeypatch.setattr(
+        torch.distributed, "broadcast_object_list", receive, raising=False
+    )
+    assert rt.safe.probe_pages(rt.wrapper, [probe]) == [2]
+
+
+def test_wave_pins_survive_peer_cancel(wave):
+    rt = wave
+    waiting = [rt.request(i) for i in range(4)]
+    for req in waiting:
+        match = req.init_next_round_input
+
+        def with_prefix(cache, r=req, original=match):
+            original(cache)
+            hit = rt.wrapper.hit_markers[r.rid]
+            rt.wrapper.hit_markers[r.rid] = type(hit)("key", ["a", "b"], 1)
+
+        req.init_next_round_input = with_prefix
+
+    def vote(flags, op):
+        rt.votes.append(flags.tolist())
+        if len(rt.votes) == 4:
+            flags._data[2] = 0
+
+    rt.cache._all_reduce_attn_groups = vote
+    assert rt.safe.maybe_start_async_prefetch(rt.cache, waiting)
+    assert "release" not in rt.calls
+    assert rt.safe.drain_async_prefetch(rt.cache, waiting)
+    assert rt.calls.count("release") == 4
+    assert rt.calls.index("join") < rt.calls.index("abort") < rt.calls.index("release")
+    assert not waiting[1]._elastic_linker_preloaded and not waiting[1]._elastic_l3_miss
+    assert rt.calls.count("insert") == 3

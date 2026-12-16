@@ -3461,6 +3461,23 @@ class DeepseekV4AttnBackend(
     ) -> PrefillInputs:
         core = self.forward_metadata.core_metadata
         tail = self.forward_metadata.late_layer_tail
+        visible = None
+        seq_lens_cpu = _as_int_list(forward_batch.seq_lens_cpu)
+        if (
+            rows_per_request is not None
+            and os.getenv("SGLANG_C550_PREFILL_INDEXER_NO_SYNC") == "1"
+            and os.getenv("ELASTIC_PREFILL_INDEXER_FUSED") == "1"
+            and _is_maca
+        ):
+            from sglang.srt.c550.prefill import cp_visible_lengths
+
+            visible = cp_visible_lengths(
+                seq_lens_cpu,
+                _as_int_list(forward_batch.extend_seq_lens_cpu),
+                rows_per_request,
+                get_parallel().attn_cp_rank,
+                get_parallel().attn_cp_size,
+            )
         if rows_per_request is not None:
             rows_per_request_device = async_h2d(
                 rows_per_request, dtype=torch.int32, device=x.device
@@ -3482,7 +3499,8 @@ class DeepseekV4AttnBackend(
             req_rows=req,
             req_pool_indices=forward_batch.req_pool_indices,
             kv_page_table=core.page_table,
-            seq_lens_cpu=_as_int_list(forward_batch.seq_lens_cpu),
+            seq_lens_cpu=seq_lens_cpu,
+            cp_visible_lens_cpu=visible,
             rows_per_request=rows_per_request,
             rows_per_request_device=rows_per_request_device,
             out_raw_indices=core.sparse_raw_indices(layer.compress_ratio),

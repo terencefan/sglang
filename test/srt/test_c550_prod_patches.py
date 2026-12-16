@@ -745,6 +745,7 @@ def test_all_c550_intra_repo_imports_resolve():
         "sglang/kernels/ops/attention/dsv4/maca_fp8_sparse_decode.py",
         "sglang/kernels/ops/gemm/c550_dense.py",
         "sglang/kernels/ops/layernorm/hc_combine_norm.py",
+        "sglang/kernels/ops/layernorm/mhc_post_combine.py",
         "sglang/kernels/ops/layernorm/mhc.py",
         "sglang/srt/models/deepseek_v4.py",
         "sglang/srt/models/deepseek_v4_dspark.py",

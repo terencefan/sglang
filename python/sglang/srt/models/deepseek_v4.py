@@ -3248,6 +3248,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         normalized: Optional[torch.Tensor] = None,
         precomputed: Optional[tuple] = None,
         combined: Optional[torch.Tensor] = None,
+        prefill: bool = False,
     ) -> torch.Tensor:
         from sglang.kernels.ops.layernorm.mhc import hc_combine
 
@@ -3267,6 +3268,40 @@ class DeepseekV4DecoderLayer(nn.Module):
                 # the optional fused-quantization list stays empty for this case.
                 assert not quantize or 4096 <= x.shape[0] <= 65536
                 return normalized
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            maca_prefill = (
+                prefill
+                and "metax" in torch.__version__
+                and os.getenv("SGLANG_C550_PREFILL_HC_NORM") == "1"
+                and 0 < x.shape[0] <= 8192
+            )
+            maca_norm = (
+                (
+                    maca_prefill
+                    or (
+                        "metax" in torch.__version__
+                        and os.environ.get("SGLANG_C550_HC_NORM") == "1"
+                        and 0 < x.shape[0] <= 32
+                    )
+                )
+                and x.is_cuda
+                and x.shape[1:] == (4, 5120)
+                and x.dtype == norm.weight.dtype == torch.bfloat16
+                and norm.weight.is_contiguous()
+                and not quantize
+                and not norm.fused_quant
+                and not norm.return_quant_tuple
+                and not norm.cast_x_before_out_mul
+                and norm.variance_size_override is None
+                and not is_batch_invariant_mode_enabled()
+            )
+            if maca_prefill and maca_norm and (combined is not None or apply_pre is None):
+                source = combined if combined is not None else x[:, 0, :]
+                if source.stride(1) == 1 and source.dtype == x.dtype:
+                    from sglang.kernels.ops.layernorm.mhc_post_combine import hc_norm_prefill
+
+                    return hc_norm_prefill(source, norm.weight, norm.variance_epsilon)
             if combined is not None:
                 if (
                     4096 <= combined.shape[0] <= 65536
@@ -3282,25 +3317,11 @@ class DeepseekV4DecoderLayer(nn.Module):
                 return norm(combined)
             if apply_pre is None:
                 return norm(x[:, 0, :].contiguous())
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
             if (
-                "metax" in torch.__version__
-                and os.environ.get("SGLANG_C550_HC_NORM") == "1"
-                and x.is_cuda
-                and 0 < x.shape[0] <= 32
-                and x.shape[1:] == (4, 5120)
+                maca_norm
                 and x_flat.stride(1) == 1
-                and x.dtype == norm.weight.dtype == torch.bfloat16
                 and apply_pre.shape == (x.shape[0], 4)
                 and apply_pre.stride(1) == 1
-                and norm.weight.is_contiguous()
-                and not quantize
-                and not norm.fused_quant
-                and not norm.return_quant_tuple
-                and not norm.cast_x_before_out_mul
-                and norm.variance_size_override is None
-                and not is_batch_invariant_mode_enabled()
             ):
                 from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
 
@@ -3703,6 +3724,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         x = self._hc_combine(
             hidden_states,
+            prefill=forward_batch.forward_mode.is_extend_without_speculative(),
             apply_pre=prev_pre,
             norm=self.input_layernorm,
             stats_stream=stats_stream,
@@ -3824,6 +3846,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         x = self._hc_combine(
             hidden_states,
+            prefill=forward_batch.forward_mode.is_extend_without_speculative(),
             apply_pre=attn_pre,
             norm=self.post_attention_layernorm,
             stats_stream=stats_stream,

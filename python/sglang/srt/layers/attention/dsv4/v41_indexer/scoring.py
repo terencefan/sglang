@@ -478,6 +478,52 @@ def prefill_requests(
 
             yield request, packed_chunks()
             return
+    if (
+        _is_maca
+        and req is None
+        and os.getenv("SGLANG_C550_PREFILL_INDEXER_NO_SYNC") == "1"
+        and os.getenv("ELASTIC_PREFILL_INDEXER_FUSED") == "1"
+        and inputs.cp_visible_lens_cpu is not None
+        and inputs.rows_per_request is not None
+        and len(inputs.cp_visible_lens_cpu) == len(inputs.rows_per_request)
+        == inputs.req_pool_indices.numel()
+        and sum(inputs.rows_per_request) == q.shape[0]
+        and all(0 <= n <= req_to_token.size(1) for n in inputs.cp_visible_lens_cpu)
+    ):
+        # Local CP rows retain request order. Keep pool IDs on device (a
+        # one-element vector, never a scalar index) and slice Q/W as views.
+        packed = q.is_cuda and ratio in (1, 2) and dsv4_index_cache_kind().is_fp4
+        if packed:
+            from sglang.srt.c550.prefill import gather_fp4
+
+            buf = pool.get_index_k_with_scale_buffer(inputs.layer_id)
+            page = pool.get_index_k_page_size(ratio)
+        offset = 0
+        tok = torch.arange(q.shape[0], device=q.device)
+        for i, (count, length) in enumerate(
+            zip(inputs.rows_per_request, inputs.cp_visible_lens_cpu)
+        ):
+            start = offset
+            offset += count
+            lc = length // ratio
+            if not count or not lc:
+                continue
+            rid = inputs.req_pool_indices[i : i + 1]
+            if packed:
+                slots, index_k = gather_fp4(buf, req_to_token, rid, lc, ratio, page)
+            else:
+                slots = req_to_token[:, : lc * ratio : ratio].index_select(0, rid.long())
+                slots = slots.flatten().long() // ratio
+                index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
+            request = RequestScores(
+                lc=lc, k=min(topk, lc), columns=None, tok=tok[start:offset],
+                lens=compress_lens[start:offset], slots=slots,
+            )
+            yield request, _score_chunks(
+                indexer=indexer, q=q, weights=weights, index_k=index_k,
+                request=request, row_start=start,
+            )
+        return
     if req is None:
         assert inputs.rows_per_request is not None
         repeats = inputs.rows_per_request_device
@@ -516,6 +562,7 @@ def _score_chunks(
     weights: torch.Tensor,
     index_k: torch.Tensor,
     request: RequestScores,
+    row_start: Optional[int] = None,
 ) -> Iterator[ChunkScores]:
     lc, j = request.lc, request.columns
     if (
@@ -533,9 +580,12 @@ def _score_chunks(
         for start in range(0, request.tok.numel(), rows_per_chunk):
             rows = slice(start, start + rows_per_chunk)
             tok_c, lens_c = request.tok[rows], request.lens[rows]
-            s = _idxfuse.fused_indexer_scores(q[tok_c], index_k, weights[tok_c], lens_c)
+            src = tok_c if row_start is None else slice(row_start + start, row_start + start + tok_c.numel())
+            s = _idxfuse.fused_indexer_scores(q[src], index_k, weights[src], lens_c)
             yield ChunkScores(rows=rows, tok=tok_c, lens=lens_c, scores=s)
         return
+    if j is None:
+        j = torch.arange(lc, device=q.device)
     # Chunk rows so the [rows, heads, lc] bf16 scores stay under the budget.
     rows_per_chunk = max(1, _TORCH_SCORE_BUDGET_BYTES // (q.shape[1] * lc * 2))
     for start in range(0, request.tok.numel(), rows_per_chunk):

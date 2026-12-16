@@ -65,37 +65,89 @@ def report(name, base, opt, layers, ref, out):
     )
 
 
-def run(args, n, cached, cp):
+def bench_hc(rows, repeats):
+    from flashinfer import rmsnorm
+    from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
+    from sglang.kernels.ops.layernorm.mhc import hc_combine
+    from sglang.kernels.ops.layernorm.mhc_post_combine import hc_norm_prefill
+
+    x = torch.randn(rows, 4, 5120, device="cuda", dtype=BF)
+    pre = torch.rand(rows, 4, device="cuda")
+    weight = torch.randn(5120, device="cuda", dtype=BF)
+    flat = x.flatten(1)
+    for label, layers, baseline, optimized in [
+        (
+            "hc/combine+rms",
+            79,
+            lambda: rmsnorm(hc_combine(flat, pre, 4, BF), weight, 1e-6),
+            lambda: hc_combine_norm(flat, pre, weight, 1e-6),
+        ),
+        (
+            "hc/first-stream",
+            1,
+            lambda: rmsnorm(x[:, 0, :].contiguous(), weight, 1e-6),
+            lambda: hc_norm_prefill(x[:, 0, :], weight, 1e-6),
+        ),
+    ]:
+        left = measure(baseline, repeats)
+        right = measure(optimized, repeats)
+        report(label, left, right, layers, left[2], right[2])
+
+
+def split_total(total, bs):
+    return [total // bs + int(i < total % bs) for i in range(bs)]
+
+
+def run(args, n, cached, cp, bs=1):
     from flash_mla import flash_mla_sparse_fwd
     from sglang.kernels.ops.attention.dsv4.dequant_k_cache import gather_k_cache_paged
-    from sglang.srt.c550.prefill import compact_gather, split_topk
+    from sglang.srt.c550.prefill import compact_gather, cp_visible_lengths, split_topk
     from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
     from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
     from sglang.srt.mem_cache.maca_indexer_dequant import dequant
 
     assert scoring._is_maca and scoring.dsv4_index_cache_kind().is_fp4
-    total = cached + n
+    assert cached % PAGE == 0
+    extends = split_total(n, bs)
+    prefixes = [p * PAGE for p in split_total(cached // PAGE, bs)]
+    lengths = [a + b for a, b in zip(prefixes, extends)]
+    total = max(lengths)
     ratio = args.ratio
     length = total // ratio
     page = PAGE // ratio
     pages = (total + PAGE - 1) // PAGE
-    pos = torch.arange(cached + (n - 1) % cp, total, cp, device="cuda")
+    rank = (n - 1) % cp
+    positions = []
+    offset = 0
+    for prefix, extend in zip(prefixes, extends):
+        positions.append(
+            torch.arange(
+                prefix + (rank - offset) % cp, prefix + extend, cp, device="cuda"
+            )
+        )
+        offset += extend
+    counts = [x.numel() for x in positions]
+    visible = cp_visible_lengths(lengths, extends, counts, rank, cp)
+    assert visible is not None
+    pos = torch.cat(positions)
     rows = pos.numel()
     print(
-        f"Q={n} cached={cached} CP={cp} local={rows} ratio={ratio} columns={length}",
+        f"bs={bs} Q={n} cached={cached} CP={cp} rank={rank} local={counts} ratio={ratio} lengths={lengths}",
         flush=True,
     )
+    if args.round2:
+        bench_hc(rows, args.repeats)
 
     def rand(*shape):
         return torch.randn(*shape, device="cuda", dtype=BF)
 
     q, w = rand(rows, args.heads, 128), rand(rows, args.heads) / 64
-    buf = torch.randint(256, (pages, page * 68), dtype=torch.uint8, device="cuda")
+    buf = torch.randint(256, (bs * pages, page * 68), dtype=torch.uint8, device="cuda")
     buf[:, page * 64 :].random_(123, 127)
-    mapping = torch.randperm(pages, device="cuda")[:, None] * PAGE + torch.arange(
+    mapping = torch.randperm(bs * pages, device="cuda")[:, None] * PAGE + torch.arange(
         PAGE, device="cuda"
     )
-    table = mapping.int().reshape(1, -1)
+    table = mapping.int().reshape(bs, -1)
     ids = table[0, : length * ratio : ratio].contiguous() // ratio
     raw = torch.empty((rows, K), device="cuda", dtype=torch.int32)
 
@@ -113,10 +165,11 @@ def run(args, n, cached, cp):
         req_rows=None,
         layer_id=0,
         compress_ratio=ratio,
-        rows_per_request=[rows],
-        seq_lens_cpu=[total],
-        req_pool_indices=table.new_zeros(1),
-        rows_per_request_device=table.new_tensor([rows]),
+        rows_per_request=counts,
+        seq_lens_cpu=lengths,
+        cp_visible_lens_cpu=visible,
+        req_pool_indices=torch.arange(bs, device="cuda", dtype=torch.int32),
+        rows_per_request_device=table.new_tensor(counts),
         freqs_cis=table.new_empty(total),
         q_lora=None,
         x=None,
@@ -147,6 +200,34 @@ def run(args, n, cached, cp):
 
     def bench(fn):
         return measure(fn, args.repeats)
+
+    if args.round2:
+        results = []
+        for flag in ("0", "1"):
+            with patch.dict(
+                os.environ,
+                SGLANG_C550_PREFILL_INDEXER_NO_SYNC=flag,
+                SGLANG_C550_PREFILL_INDEXER_QTILE="0",
+                SGLANG_C550_PREFILL_SPLIT_TOPK="0",
+            ):
+                timing = bench(index)
+                # Ragged widths cannot be concatenated along the row axis.
+                scores = [
+                    c.scores
+                    for _, chunks in scoring.prefill_requests(
+                        inputs=inputs, token_to_kv_pool=pool, req_to_token=table
+                    )
+                    for c in chunks
+                ]
+                results.append((timing, scores))
+        (left, a), (right, b) = results
+        assert len(a) == len(b) >= bs
+        for i, (ref, out) in enumerate(zip(a, b)):
+            diff, cos = compare(ref, out)
+            print(f"score_chunk={i} max_abs_diff={diff:.7g} cos_sim={cos:.9f}")
+        report("fused-index+selection+write (IDs)", left, right, 8, left[2], right[2])
+        assert torch.equal(left[2], right[2]), "different selected positions"
+        return
 
     # Guard against silent fallback making the two measurements identical.
     from sglang.srt.c550.prefill import eligible
@@ -215,6 +296,11 @@ def run(args, n, cached, cp):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--round2",
+        action="store_true",
+        help="CP indexer and HC A/B on live and boundary shapes",
+    )
     parser.add_argument("--cp", type=int, nargs="+", default=[8, 1], choices=[1, 8])
     parser.add_argument("--heads", type=int, default=32, choices=[16, 32, 64])
     parser.add_argument("--attn-heads", type=int, default=64)
@@ -222,6 +308,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     args = parser.parse_args()
     os.environ["SGLANG_DSV4_INDEX_CACHE_TYPE"] = "fp4"
+    if args.round2:
+        os.environ["ELASTIC_PREFILL_INDEXER_FUSED"] = "1"
     torch.cuda.set_device(0)
     torch.manual_seed(1214)
     print(
@@ -231,6 +319,15 @@ def main():
         os.getenv("ELASTIC_PREFILL_INDEXER_FUSED", "0"),
     )
     for cp in args.cp:
+        if args.round2:
+            for bs, n, cached in [
+                (1, 1315, 176128),
+                (4, 2458, 374016),
+                (2, 300, 176128),
+                (5, 8192, 374016),
+            ]:
+                run(args, n, cached, cp, bs)
+            continue
         for n, cached in SHAPES:
             run(args, n, cached, cp)
 

@@ -198,6 +198,10 @@ class UnifiedCacheLinkerWrapper:
     # ---- match: probe the remote store and report host_hit_length ----
 
     def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
+        if getattr(
+            req, "_elastic_l3_lookup", None
+        ) is not None and not elastic_safe_load.eligible_for_lookup_cache(req):
+            elastic_safe_load.invalidate(req)
         if elastic_safe_load.async_preloaded(req):
             return result
         if getattr(req, "_elastic_l3_miss", False) or (
@@ -224,14 +228,26 @@ class UnifiedCacheLinkerWrapper:
             if transfer is None:
                 return result
             lookup_transfers.append(transfer)
-        by_pool = {transfer.name: transfer for transfer in lookup_transfers}
-
-        # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
-        hit_pages = self._sync_restorable_prefix(
-            elastic_safe_load.lookup(self.cache_linker, req.rid, lookup_transfers),
-            num_pages=len(tail_hashes),
-            device_hit_pages=0,
+        probe = elastic_safe_load.Probe(
+            req, key, device_hit_len, tail_hashes, lookup_transfers
         )
+        pending = getattr(self, "_elastic_probes", None)
+        if pending is not None:
+            pending[req.rid] = probe
+            return result
+        by_pool = {transfer.name: transfer for transfer in lookup_transfers}
+        if elastic_safe_load.lookup_ttl() and elastic_safe_load.enabled(
+            self.cache_linker
+        ):
+            self.hit_markers.pop(req.rid, None)
+            hit_pages = elastic_safe_load.probe_pages(self, [probe])[0]
+        else:
+            # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
+            hit_pages = self._sync_restorable_prefix(
+                elastic_safe_load.lookup(self.cache_linker, req.rid, lookup_transfers),
+                num_pages=len(tail_hashes),
+                device_hit_pages=0,
+            )
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page
@@ -245,11 +261,7 @@ class UnifiedCacheLinkerWrapper:
         # Mamba keeps a single state slot per node, so a hit is worth one slot.
         mamba_host_hit_length = 1 if PoolName.MAMBA in by_pool else 0
 
-        self.hit_markers[req.rid] = ExternalCacheHitMarker(
-            prefix_key=key[: device_hit_len + hit_tokens],
-            tail_hashes=list(tail_hashes[:hit_pages]),
-            device_hit_len=device_hit_len,
-        )
+        self.hit_markers[req.rid] = self.probe_hit(probe, hit_pages)
         return result._replace(
             last_host_node=result.best_match_node,
             host_hit_length=hit_tokens,
@@ -257,6 +269,13 @@ class UnifiedCacheLinkerWrapper:
             mamba_host_hit_length=max(
                 result.mamba_host_hit_length, mamba_host_hit_length
             ),
+        )
+
+    def probe_hit(self, probe, pages):
+        return ExternalCacheHitMarker(
+            prefix_key=probe.key[: probe.device + pages * self.cache.page_size],
+            tail_hashes=list(probe.hashes[:pages]),
+            device_hit_len=probe.device,
         )
 
     def _sync_restorable_prefix(
