@@ -55,6 +55,8 @@ def _use_grouped(ids, experts):
         return False
     if count in (48, 96, 144):
         return os.getenv("SGLANG_C550_MULTITILE_SMALL_BS_GROUPED") == "1"
+    if 168 <= count < 384 and os.getenv("SGLANG_C550_MULTITILE_FULL_GROUPED") == "1":
+        return True
     return count in (192, 288, 336) or 384 <= count <= 2048
 
 

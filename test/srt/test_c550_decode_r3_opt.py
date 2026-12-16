@@ -1,4 +1,6 @@
-"""Round-3 MetaX C550 Decode optimizations: coalesced TP8 queue consensus & bs=1..16 kernel gates."""
+"""Round-3 & Round-4 MetaX C550 Decode optimizations."""
+
+from __future__ import annotations
 
 import ast
 import importlib.util
@@ -210,8 +212,8 @@ def test_process_decode_queue_fast_single_allreduce_and_rollover(monkeypatch):
     )
 
     decode_fns._process_decode_queue_fast(sched, True)
-    # 5 separate Gloo collectives collapsed into 1 single 106-int64 collective!
-    assert all_reduces == [(gloo, 106)]
+    # All queue checks + poll windows + linker collapsed into 1 single 155-int64 collective!
+    assert all_reduces == [(gloo, 155)]
     assert committed == [(2, [2, 1, 1, 0])]
     assert called_subqueues == ["cancel_dp_q"]
 
@@ -223,7 +225,7 @@ def test_process_decode_queue_fast_single_allreduce_and_rollover(monkeypatch):
     sched.tree_cache.tp_group = other_tp
     decode_fns._process_decode_queue_fast(sched, True)
     assert "separate_hicache" in called_subqueues
-    assert all_reduces == [(gloo, 41)]
+    assert all_reduces == [(gloo, 90)]
 
 
 @pytest.mark.parametrize("bs", [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16])
@@ -370,3 +372,266 @@ def test_fp8_max_m_and_hc_head_at_production_bs(load_cpu_triton, monkeypatch, m)
     monkeypatch.setenv("PD_ROLE", "prefill")
     monkeypatch.setenv("SGLANG_C550_PREFILL_FP8_SMALL_M", "1")
     assert fn(m, 1792, 5120, 32, 32) is None
+
+
+def test_r4_coalesced_polls_transfer_skip_and_consensus_idle_skip(monkeypatch):
+    dc = _load_consensus(monkeypatch)
+    gloo = object()
+    all_reduces = []
+    peer_override = {}
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
+    monkeypatch.setattr(dc.dist, "get_world_size", lambda g=None, group=None: 8)
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        all_reduces.append((group, tensor.numel()))
+        if peer_override:
+            peer = tensor.clone()
+            for idx, val in peer_override.items():
+                peer[idx] = val
+            tensor.copy_(torch.minimum(tensor, peer))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(dc.dist, "all_reduce", fake_all_reduce)
+
+    class FakeAbort:
+        pass
+
+    class FakeKVPoll:
+        Failed = 0
+        Bootstrapping = 1
+        WaitingForInput = 2
+        Transferring = 3
+        Success = 4
+
+    def fake_metadata_gate(polls, decode_reqs, metadata_buffers):
+        for i, p in enumerate(polls):
+            if p == FakeKVPoll.Success and metadata_buffers[decode_reqs[i].metadata_buffer_index] == 0:
+                polls[i] = FakeKVPoll.Transferring
+
+    decode_fns = extract_functions(
+        "srt/disaggregation/decode.py",
+        "_process_decode_queue_fast",
+        extra_globals={
+            "encode_queue_check": dc.encode_queue_check,
+            "reduce_coalesced_min": dc.reduce_coalesced_min,
+            "verify_queue_bounds": dc.verify_queue_bounds,
+            "KVPoll": FakeKVPoll,
+            "FINISH_ABORT": FakeAbort,
+            "_poll_with_failure_injection": lambda pollers: [int(p.poll()) for p in pollers],
+            "_apply_metadata_gate": fake_metadata_gate,
+            "get_disagg": lambda: NS(
+                disaggregation_decode_polling_interval=1,
+                disaggregation_decode_host_receive_threshold=0,
+                disaggregation_decode_enable_offload_kvcache=False,
+            ),
+            "get_parallel": lambda: NS(pp_size=1),
+            "Scheduler": object,
+        },
+    )
+
+    class FakeLinker:
+        def __init__(self):
+            self.pending_offloads = []
+            self.pending_loads = {}
+
+        def prepare_poll_window(self, width=64):
+            return 0, [], [0] + [-1] * width
+
+        def apply_poll_window(self, loads, ready, reduced_vote, width=64):
+            return False
+
+    prealloc_calls = []
+    transfer_calls = []
+
+    h_req = NS(
+        req=NS(rid="h1", bootstrap_room=11, finished_reason=None),
+        is_rebootstrap=False,
+        host_staged=False,
+        kv_receiver=NS(poll=lambda: FakeKVPoll.WaitingForInput),
+    )
+    t_state = {"poll": FakeKVPoll.Transferring}
+    t_req = NS(
+        req=NS(rid="t1", bootstrap_room=22, finished_reason=None),
+        is_rebootstrap=False,
+        host_staged=False,
+        metadata_buffer_index=0,
+        kv_receiver=NS(poll=lambda: t_state["poll"]),
+    )
+
+    prealloc = NS(
+        gloo_group=gloo,
+        pp_size=1,
+        retracted_queue=[],
+        queue=[h_req],
+        pending_reqs=[],
+        pop_preallocated=lambda **kw: prealloc_calls.append(kw) or ([], []),
+        _cancel_prefill_dp_rank_queries=lambda: None,
+    )
+    transfer = NS(
+        gloo_group=gloo,
+        enable_staging=False,
+        metadata_buffers=[22],
+        queue=[t_req],
+        _deferred_releases=[],
+        pop_transferred=lambda **kw: transfer_calls.append(kw) or [t_req.req],
+        extend=lambda reqs: transfer.queue.extend(reqs),
+    )
+    sched = NS(
+        disagg_decode_prealloc_queue=prealloc,
+        disagg_decode_transfer_queue=transfer,
+        tree_cache=NS(
+            linker=FakeLinker(),
+            work_list=[],
+            attn_cp_group=None,
+            attn_tp_group=gloo,
+            tp_group=gloo,
+            tp_world_size=8,
+        ),
+        enable_decode_hicache=False,
+        enable_priority_scheduling=False,
+        enable_hisparse=False,
+        waiting_queue=[],
+        _disagg_ingested_count=0,
+    )
+
+    # 1) Handshake + Transfering request: 1 all_reduce total, pop_transferred skipped completely!
+    monkeypatch.setenv("ELASTIC_DECODE_IDLE_POLL_INTERVAL", "4")
+    decode_fns._process_decode_queue_fast(sched, True)
+    assert all_reduces == [(gloo, 155)]
+    assert prealloc_calls == [
+        {
+            "_skip_handshake_check": True,
+            "_pre_reduced_polls": [FakeKVPoll.WaitingForInput],
+            "_pre_reduced_aborts": [1],
+        }
+    ]
+    assert transfer_calls == []
+    assert sched._fast_idle_skip_remaining == 0
+
+    # 2) Transfer poll reports Success, metadata landed -> pop_transferred uses _pre_reduced_polls!
+    all_reduces.clear()
+    prealloc.queue.clear()
+    t_state["poll"] = FakeKVPoll.Success
+    decode_fns._process_decode_queue_fast(sched, True)
+    assert all_reduces == [(gloo, 155)]
+    assert transfer_calls == [
+        {"_skip_check": True, "_pre_reduced_polls": [FakeKVPoll.Success]}
+    ]
+    assert sched.waiting_queue == [t_req.req]
+
+    # 3) Consensus all-idle across all 8 TP ranks -> skips 3 steps, runs on 4th, wakes immediately on ingest!
+    all_reduces.clear()
+    transfer.queue.clear()
+    decode_fns._process_decode_queue_fast(sched, True)
+    assert len(all_reduces) == 1
+    assert sched._fast_idle_skip_remaining == 3
+
+    for expected_rem in (2, 1, 0):
+        decode_fns._process_decode_queue_fast(sched, True)
+        assert len(all_reduces) == 1
+        assert sched._fast_idle_skip_remaining == expected_rem
+
+    decode_fns._process_decode_queue_fast(sched, True)
+    assert len(all_reduces) == 2
+    assert sched._fast_idle_skip_remaining == 3
+
+    # Peer rank has linker work (index 89 = -1) -> consensus_all_idle False -> 0 steps skipped!
+    sched._disagg_ingested_count = 1
+    peer_override[89] = -1
+    decode_fns._process_decode_queue_fast(sched, True)
+    assert len(all_reduces) == 3
+    assert sched._fast_idle_skip_remaining == 0
+
+    # Instant wakeup during active skip window when _disagg_ingested_count > 0
+    peer_override.clear()
+    sched._disagg_ingested_count = 0
+    decode_fns._process_decode_queue_fast(sched, True)
+    assert len(all_reduces) == 4 and sched._fast_idle_skip_remaining == 3
+    sched._disagg_ingested_count = 2
+    decode_fns._process_decode_queue_fast(sched, True)
+    assert len(all_reduces) == 5
+
+
+def test_r4_mx64_mx128_bs16_and_multitile_full_grouped(monkeypatch):
+    import dataclasses
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    @dataclasses.dataclass
+    class Proxy:
+        tensors: dict
+
+    @dataclasses.dataclass
+    class Key:
+        size: int
+        attention_variant: str | None = None
+
+    tree = ast.parse(
+        (ROOT / "srt/model_executor/runner/decode_cuda_graph_runner.py").read_text()
+    )
+    runner = next(
+        n for n in tree.body if getattr(n, "name", "") == "DecodeCudaGraphRunner"
+    )
+    helper = next(n for n in tree.body if getattr(n, "name", "") == "_fits_mx128")
+    execute = next(n for n in runner.body if getattr(n, "name", "") == "execute")
+    ctx = {
+        "torch": torch,
+        "dataclasses": dataclasses,
+        "device_timer_ctx": lambda *_: nullcontext(),
+        "SharedReadEnds": NS(PRE_REPLAY=1, IN_REPLAY=2, POST_REPLAY=3),
+        "envs": NS(SGLANG_LOG_DECODE_GRAPH_KEY=NS(get=lambda: False)),
+        "LogitsProcessorOutput": tuple,
+        "PPProxyTensors": Proxy,
+    }
+    exec(compile(ast.Module([helper, execute], []), "runner_r4", "exec"), ctx)  # noqa: S102
+
+    for bs, seq_len, expected in (
+        (12, 40000, "mx64"),
+        (16, 65528, "mx64"),
+        (12, 65529, "mx128"),
+        (16, 131064, "mx128"),
+        (12, 131065, None),
+        (17, 32000, None),
+    ):
+        replay = Mock(return_value=Proxy({}))
+        stub = NS(
+            model_runner=NS(device_timer=None, is_draft_worker=False),
+            _resolve_shared_read_ends=lambda *_: None,
+            _replay_attn_backend=lambda: None,
+            backend=NS(replay_session=nullcontext, can_run=lambda *_: True, replay=replay),
+            load_batch=lambda *_: None,
+            _replay_graph_key=Key(bs),
+            bs=bs,
+            captured_req_width=8,
+            ragged_verify_mode=False,
+            _mx_max_bs=16,
+            _mx_tiers=(("mx64", 65536), ("mx128", 131072)),
+            _process_output_after_replay=lambda x, _: x,
+        )
+        batch = NS(
+            batch_size=bs,
+            positions=torch.ones(bs * 8),
+            seq_lens_cpu=None,
+            forward_mode=NS(name="TARGET_VERIFY", is_target_verify=lambda: True),
+            spec_info=NS(
+                live_seq_lens_cpu=torch.full((bs,), seq_len, dtype=torch.int32),
+                verify_alloc_lens_cpu=None,
+                candidate_max_seq_len_upper_bound=None,
+            ),
+        )
+        ctx["execute"](stub, batch)
+        replay.assert_called_once_with(Key(bs, expected), batch)
+
+    # Verify c550_multitile intermediate counts (168, 210, 240, 252, 294) opt-in
+    spec = importlib.util.spec_from_file_location(
+        "r4_multitile", ROOT / "kernels/ops/gemm/c550_multitile.py"
+    )
+    mt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mt)
+    for cnt in (168, 210, 240, 252, 294):
+        ids = torch.zeros((cnt // 6, 6), dtype=torch.int32)
+        monkeypatch.delenv("SGLANG_C550_MULTITILE_FULL_GROUPED", raising=False)
+        assert not mt._use_grouped(ids, 384)
+        monkeypatch.setenv("SGLANG_C550_MULTITILE_FULL_GROUPED", "1")
+        assert mt._use_grouped(ids, 384)

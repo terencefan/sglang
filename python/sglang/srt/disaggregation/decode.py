@@ -65,7 +65,9 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    _apply_metadata_gate,
     _is_fake_transfer,
+    _poll_with_failure_injection,
     build_kv_layer_ids,
     build_staging_slot_metadata,
     get_dsa_tail_state_indices,
@@ -1124,6 +1126,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         pp_bad_rids: Optional[List[str]] = None,
         *,
         _skip_check: bool = False,
+        _pre_reduced_polls: Optional[List[int]] = None,
     ) -> None:
         # Sort by priority before any index-based bookkeeping so that both the
         # abort-scan loop and the preallocation loop operate on the same order.
@@ -1147,7 +1150,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # Receiver polling observes asynchronous failures while KV allocation
         # is blocked.
-        if self.pp_size > 1:
+        if _pre_reduced_polls is not None and self.pp_size <= 1:
+            polls = _pre_reduced_polls
+        elif self.pp_size > 1:
             polls = poll_and_all_reduce_pp(
                 (decode_req.req.rid for decode_req in self.queue),
                 KVPoll.WaitingForInput,
@@ -1352,6 +1357,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         pp_bad_rids: Optional[List[str]] = None,
         *,
         _skip_handshake_check: bool = False,
+        _pre_reduced_polls: Optional[List[int]] = None,
+        _pre_reduced_aborts: Optional[List[int]] = None,
     ) -> Tuple[List[DecodeRequest], List[DecodeRequest]]:
         """Pop the preallocated requests from the pending queue (FIFO)."""
         is_pp_mode = self.pp_size > 1
@@ -1366,6 +1373,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             pp_good_rids,
             pp_bad_rids,
             _skip_check=_skip_handshake_check,
+            _pre_reduced_polls=_pre_reduced_polls,
         )
         if is_pp_mode:
             rids_to_check = set(pp_good_rids) | set(pp_bad_rids)
@@ -1404,19 +1412,39 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         full_allocatable_tokens -= reserved_restore_tokens
         # A local abort takes precedence over readiness, including when
         # admission is blocked by an earlier request.
-        states = tp_min(
-            self.gloo_group,
-            [
+        if (
+            _pre_reduced_aborts is not None
+            and not is_pp_mode
+            and rids_to_check is None
+            and len(_pre_reduced_aborts) == len(self.queue)
+        ):
+            states = [
                 KVPoll.Failed
-                if isinstance(dr.req.finished_reason, FINISH_ABORT)
+                if (
+                    _pre_reduced_aborts[i] == int(KVPoll.Failed)
+                    or isinstance(dr.req.finished_reason, FINISH_ABORT)
+                )
                 else (
                     KVPoll.WaitingForInput
                     if dr.waiting_for_input
                     else KVPoll.Bootstrapping
                 )
-                for dr in self.queue
-            ],
-        )
+                for i, dr in enumerate(self.queue)
+            ]
+        else:
+            states = tp_min(
+                self.gloo_group,
+                [
+                    KVPoll.Failed
+                    if isinstance(dr.req.finished_reason, FINISH_ABORT)
+                    else (
+                        KVPoll.WaitingForInput
+                        if dr.waiting_for_input
+                        else KVPoll.Bootstrapping
+                    )
+                    for dr in self.queue
+                ],
+            )
         # First, remove all failed requests from the queue
         for i, decode_req in enumerate(self.queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -2828,6 +2856,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         rids_to_check: Optional[List[str]] = None,
         *,
         _skip_check: bool = False,
+        _pre_reduced_polls: Optional[List[int]] = None,
     ) -> List[Req]:
         if not _skip_check:
             check_queue(self.gloo_group, "transfer", self.queue, rids_to_check)
@@ -2843,7 +2872,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 ]
             )
 
-        if self.enable_staging:
+        if (
+            _pre_reduced_polls is not None
+            and not self.enable_staging
+            and not self.scheduler.enable_decode_hicache
+            and len(_pre_reduced_polls) == len(self.queue)
+        ):
+            polls = _pre_reduced_polls
+        elif self.enable_staging:
             polls = self._poll_with_staging()
         else:
             polls = self._poll_with_metadata_gate()
@@ -3108,8 +3144,9 @@ class SchedulerDisaggregationDecodeMixin:
             if not self._engine_paused:
                 self.disagg_decode_prealloc_queue.prefetch_prefill_dp_rank_queries()
             # Receive requests
-            self.ingest_requests()
+            self._disagg_ingested_count = len(self.ingest_requests())
             if self._engine_paused:
+                self._fast_idle_skip_remaining = 0
                 self._record_scheduler_state_for_paused_engine()
                 continue
             self.process_decode_queue()
@@ -3155,8 +3192,9 @@ class SchedulerDisaggregationDecodeMixin:
             if not self._engine_paused:
                 self.disagg_decode_prealloc_queue.prefetch_prefill_dp_rank_queries()
             # Receive requests
-            self.ingest_requests()
+            self._disagg_ingested_count = len(self.ingest_requests())
             if self._engine_paused:
+                self._fast_idle_skip_remaining = 0
                 self._record_scheduler_state_for_paused_engine()
                 continue
             self.process_decode_queue()
@@ -3395,6 +3433,24 @@ class SchedulerDisaggregationDecodeMixin:
         return new_batch
 
     def _process_decode_queue_fast(self: Scheduler, need_hicache: bool) -> None:
+        if not hasattr(self, "polling_count"):
+            self.polling_count = 0
+            self.polling_interval = get_disagg().disaggregation_decode_polling_interval
+
+        idle_interval = max(
+            1, int(os.environ.get("ELASTIC_DECODE_IDLE_POLL_INTERVAL", "4"))
+        )
+        ingested_count = getattr(self, "_disagg_ingested_count", None)
+        if (
+            idle_interval > 1
+            and ingested_count == 0
+            and getattr(self, "_fast_idle_skip_remaining", 0) > 0
+        ):
+            self._fast_idle_skip_remaining -= 1
+            self.polling_count = (self.polling_count + 1) % self.polling_interval
+            return
+
+        self._fast_idle_skip_remaining = 0
         prealloc = self.disagg_decode_prealloc_queue
         transfer = self.disagg_decode_transfer_queue
         gloo_group = prealloc.gloo_group
@@ -3447,21 +3503,86 @@ class SchedulerDisaggregationDecodeMixin:
         needs_full_prealloc = bool(prealloc.pending_reqs) or (
             self.enable_priority_scheduling and len(prealloc.queue) > 1
         )
+        poll_window = 16
+        will_poll_queues = ((self.polling_count + 1) % self.polling_interval) == 0
+        h_polls_padded = [0] * poll_window
+        h_aborts_padded = [1] * poll_window
+        if (
+            will_poll_queues
+            and not needs_full_prealloc
+            and 0 < len(prealloc.queue) <= poll_window
+            and getattr(prealloc, "pp_size", 1) == 1
+        ):
+            raw_h_polls = _poll_with_failure_injection(
+                [dr.kv_receiver for dr in prealloc.queue]
+            )
+            for idx, dr in enumerate(prealloc.queue):
+                h_polls_padded[idx] = int(raw_h_polls[idx])
+                if isinstance(dr.req.finished_reason, FINISH_ABORT):
+                    h_aborts_padded[idx] = int(KVPoll.Failed)
+
+        enable_decode_hicache = getattr(self, "enable_decode_hicache", False)
+        enable_staging = getattr(transfer, "enable_staging", False)
+        t_polls_padded = [0] * poll_window
+        if (
+            will_poll_queues
+            and not enable_decode_hicache
+            and not enable_staging
+            and 0 < len(transfer.queue) <= poll_window
+        ):
+            raw_t_polls = _poll_with_failure_injection(
+                [dr.kv_receiver for dr in transfer.queue]
+            )
+            meta_bufs = getattr(transfer, "metadata_buffers", None)
+            if meta_bufs is not None:
+                _apply_metadata_gate(raw_t_polls, transfer.queue, meta_bufs)
+            for idx, val in enumerate(raw_t_polls):
+                t_polls_padded[idx] = int(val)
+
+        loads = 0
+        ready = ()
+        linker_local = ()
+        if coalesce_linker:
+            loads, ready, linker_local = linker.prepare_poll_window(64)
+
+        local_has_any_work = bool(
+            drain_entries
+            or prealloc.retracted_queue
+            or prealloc.pending_reqs
+            or prealloc.queue
+            or transfer.queue
+            or getattr(self.tree_cache, "work_list", None)
+            or (need_hicache and not coalesce_linker)
+            or (
+                coalesce_linker
+                and (
+                    loads > 0
+                    or bool(ready)
+                    or bool(getattr(linker, "pending_offloads", None))
+                    or bool(getattr(linker, "pending_loads", None))
+                )
+            )
+        )
+
         payload = [
             *drain_enc,
             *resume_enc,
             *handshake_enc,
             *transfer_enc,
             -int(needs_full_prealloc),
+            *h_polls_padded,
+            *h_aborts_padded,
+            *t_polls_padded,
+            -int(local_has_any_work),
         ]
         if coalesce_linker:
-            loads, ready, linker_local = linker.prepare_poll_window(64)
             payload.extend(linker_local)
 
         reduced = reduce_coalesced_min(gloo_group, payload)
+        consensus_all_idle = reduced[89] == 0
 
         if coalesce_linker:
-            if linker.apply_poll_window(loads, ready, reduced[41:106], 64):
+            if linker.apply_poll_window(loads, ready, reduced[90:155], 64):
                 linker.poll_completions(_initial_loads=0)
 
         if verify_queue_bounds(reduced[0:10], drain_dig, "drain") > 0:
@@ -3473,10 +3594,6 @@ class SchedulerDisaggregationDecodeMixin:
             if len(prealloc.retracted_queue) > 0:
                 return
 
-        if not hasattr(self, "polling_count"):
-            self.polling_count = 0
-            self.polling_interval = get_disagg().disaggregation_decode_polling_interval
-
         self.polling_count = (self.polling_count + 1) % self.polling_interval
         if self.polling_count % self.polling_interval != 0:
             return
@@ -3487,10 +3604,21 @@ class SchedulerDisaggregationDecodeMixin:
             if any_full_prealloc:
                 req_conns, _ = prealloc.pop_preallocated()
             else:
-                if verify_queue_bounds(reduced[20:30], handshake_dig, "handshake") > 0:
-                    req_conns, _ = prealloc.pop_preallocated(
-                        _skip_handshake_check=True
-                    )
+                h_len = verify_queue_bounds(reduced[20:30], handshake_dig, "handshake")
+                if h_len > 0:
+                    if (
+                        h_len <= poll_window
+                        and getattr(prealloc, "pp_size", 1) == 1
+                    ):
+                        req_conns, _ = prealloc.pop_preallocated(
+                            _skip_handshake_check=True,
+                            _pre_reduced_polls=reduced[41 : 41 + h_len],
+                            _pre_reduced_aborts=reduced[57 : 57 + h_len],
+                        )
+                    else:
+                        req_conns, _ = prealloc.pop_preallocated(
+                            _skip_handshake_check=True
+                        )
                 else:
                     prealloc._cancel_prefill_dp_rank_queries()
                     req_conns = ()
@@ -3506,10 +3634,34 @@ class SchedulerDisaggregationDecodeMixin:
 
         if transfer_mutated:
             transferred_reqs = transfer.pop_transferred()
-        elif verify_queue_bounds(reduced[30:40], transfer_dig, "transfer") > 0:
-            transferred_reqs = transfer.pop_transferred(_skip_check=True)
         else:
-            transferred_reqs = ()
+            t_len = verify_queue_bounds(reduced[30:40], transfer_dig, "transfer")
+            if t_len > 0:
+                if (
+                    t_len <= poll_window
+                    and not enable_decode_hicache
+                    and not enable_staging
+                ):
+                    pre_t_polls = reduced[73 : 73 + t_len]
+                    if all(
+                        p
+                        in (
+                            int(KVPoll.Bootstrapping),
+                            int(KVPoll.WaitingForInput),
+                            int(KVPoll.Transferring),
+                        )
+                        for p in pre_t_polls
+                    ):
+                        transferred_reqs = ()
+                    else:
+                        transferred_reqs = transfer.pop_transferred(
+                            _skip_check=True,
+                            _pre_reduced_polls=pre_t_polls,
+                        )
+                else:
+                    transferred_reqs = transfer.pop_transferred(_skip_check=True)
+            else:
+                transferred_reqs = ()
 
         if transferred_reqs:
             if self.enable_hisparse:
@@ -3519,6 +3671,13 @@ class SchedulerDisaggregationDecodeMixin:
 
         if host_thresh > 0:
             _run_prealloc()
+
+        if (
+            idle_interval > 1
+            and consensus_all_idle
+            and ingested_count is not None
+        ):
+            self._fast_idle_skip_remaining = idle_interval - 1
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_decode_queue(self: Scheduler):

@@ -221,7 +221,7 @@ def build_replay_fb_view(
     )
 
 
-def _fits_mx128(batch: ForwardBatch, width: int) -> bool:
+def _fits_mx128(batch: ForwardBatch, width: int, max_cols: int = 131072) -> bool:
     """Bound the exclusive end of linear verify without reading device positions."""
     if batch.positions is None or not batch.positions.numel() or batch.batch_size <= 0:
         return False
@@ -238,7 +238,7 @@ def _fits_mx128(batch: ForwardBatch, width: int) -> bool:
             lengths = batch.seq_lens_cpu
     if lengths is None:
         bound = getattr(spec, "candidate_max_seq_len_upper_bound", None)
-        return type(bound) is int and 0 <= bound <= 131072 - width
+        return type(bound) is int and 0 <= bound <= max_cols - width
     if (
         lengths.device.type != "cpu"
         or lengths.ndim != 1
@@ -246,7 +246,7 @@ def _fits_mx128(batch: ForwardBatch, width: int) -> bool:
         or lengths.dtype not in (torch.int32, torch.int64)
     ):
         return False
-    return all(width <= n + extra <= 131072 for n in lengths.tolist())
+    return all(width <= n + extra <= max_cols for n in lengths.tolist())
 
 
 class DecodeCudaGraphRunner(BaseCudaGraphRunner):
@@ -406,6 +406,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else self.max_bs * self.captured_req_width
         )
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
+        self._mx_max_bs = max(0, int(os.environ.get("SGLANG_C550_MX_MAX_BS", "16")))
+        self._mx_tiers = (
+            (("mx64", 65536), ("mx128", 131072))
+            if os.environ.get("SGLANG_C550_MX64") == "1"
+            else (("mx128", 131072),)
+        )
 
         # Init PDMux if needed
         self.maybe_init_pdmux()
@@ -1190,15 +1196,29 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                             variant_label,
                             attention_variant,
                         )
-                        if (not self.model_runner.is_draft_worker and self.captured_req_width == 8
-                                and not self.ragged_verify_mode and 1 <= bs <= 8
-                                and attention_variant is None):
+                        if (
+                            not self.model_runner.is_draft_worker
+                            and self.captured_req_width == 8
+                            and not self.ragged_verify_mode
+                            and 1 <= bs <= getattr(self, "_mx_max_bs", 16)
+                            and attention_variant is None
+                        ):
                             from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
+
                             before = scoring._mx_cols
                             try:
-                                scoring._mx_cols = 131072
-                                print("MX capture",bs,flush=True)
-                                self.capture_one_shape(bs,forward,stream_idx,variant_label,"mx128")
+                                for mx_variant, mx_cols in getattr(
+                                    self, "_mx_tiers", (("mx128", 131072),)
+                                ):
+                                    scoring._mx_cols = mx_cols
+                                    print("MX capture", mx_variant, bs, flush=True)
+                                    self.capture_one_shape(
+                                        bs,
+                                        forward,
+                                        stream_idx,
+                                        variant_label,
+                                        mx_variant,
+                                    )
                             finally:
                                 scoring._mx_cols = before
         _set_capture_attention_variant(None)
@@ -1578,13 +1598,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 and self.captured_req_width == 8
                 and not self.ragged_verify_mode
                 and key.attention_variant is None
-                and key.size <= 8
+                and key.size <= getattr(self, "_mx_max_bs", 16)
                 and forward_batch.forward_mode.is_target_verify()
-                and _fits_mx128(forward_batch, self.captured_req_width)
             ):
-                small = dataclasses.replace(key, attention_variant="mx128")
-                if self.backend.can_run(forward_batch, small):
-                    key = small
+                for mx_variant, mx_cols in getattr(
+                    self, "_mx_tiers", (("mx128", 131072),)
+                ):
+                    if _fits_mx128(
+                        forward_batch, self.captured_req_width, mx_cols
+                    ):
+                        small = dataclasses.replace(
+                            key, attention_variant=mx_variant
+                        )
+                        if self.backend.can_run(forward_batch, small):
+                            key = small
+                            break
             output = self.backend.replay(key, forward_batch)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
