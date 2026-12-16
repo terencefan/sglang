@@ -172,8 +172,11 @@ def _get_fp8_lut(device):
 
 def _select_library(lib, verify, width, requests):
     if verify == 8 and width in (128, 512):
+        mode = _os.environ.get("SGLANG_C550_SMALL_DEDUP")
+        if mode == "shared_all" and 1 <= requests <= 32:
+            return lib.fast
         if requests in (4, 6, 7, 8) or (
-            1 <= requests <= 3 and _os.environ.get("SGLANG_C550_SMALL_DEDUP") == "shared"
+            1 <= requests <= 3 and mode == "shared"
         ):
             return lib.fast
     return lib
@@ -261,18 +264,28 @@ def decode(q, k_cache, indices, topk_length, attn_sink, head_dim_v, softmax_scal
                 idx_c = index.contiguous()
                 len_c = length.contiguous() if length is not None else None
                 raw_flat = raw.as_strided((raw.shape[0] * raw.stride(0),), (1,)).view(torch.uint8)
-                ht_keys, ht_vals = torch.full(
-                    (2, b_req, 16384), -1, device=index.device, dtype=torch.int32
-                ).unbind(0)
-                uniq = torch.empty((b_req, max_u), device=index.device, dtype=torch.int32)
-                rcnt = torch.zeros((b_req,), device=index.device, dtype=torch.int32)
                 lut = _get_fp8_lut(index.device)
                 selected = _select_library(dedup_lib, verify_tokens, idx_c.shape[1], b_req)
+                if selected is not dedup_lib:
+                    # shared.cu only touches ht_keys (B x 16384); skip unused ht_vals/uniq/rcnt alloc+memset.
+                    ht_keys = torch.full(
+                        (b_req, 16384), -1, device=index.device, dtype=torch.int32
+                    )
+                    ht_vals_ptr = uniq_ptr = rcnt_ptr = 0
+                else:
+                    ht_keys, ht_vals = torch.full(
+                        (2, b_req, 16384), -1, device=index.device, dtype=torch.int32
+                    ).unbind(0)
+                    uniq = torch.empty((b_req, max_u), device=index.device, dtype=torch.int32)
+                    rcnt = torch.zeros((b_req,), device=index.device, dtype=torch.int32)
+                    ht_vals_ptr = ht_vals.data_ptr()
+                    uniq_ptr = uniq.data_ptr()
+                    rcnt_ptr = rcnt.data_ptr()
                 rc = selected.dedup_gather_528(
                     raw_flat.data_ptr(), lut.data_ptr(),
                     idx_c.data_ptr(), len_c.data_ptr() if len_c is not None else 0,
-                    mapped.data_ptr(), ht_keys.data_ptr(), ht_vals.data_ptr(),
-                    uniq.data_ptr(), rcnt.data_ptr(), workspace[offset:end].data_ptr(),
+                    mapped.data_ptr(), ht_keys.data_ptr(), ht_vals_ptr,
+                    uniq_ptr, rcnt_ptr, workspace[offset:end].data_ptr(),
                     b_req, verify_tokens, idx_c.shape[1], cache.shape[0]*page, max_u, offset,
                     page, raw.stride(0), workspace.stride(0),
                     torch.cuda.current_stream(index.device).cuda_stream,

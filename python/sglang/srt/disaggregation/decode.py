@@ -45,7 +45,13 @@ from sglang.srt.disaggregation.checksum import (
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
-from sglang.srt.disaggregation.decode_consensus import check_queue, tp_min
+from sglang.srt.disaggregation.decode_consensus import (
+    check_queue,
+    encode_queue_check,
+    reduce_coalesced_min,
+    tp_min,
+    verify_queue_bounds,
+)
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
@@ -1032,11 +1038,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.kv_manager.register_buffer_to_engine()
 
     def resume_retracted_reqs(
-        self, rids_to_check: Optional[List[str]] = None
+        self,
+        rids_to_check: Optional[List[str]] = None,
+        *,
+        _skip_check: bool = False,
     ) -> List[Req]:
         # TODO refactor the scheduling part, reuse with the unified engine logic as much as possible
 
-        check_queue(self.gloo_group, "resume", self.retracted_queue, rids_to_check)
+        if not _skip_check:
+            check_queue(self.gloo_group, "resume", self.retracted_queue, rids_to_check)
         if not self.retracted_queue:
             return []
         # allocate memory
@@ -1112,6 +1122,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         rids_to_check: Optional[List[str]] = None,
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
+        *,
+        _skip_check: bool = False,
     ) -> None:
         # Sort by priority before any index-based bookkeeping so that both the
         # abort-scan loop and the preallocation loop operate on the same order.
@@ -1121,14 +1133,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             self.queue.sort(key=lambda r: r.req.priority * priority_sign)
 
-        check_queue(
-            self.gloo_group,
-            "handshake",
-            self.queue,
-            rids_to_check,
-            pp_good_rids,
-            pp_bad_rids,
-        )
+        if not _skip_check:
+            check_queue(
+                self.gloo_group,
+                "handshake",
+                self.queue,
+                rids_to_check,
+                pp_good_rids,
+                pp_bad_rids,
+            )
         if not self.queue:
             return
 
@@ -1337,6 +1350,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         rids_to_check: Optional[List[str]] = None,
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
+        *,
+        _skip_handshake_check: bool = False,
     ) -> Tuple[List[DecodeRequest], List[DecodeRequest]]:
         """Pop the preallocated requests from the pending queue (FIFO)."""
         is_pp_mode = self.pp_size > 1
@@ -1346,7 +1361,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             raise ValueError("rids_to_check cannot be used in PP mode")
 
         self._resolve_pending_reqs()
-        self._update_handshake_waiters(rids_to_check, pp_good_rids, pp_bad_rids)
+        self._update_handshake_waiters(
+            rids_to_check,
+            pp_good_rids,
+            pp_bad_rids,
+            _skip_check=_skip_handshake_check,
+        )
         if is_pp_mode:
             rids_to_check = set(pp_good_rids) | set(pp_bad_rids)
 
@@ -2803,8 +2823,14 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 return
         release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
 
-    def pop_transferred(self, rids_to_check: Optional[List[str]] = None) -> List[Req]:
-        check_queue(self.gloo_group, "transfer", self.queue, rids_to_check)
+    def pop_transferred(
+        self,
+        rids_to_check: Optional[List[str]] = None,
+        *,
+        _skip_check: bool = False,
+    ) -> List[Req]:
+        if not _skip_check:
+            check_queue(self.gloo_group, "transfer", self.queue, rids_to_check)
         if not self.queue:
             return []
 
@@ -3015,11 +3041,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     def has_pending_deferred_releases(self) -> bool:
         return bool(self._deferred_releases)
 
-    def resolve_deferred_releases(self) -> None:
+    def resolve_deferred_releases(self, *, _skip_check: bool = False) -> None:
         """Release drained transfers; device destinations may also time out."""
-        check_queue(
-            self.gloo_group, "drain", (item[0] for item in self._deferred_releases)
-        )
+        if not _skip_check:
+            check_queue(
+                self.gloo_group, "drain", (item[0] for item in self._deferred_releases)
+            )
         if not self._deferred_releases:
             return
         # ACKs and monotonic deadlines are local. Releasing device pages
@@ -3367,15 +3394,150 @@ class SchedulerDisaggregationDecodeMixin:
                     )
         return new_batch
 
+    def _process_decode_queue_fast(self: Scheduler, need_hicache: bool) -> None:
+        prealloc = self.disagg_decode_prealloc_queue
+        transfer = self.disagg_decode_transfer_queue
+        gloo_group = prealloc.gloo_group
+        linker = getattr(self.tree_cache, "linker", None) if need_hicache else None
+        active_cache_groups = [
+            g
+            for g in (
+                getattr(self.tree_cache, "attn_cp_group", None),
+                getattr(self.tree_cache, "attn_tp_group", None),
+            )
+            if g is not None and torch.distributed.get_world_size(group=g) > 1
+        ]
+        if (
+            not active_cache_groups
+            and getattr(self.tree_cache, "tp_world_size", 1) > 1
+        ):
+            tp_g = getattr(self.tree_cache, "tp_group", None)
+            if tp_g is not None:
+                active_cache_groups = [tp_g]
+        coalesce_linker = (
+            linker is not None
+            and hasattr(linker, "prepare_poll_window")
+            and not getattr(self.tree_cache, "work_list", None)
+            and (
+                (len(active_cache_groups) == 1 and active_cache_groups[0] is gloo_group)
+                or (
+                    not active_cache_groups
+                    and torch.distributed.get_world_size(group=gloo_group) <= 1
+                )
+            )
+        )
+        if need_hicache and not coalesce_linker:
+            self.tree_cache.check_hicache_events()
+
+        drain_entries = (
+            [item[0] for item in transfer._deferred_releases]
+            if transfer._deferred_releases
+            else ()
+        )
+        drain_enc, drain_dig = encode_queue_check("drain", drain_entries)
+        resume_enc, resume_dig = encode_queue_check(
+            "resume", prealloc.retracted_queue, None
+        )
+        handshake_enc, handshake_dig = encode_queue_check(
+            "handshake", prealloc.queue, None, None, None
+        )
+        transfer_enc, transfer_dig = encode_queue_check(
+            "transfer", transfer.queue, None
+        )
+        needs_full_prealloc = bool(prealloc.pending_reqs) or (
+            self.enable_priority_scheduling and len(prealloc.queue) > 1
+        )
+        payload = [
+            *drain_enc,
+            *resume_enc,
+            *handshake_enc,
+            *transfer_enc,
+            -int(needs_full_prealloc),
+        ]
+        if coalesce_linker:
+            loads, ready, linker_local = linker.prepare_poll_window(64)
+            payload.extend(linker_local)
+
+        reduced = reduce_coalesced_min(gloo_group, payload)
+
+        if coalesce_linker:
+            if linker.apply_poll_window(loads, ready, reduced[41:106], 64):
+                linker.poll_completions(_initial_loads=0)
+
+        if verify_queue_bounds(reduced[0:10], drain_dig, "drain") > 0:
+            transfer.resolve_deferred_releases(_skip_check=True)
+
+        if verify_queue_bounds(reduced[10:20], resume_dig, "resume") > 0:
+            resumed_reqs = prealloc.resume_retracted_reqs(_skip_check=True)
+            self.waiting_queue.extend(resumed_reqs)
+            if len(prealloc.retracted_queue) > 0:
+                return
+
+        if not hasattr(self, "polling_count"):
+            self.polling_count = 0
+            self.polling_interval = get_disagg().disaggregation_decode_polling_interval
+
+        self.polling_count = (self.polling_count + 1) % self.polling_interval
+        if self.polling_count % self.polling_interval != 0:
+            return
+
+        any_full_prealloc = reduced[40] < 0
+
+        def _run_prealloc() -> bool:
+            if any_full_prealloc:
+                req_conns, _ = prealloc.pop_preallocated()
+            else:
+                if verify_queue_bounds(reduced[20:30], handshake_dig, "handshake") > 0:
+                    req_conns, _ = prealloc.pop_preallocated(
+                        _skip_handshake_check=True
+                    )
+                else:
+                    prealloc._cancel_prefill_dp_rank_queries()
+                    req_conns = ()
+            if req_conns:
+                transfer.extend(req_conns)
+                return True
+            return False
+
+        host_thresh = get_disagg().disaggregation_decode_host_receive_threshold
+        transfer_mutated = False
+        if host_thresh == 0:
+            transfer_mutated = _run_prealloc()
+
+        if transfer_mutated:
+            transferred_reqs = transfer.pop_transferred()
+        elif verify_queue_bounds(reduced[30:40], transfer_dig, "transfer") > 0:
+            transferred_reqs = transfer.pop_transferred(_skip_check=True)
+        else:
+            transferred_reqs = ()
+
+        if transferred_reqs:
+            if self.enable_hisparse:
+                for req in transferred_reqs:
+                    self.hisparse_coordinator.admit_request_direct(req)
+            self.waiting_queue.extend(transferred_reqs)
+
+        if host_thresh > 0:
+            _run_prealloc()
+
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_decode_queue(self: Scheduler):
         # Direct-linker writes continue with restore disabled. Poll once per
         # step before any rank-local admission, retraction or capacity gates.
-        if self.enable_decode_hicache or (
+        need_hicache = self.enable_decode_hicache or (
             "metax" in torch.__version__
             and getattr(self.tree_cache, "linker", None) is not None
             and os.environ.get("SGLANG_METAX_PD_DIRECT_LINKER_RESTORE") != "1"
+        )
+        if (
+            os.environ.get("ELASTIC_DECODE_FAST_QUEUE_POLL") == "1"
+            and get_parallel().pp_size == 1
+            and not get_disagg().disaggregation_decode_enable_offload_kvcache
         ):
+            self._process_decode_queue_fast(need_hicache)
+            return
+
+        if need_hicache:
             self.tree_cache.check_hicache_events()
 
         if get_disagg().disaggregation_decode_enable_offload_kvcache:

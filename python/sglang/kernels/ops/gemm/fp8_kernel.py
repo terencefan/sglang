@@ -787,6 +787,11 @@ def w8a8_mxfp8_matmul_deepgemm(
 
 
 def _c550_small_m_config(m, n, k, block_n, block_k):
+    max_m = (
+        32
+        if os.getenv("PD_ROLE", "").lower() == "prefill"
+        else int(os.getenv("SGLANG_C550_FP8_MAX_M", "32"))
+    )
     if (
         not _MACA_BF16_DOT.value
         or os.getenv("SGLANG_C550_FP8_SMALL_M") != "1"
@@ -794,7 +799,7 @@ def _c550_small_m_config(m, n, k, block_n, block_k):
             os.getenv("PD_ROLE", "").lower() == "prefill"
             and os.getenv("SGLANG_C550_PREFILL_FP8_SMALL_M") != "1"
         )
-        or not 1 <= m <= 32
+        or not 1 <= m <= max_m
         or (block_n, block_k) != (32, 32)
         or n % 32
         or k % 32
@@ -811,11 +816,11 @@ def _c550_small_m_config(m, n, k, block_n, block_k):
     ):
         splits *= 2
     return {
-        "BLOCK_SIZE_M": 16 if m <= 16 else 32,
+        "BLOCK_SIZE_M": 16 if m <= 16 else (32 if m <= 64 else 64),
         "BLOCK_SIZE_N": 32,
         "BLOCK_SIZE_K": 32,
         "GROUP_SIZE_M": 1,
-        "num_warps": 2,
+        "num_warps": 2 if m <= 32 else 4,
         "num_stages": 2,
         "SPLIT_K": splits,
     }

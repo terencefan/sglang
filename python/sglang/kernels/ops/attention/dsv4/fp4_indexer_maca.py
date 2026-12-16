@@ -546,7 +546,8 @@ def shared_logits(
 def direct_slots_enabled(q, req, mapping, ratio):
     return (
         os.environ.get("SGLANG_C550_DIRECT_INDEX") == "1"
-        and q.shape[0] in (8, 16, 24, 32)
+        and 8 <= q.shape[0] <= 128
+        and q.shape[0] % 8 == 0
         and q.shape[1:] == (32, 128)
         and req.numel() == q.shape[0]
         and mapping.stride(1) == 1

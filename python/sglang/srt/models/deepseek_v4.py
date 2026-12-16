@@ -3282,7 +3282,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                     or (
                         "metax" in torch.__version__
                         and os.environ.get("SGLANG_C550_HC_NORM") == "1"
-                        and 0 < x.shape[0] <= 32
+                        and 0 < x.shape[0] <= 256
                     )
                 )
                 and x.is_cuda
@@ -3389,7 +3389,7 @@ class DeepseekV4DecoderLayer(nn.Module):
                 (
                     "metax" in torch.__version__
                     and os.environ.get("SGLANG_C550_HC_SINKHORN") == "1"
-                    and 0 < x.shape[0] <= 32
+                    and 0 < x.shape[0] <= 256
                     and x.shape[1:] == (4, 5120)
                     and self.hc_mult == 4
                     and self.hc_sinkhorn_iters == 20

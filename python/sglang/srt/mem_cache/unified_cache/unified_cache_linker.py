@@ -607,40 +607,60 @@ class UnifiedCacheLinkerWrapper:
             count += 1
         return count
 
-    def poll_completions(self) -> None:
+    def prepare_poll_window(
+        self, width: int = 64, *, loads_override: int | None = None
+    ) -> tuple[int, list[int], list[int]]:
+        loads = self.num_completed_loads() if loads_override is None else loads_override
+        ready = self.take_completed_offloads(self.num_completed_offloads(width))
+        local = [loads, *ready] + [-1] * (width - len(ready))
+        return loads, ready, local
+
+    def apply_poll_window(
+        self,
+        loads: int,
+        ready: list[int],
+        reduced_vote: Sequence[int],
+        width: int = 64,
+    ) -> bool:
+        """Apply one reduced FIFO window; return True when another window is needed."""
+        load_count, *results = [int(v) for v in reduced_vote]
+        count = results.index(-1) if -1 in results else width
+        # A malformed collective must never publish an unconfirmed write.
+        if (
+            not 0 <= load_count <= loads
+            or count > len(ready)
+            or any(not 0 <= results[i] <= ready[i] for i in range(count))
+            or results[count:] != [-1] * (width - count)
+        ):
+            local = [loads, *ready] + [-1] * (width - len(ready))
+            raise RuntimeError(
+                f"Invalid linker MIN: local={local}, "
+                f"pending={len(self.pending_offloads)}, reduced={list(reduced_vote)}"
+            )
+        self.drain_loads(load_count)
+        self.commit_completed_offloads([bool(r) for r in results[:count]])
+        return count >= width
+
+    def poll_completions(self, *, _initial_loads: int | None = None) -> None:
         """Vote on a fixed FIFO window, never use a peer count to pop local I/O."""
         # MIN selects waiting (-1) before failed (0) before successful (1).
         # A fast rank keeps staged results and locks across polls. Only a full
         # common window triggers another round, including on an exact multiple.
         width = 64
-        loads = self.num_completed_loads()
+        loads_override = _initial_loads
         while True:
-            ready = self.take_completed_offloads(self.num_completed_offloads(width))
-            local = [loads, *ready] + [-1] * (width - len(ready))
+            loads, ready, local = self.prepare_poll_window(
+                width, loads_override=loads_override
+            )
             vote = torch.tensor(
                 local,
                 dtype=torch.int32,
                 device="cpu",
             )
             self.cache._all_reduce_attn_groups(vote, torch.distributed.ReduceOp.MIN)
-            load_count, *results = vote.tolist()
-            count = results.index(-1) if -1 in results else width
-            # A malformed collective must never publish an unconfirmed write.
-            if (
-                not 0 <= load_count <= loads
-                or count > len(ready)
-                or any(not 0 <= results[i] <= ready[i] for i in range(count))
-                or results[count:] != [-1] * (width - count)
-            ):
-                raise RuntimeError(
-                    f"Invalid linker MIN: local={local}, "
-                    f"pending={len(self.pending_offloads)}, reduced={vote.tolist()}"
-                )
-            self.drain_loads(load_count)
-            self.commit_completed_offloads([bool(r) for r in results[:count]])
-            if count < width:
+            if not self.apply_poll_window(loads, ready, vote.tolist(), width):
                 return
-            loads = 0
+            loads_override = 0
 
     def num_completed_loads(self) -> int:
         return self.cache_linker.num_completed_loads()

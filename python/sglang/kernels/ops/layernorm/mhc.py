@@ -2815,7 +2815,7 @@ def hc_combine_head(x_flat: torch.Tensor, pre: torch.Tensor, hc: int) -> torch.T
         and os.environ.get("SGLANG_C550_HC_HEAD") == "1"
         and x_flat.dtype == torch.bfloat16
         and x_flat.stride(1) == 1
-        and 0 < x_flat.shape[0] <= 32
+        and 0 < x_flat.shape[0] <= 256
     )
     return hc_combine(x_flat if direct else x_flat.float(), pre, hc, x_flat.dtype)
 

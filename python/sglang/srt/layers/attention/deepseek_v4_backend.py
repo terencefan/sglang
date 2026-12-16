@@ -3588,11 +3588,27 @@ class DeepseekV4AttnBackend(
         )
 
     def _c550_small_verify(self, forward_batch, rows):
+        max_rows = int(os.getenv("SGLANG_C550_SPARSE_UNPAD_MAX_ROWS", "24"))
         return (
             self.is_dsv41
             and forward_batch.forward_mode.is_target_verify()
             and self.speculative_num_draft_tokens == 8
-            and rows in (8, 16, 24)
+            and 8 <= rows <= max_rows
+            and rows % 8 == 0
+            and rows == forward_batch.batch_size * 8
+            and getattr(
+                getattr(forward_batch, "spec_info", None), "ragged_verify_layout", None
+            )
+            is None
+        )
+
+    def _c550_verify8_batch(self, forward_batch, rows):
+        return (
+            self.is_dsv41
+            and forward_batch.forward_mode.is_target_verify()
+            and self.speculative_num_draft_tokens == 8
+            and 8 <= rows <= 256
+            and rows % 8 == 0
             and rows == forward_batch.batch_size * 8
             and getattr(
                 getattr(forward_batch, "spec_info", None), "ragged_verify_layout", None
@@ -3813,14 +3829,14 @@ class DeepseekV4AttnBackend(
             )
             if use_maca_selected_fp8:
                 from sglang.kernels.ops.attention.dsv4.maca_fp8_sparse_decode import decode
-                small_verify = self._c550_small_verify(forward_batch, q.shape[0])
-                dedup = small_verify and os.environ.get("SGLANG_C550_SMALL_DEDUP") in (
-                    "generic", "shared", "triton"
+                verify8 = self._c550_verify8_batch(forward_batch, q.shape[0])
+                dedup = verify8 and os.environ.get("SGLANG_C550_SMALL_DEDUP") in (
+                    "generic", "shared", "shared_all", "triton"
                 )
                 o = decode(
                     verify_tokens=8 if dedup else 1,
-                    output_only=small_verify and (
-                        os.environ.get("SGLANG_C550_ATTN_OUT") == "1"
+                    output_only=(
+                        (verify8 and os.environ.get("SGLANG_C550_ATTN_OUT") == "1")
                         or self.c550_unpad_verify(forward_batch, q.shape[0], q.shape[2])
                     ),
                     q=q, k_cache=swa_k_cache, indices=swa_page_indices,
