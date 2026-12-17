@@ -1271,7 +1271,7 @@ def test_mooncake_rdma_ep_cap_defaults_and_respects_override(monkeypatch):
     ms_src = (
         PYTHON_ROOT / "sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py"
     ).read_text()
-    assert 'DEFAULT_SGLANG_MC_MAX_EP_PER_CTX = "180"' in mte_src
+    assert 'DEFAULT_SGLANG_MC_MAX_EP_PER_CTX = "512"' in mte_src
     assert "ensure_mooncake_rdma_ep_cap()" in mte_src
     assert '"MC_MAX_EP_PER_CTX"' in ms_src
 
@@ -1288,13 +1288,13 @@ def test_mooncake_rdma_ep_cap_defaults_and_respects_override(monkeypatch):
 
     monkeypatch.delenv("MC_MAX_EP_PER_CTX", raising=False)
     monkeypatch.delenv("SGLANG_MOONCAKE_MAX_EP_PER_CTX", raising=False)
-    assert ns["ensure_mooncake_rdma_ep_cap"]() == "180"
-    assert os.environ["MC_MAX_EP_PER_CTX"] == "180"
+    assert ns["ensure_mooncake_rdma_ep_cap"]() == "512"
+    assert os.environ["MC_MAX_EP_PER_CTX"] == "512"
 
-    # Explicit host store override (e.g. 256 for store.py) must NOT be clobbered
-    monkeypatch.setenv("MC_MAX_EP_PER_CTX", "256")
-    assert ns["ensure_mooncake_rdma_ep_cap"]() == "256"
-    assert os.environ["MC_MAX_EP_PER_CTX"] == "256"
+    # Explicit host store override (e.g. 384 for store.py) must NOT be clobbered
+    monkeypatch.setenv("MC_MAX_EP_PER_CTX", "384")
+    assert ns["ensure_mooncake_rdma_ep_cap"]() == "384"
+    assert os.environ["MC_MAX_EP_PER_CTX"] == "384"
 
 
 def test_mooncake_kv_manager_retires_superseded_and_dead_probe_sessions(monkeypatch):

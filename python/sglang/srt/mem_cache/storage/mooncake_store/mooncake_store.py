@@ -273,7 +273,7 @@ class MooncakeBaseStore:
     def _import_mooncake_store(self):
         os.environ.setdefault(
             "MC_MAX_EP_PER_CTX",
-            os.environ.get("SGLANG_MOONCAKE_MAX_EP_PER_CTX", "180"),
+            os.environ.get("SGLANG_MOONCAKE_MAX_EP_PER_CTX", "512"),
         )
         try:
             from mooncake.store import MooncakeDistributedStore
