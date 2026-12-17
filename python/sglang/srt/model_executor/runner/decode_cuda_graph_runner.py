@@ -406,7 +406,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else self.max_bs * self.captured_req_width
         )
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
-        self._mx_max_bs = max(0, int(os.environ.get("SGLANG_C550_MX_MAX_BS", "16")))
+        self._mx_max_bs = max(0, int(os.environ.get("SGLANG_C550_MX_MAX_BS", "24")))
         self._mx_tiers = (
             (("mx64", 65536), ("mx128", 131072))
             if os.environ.get("SGLANG_C550_MX64") == "1"
@@ -1200,7 +1200,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                             not self.model_runner.is_draft_worker
                             and self.captured_req_width == 8
                             and not self.ragged_verify_mode
-                            and 1 <= bs <= getattr(self, "_mx_max_bs", 16)
+                            and 1 <= bs <= getattr(self, "_mx_max_bs", 24)
                             and attention_variant is None
                         ):
                             from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
@@ -1598,7 +1598,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 and self.captured_req_width == 8
                 and not self.ragged_verify_mode
                 and key.attention_variant is None
-                and key.size <= getattr(self, "_mx_max_bs", 16)
+                and key.size <= getattr(self, "_mx_max_bs", 24)
                 and forward_batch.forward_mode.is_target_verify()
             ):
                 for mx_variant, mx_cols in getattr(

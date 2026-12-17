@@ -3440,9 +3440,12 @@ class SchedulerDisaggregationDecodeMixin:
         idle_interval = max(
             1, int(os.environ.get("ELASTIC_DECODE_IDLE_POLL_INTERVAL", "4"))
         )
+        wait_interval = max(
+            1, int(os.environ.get("ELASTIC_DECODE_WAIT_POLL_INTERVAL", "1"))
+        )
         ingested_count = getattr(self, "_disagg_ingested_count", None)
         if (
-            idle_interval > 1
+            (idle_interval > 1 or wait_interval > 1)
             and ingested_count == 0
             and getattr(self, "_fast_idle_skip_remaining", 0) > 0
         ):
@@ -3545,11 +3548,10 @@ class SchedulerDisaggregationDecodeMixin:
         if coalesce_linker:
             loads, ready, linker_local = linker.prepare_poll_window(64)
 
-        local_has_any_work = bool(
+        local_has_non_prealloc_work = bool(
             drain_entries
             or prealloc.retracted_queue
             or prealloc.pending_reqs
-            or prealloc.queue
             or transfer.queue
             or getattr(self.tree_cache, "work_list", None)
             or (need_hicache and not coalesce_linker)
@@ -3563,6 +3565,11 @@ class SchedulerDisaggregationDecodeMixin:
                 )
             )
         )
+        local_work_code = (
+            -2
+            if local_has_non_prealloc_work
+            else (-1 if prealloc.queue else 0)
+        )
 
         payload = [
             *drain_enc,
@@ -3573,7 +3580,7 @@ class SchedulerDisaggregationDecodeMixin:
             *h_polls_padded,
             *h_aborts_padded,
             *t_polls_padded,
-            -int(local_has_any_work),
+            local_work_code,
         ]
         if coalesce_linker:
             payload.extend(linker_local)
@@ -3670,14 +3677,36 @@ class SchedulerDisaggregationDecodeMixin:
             self.waiting_queue.extend(transferred_reqs)
 
         if host_thresh > 0:
-            _run_prealloc()
+            transfer_mutated = _run_prealloc()
 
-        if (
-            idle_interval > 1
-            and consensus_all_idle
-            and ingested_count is not None
-        ):
-            self._fast_idle_skip_remaining = idle_interval - 1
+        if ingested_count is not None:
+            if idle_interval > 1 and consensus_all_idle:
+                self._fast_idle_skip_remaining = idle_interval - 1
+            elif (
+                wait_interval > 1
+                and reduced[89] == -1
+                and not any_full_prealloc
+                and not transfer_mutated
+                and not transferred_reqs
+                and reduced[30] == 0
+                and reduced[35] == 0
+            ):
+                wait_h_len = -int(reduced[25])
+                if (
+                    0 < wait_h_len <= poll_window
+                    and reduced[20] == wait_h_len
+                    and getattr(prealloc, "pp_size", 1) == 1
+                    and all(
+                        p
+                        in (
+                            int(KVPoll.Bootstrapping),
+                            int(KVPoll.WaitingForInput),
+                        )
+                        for p in reduced[41 : 41 + wait_h_len]
+                    )
+                    and all(a == 1 for a in reduced[57 : 57 + wait_h_len])
+                ):
+                    self._fast_idle_skip_remaining = wait_interval - 1
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_decode_queue(self: Scheduler):

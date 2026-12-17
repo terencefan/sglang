@@ -1,4 +1,4 @@
-"""Round-3 & Round-4 MetaX C550 Decode optimizations."""
+"""Round-3, Round-4 & Round-5 MetaX C550 Decode optimizations."""
 
 from __future__ import annotations
 
@@ -50,8 +50,14 @@ def extract_functions(rel_path: str, *names: str, extra_globals=None):
 
 @pytest.fixture
 def load_cpu_triton(monkeypatch):
+    import types
+
     monkeypatch.syspath_prepend(str(ROOT.parent))
     monkeypatch.setenv("TRITON_INTERPRET", "1")
+    fake_ipython = types.ModuleType("IPython")
+    fake_ipython_display = types.SimpleNamespace(HTML=object, display=lambda *_: None)
+    monkeypatch.setitem(sys.modules, "IPython", fake_ipython)
+    monkeypatch.setitem(sys.modules, "IPython.display", fake_ipython_display)
     from triton.language import standard
 
     for module in (tl, standard):
@@ -635,3 +641,446 @@ def test_r4_mx64_mx128_bs16_and_multitile_full_grouped(monkeypatch):
         assert not mt._use_grouped(ids, 384)
         monkeypatch.setenv("SGLANG_C550_MULTITILE_FULL_GROUPED", "1")
         assert mt._use_grouped(ids, 384)
+
+
+def test_r5_base_logits_dtype_fp8_fallback():
+    fn = extract_functions(
+        "srt/speculative/dspark_components/dspark_draft_sampler.py",
+        "_base_logits_dtype",
+    )._base_logits_dtype
+
+    class FakeMarkov:
+        def __init__(self, dtype):
+            self._p = torch.zeros(1, dtype=dtype)
+
+        def parameters(self):
+            return iter([self._p])
+
+    for head_dtype, markov_dtype, expected in (
+        (torch.float8_e4m3fn, torch.bfloat16, torch.bfloat16),
+        (torch.int8, torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32, torch.bfloat16),
+        (torch.float16, torch.bfloat16, torch.float16),
+        (torch.float32, torch.bfloat16, torch.float32),
+    ):
+        model = NS(
+            lm_head=NS(weight=torch.zeros((4, 4), dtype=head_dtype)),
+            markov_head=FakeMarkov(markov_dtype),
+        )
+        assert fn(model) == expected
+
+
+def test_r5_sharded_sample_step_matches_full_vocab_gumbel_and_greedy(
+    load_cpu_triton,
+):
+    sg = load_cpu_triton("kernels/ops/speculative/dspark/sharded_greedy.py")
+    dm = load_cpu_triton("kernels/ops/speculative/dspark/dspark_draft_model.py")
+
+    gen = torch.Generator().manual_seed(20261217)
+    world_size = 8
+    per_partition = 640
+    bs = 6
+
+    for vocab, org_widths in (
+        (5000, [640] * 7 + [520]),
+        (4480, [640] * 7 + [0]),  # empty final TP shard
+    ):
+        base_shards = [
+            torch.randn((bs, per_partition), generator=gen, dtype=torch.bfloat16)
+            for _ in range(world_size)
+        ]
+        bias_shards = [
+            torch.randn((bs, w), generator=gen, dtype=torch.bfloat16)
+            for w in org_widths
+        ]
+        # Mask one slice to -inf on row 2 and all-(-inf) degenerate row 5
+        bias_shards[0][2, :100] = -float("inf")
+        for r in range(world_size):
+            base_shards[r][5, :] = -float("inf")
+            if org_widths[r] > 0:
+                bias_shards[r][5, :] = -float("inf")
+
+        noise_shards = [
+            torch.empty((bs, max(1, w)), dtype=torch.float32).exponential_(
+                1.0, generator=gen
+            )
+            for w in org_widths
+        ]
+        temperatures = torch.tensor(
+            [0.6, 1.0, 0.35, 1.25, 0.8, 0.6], dtype=torch.float32
+        )
+        greedy_mask = torch.tensor(
+            [False, True, False, False, True, False], dtype=torch.bool
+        )
+
+        # First compute per-rank partial summaries and assemble gathered tensor
+        step_outs = []
+        starts = []
+        cur = 0
+        for w in org_widths:
+            starts.append(cur)
+            cur += w
+
+        # Simulate the 8-rank all_gather inside sharded_sample_step
+        captured_locals = []
+        for r in range(world_size):
+            out_step = torch.empty((bs, per_partition), dtype=torch.bfloat16)
+            step_outs.append(out_step)
+
+            def _capture_only(local_part):
+                captured_locals.append(local_part.clone())
+                # Return dummy 1-rank shape for first pass
+                return local_part
+
+            sg.sharded_sample_step(
+                bias_shards[r],
+                base_shards[r],
+                temperatures=temperatures,
+                greedy_mask=greedy_mask,
+                exp_noise_local=noise_shards[r],
+                group=NS(world_size=1),
+                vocab_start=starts[r],
+                step_local_out=out_step,
+                gather=_capture_only,
+            )
+
+        stacked_all = torch.cat(captured_locals, dim=0)
+        tokens_per_rank = []
+        for r in range(world_size):
+            out_step = torch.empty((bs, per_partition), dtype=torch.bfloat16)
+            tok = sg.sharded_sample_step(
+                bias_shards[r],
+                base_shards[r],
+                temperatures=temperatures,
+                greedy_mask=greedy_mask,
+                exp_noise_local=noise_shards[r],
+                group=NS(world_size=world_size),
+                vocab_start=starts[r],
+                step_local_out=out_step,
+                gather=lambda _local: stacked_all,
+            )
+            assert torch.equal(out_step, step_outs[r])
+            tokens_per_rank.append(tok)
+
+        for r in range(1, world_size):
+            assert torch.equal(tokens_per_rank[0], tokens_per_rank[r])
+
+        # Assemble full BF16 corrected logits & full noise and compare against reference
+        full_logits = torch.cat(
+            [step_outs[r][:, : org_widths[r]] for r in range(world_size)], dim=-1
+        )
+        assert full_logits.shape == (bs, vocab)
+        full_noise = torch.cat(
+            [noise_shards[r][:, : org_widths[r]] for r in range(world_size)], dim=-1
+        )
+        ref = dm.sample_step_tokens_triton(
+            step_logits=full_logits.float().contiguous(),
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+            exp_noise=full_noise.contiguous(),
+        )
+        assert torch.equal(tokens_per_rank[0], ref)
+
+
+def test_r5_accept_sampling_from_logits_triton_exact_parity_and_coalesced_sync(
+    load_cpu_triton, monkeypatch
+):
+    import types
+
+    fake_dflash_utils = types.ModuleType("sglang.srt.speculative.dflash_utils")
+    fake_dflash_utils._get_or_create_chain_verify_buffers = None
+    fake_dflash_utils.build_dflash_verify_target_probs = None
+    fake_dflash_utils.compute_dflash_correct_drafts_and_bonus = None
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.speculative.dflash_utils", fake_dflash_utils
+    )
+    acc = load_cpu_triton("kernels/ops/speculative/dspark/dspark_accept.py")
+    rej = load_cpu_triton("kernels/ops/speculative/reject_sampling.py")
+
+    gen = torch.Generator().manual_seed(20261218)
+    bs, num_slots, gamma, vocab = 8, 8, 7, 4500
+    candidates = torch.randint(0, vocab, (bs, num_slots), generator=gen)
+    target_logits = torch.randn(
+        (bs * num_slots, vocab), generator=gen, dtype=torch.bfloat16
+    )
+    draft_logits = torch.randn(
+        (bs, gamma, vocab), generator=gen, dtype=torch.bfloat16
+    )
+
+    # Row 0: force target logits on draft candidates very high -> all 7 accepted
+    for s in range(gamma):
+        tok = int(candidates[0, s + 1])
+        target_logits[0 * num_slots + s, tok] = 20.0
+        draft_logits[0, s, tok] = 2.0
+
+    # Row 5: degenerate all-(-inf) draft row 0 -> NaN draft probs -> must reject & resample p
+    draft_logits[5, 0, :] = -float("inf")
+
+    # Row 6 & 7: high target acceptance to exercise cutoff_verify_lens trimming & non-trimming
+    for b in (6, 7):
+        for s in range(gamma):
+            tok = int(candidates[b, s + 1])
+            target_logits[b * num_slots + s, tok] = 20.0
+            draft_logits[b, s, tok] = 1.0
+
+    t_temps = torch.tensor(
+        [0.6, 0.7, 1.0, 0.45, 1.3, 0.6, 0.6, 0.8], dtype=torch.float32
+    )
+    d_temps = t_temps.clone()
+    uni = torch.rand((bs, gamma), generator=gen, dtype=torch.float32)
+    uni_final = torch.rand((bs,), generator=gen, dtype=torch.float32)
+    cutoff_options = (
+        None,
+        torch.tensor([8, 8, 8, 8, 8, 8, 3, 8], dtype=torch.int64),
+    )
+
+    for cutoff in cutoff_options:
+        got_len, got_bonus, got_trim = acc.accept_sampling_from_logits_triton(
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_logits=draft_logits,
+            target_temperatures=t_temps,
+            draft_temperatures=d_temps,
+            gamma=gamma,
+            verify_num_draft_tokens=num_slots,
+            cutoff_verify_lens=cutoff,
+            uniform_samples=uni,
+            uniform_samples_final=uni_final,
+        )
+        assert got_len.dtype == torch.int32
+        assert got_bonus.dtype == torch.int64
+        assert got_trim.dtype == torch.int32
+        assert hasattr(got_len, "_coalesced_tp_sync_buf")
+        assert got_len._coalesced_tp_sync_buf.shape == (2, bs)
+
+        # Reference via SoftmaxTemp + chain_speculative_sampling_triton + CapCorrectLen
+        target_probs = acc.softmax_temp(
+            logits=target_logits,
+            temperatures=t_temps,
+            rows_per_request=num_slots,
+        ).view(bs, num_slots, vocab)
+        draft_probs = acc.softmax_temp(
+            logits=draft_logits.view(bs * gamma, vocab),
+            temperatures=d_temps,
+            rows_per_request=gamma,
+        ).view(bs, gamma, vocab)
+
+        retrieve_index = torch.arange(
+            bs * num_slots, dtype=torch.int64
+        ).view(bs, num_slots)
+        dummy_nav = torch.zeros_like(retrieve_index)
+        predicts = torch.empty((bs * num_slots,), dtype=torch.int32)
+        accept_index = torch.empty((bs, num_slots), dtype=torch.int32)
+        accept_token_num = torch.empty((bs,), dtype=torch.int32)
+
+        rej.chain_speculative_sampling_triton(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_token_num,
+            candidates=candidates,
+            retrive_index=retrieve_index,
+            retrive_next_token=dummy_nav,
+            retrive_next_sibling=dummy_nav,
+            uniform_samples=uni,
+            uniform_samples_for_final_sampling=uni_final,
+            target_probs=target_probs,
+            draft_probs=draft_probs,
+            threshold_single=1.0,
+            threshold_acc=1.0,
+            deterministic=True,
+        )
+        ref_len = accept_token_num
+        if cutoff is not None:
+            ref_len, ref_trim = acc.cap_correct_len(
+                correct_len=ref_len, verify_lens=cutoff
+            )
+        else:
+            ref_trim = torch.zeros_like(ref_len)
+        row_ids = torch.arange(bs, dtype=torch.long)
+        accept_pos = accept_index[row_ids, ref_len.to(torch.long)].to(torch.long)
+        ref_bonus = predicts[accept_pos].to(torch.int64)
+
+        assert torch.equal(got_len, ref_len)
+        assert torch.equal(got_trim, ref_trim)
+        assert torch.equal(got_bonus, ref_bonus)
+        if cutoff is not None:
+            # Verify row 6 actually trimmed 7 -> 2 and kept candidates[6, 3]
+            assert int(got_len[6]) == 2 and int(got_trim[6]) == 5
+            assert int(got_bonus[6]) == int(candidates[6, 3])
+        assert int(got_len[0]) == gamma
+        assert int(got_len[5]) == 0
+
+    # Verify SpecTpSync broadcasts coalesced_buf in 1 collective (and propagates rank-0 values)
+    from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
+
+    bcasts = []
+    fake_tp_group = NS(
+        world_size=8,
+        rank_in_group=1,
+        broadcast=lambda tensor, src=0: (
+            bcasts.append((tuple(tensor.shape), tensor.dtype, src)),
+            tensor[0].fill_(99),
+            tensor[1].view(torch.int32)[:bs].fill_(3),
+            tensor[1].view(torch.int32)[bs:].fill_(1),
+        ),
+    )
+    tp_sync = SpecTpSync(fake_tp_group)
+    got_len, got_bonus, got_trim = acc.accept_sampling_from_logits_triton(
+        candidates=candidates,
+        target_logits=target_logits,
+        draft_logits=draft_logits,
+        target_temperatures=t_temps,
+        draft_temperatures=d_temps,
+        gamma=gamma,
+        verify_num_draft_tokens=num_slots,
+        cutoff_verify_lens=None,
+        uniform_samples=uni,
+        uniform_samples_final=uni_final,
+    )
+    tp_sync.sync(SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE, got_len._coalesced_tp_sync_buf)
+    assert bcasts == [((2, bs), torch.int64, 0)]
+    assert torch.all(got_bonus == 99)
+    assert torch.all(got_len == 3)
+    assert torch.all(got_trim == 1)
+
+
+def test_r5_bs24_direct_indexer_mx_graphs_and_prealloc_wait_skip(
+    load_cpu_triton, monkeypatch
+):
+    # 1) Direct FP4 indexer gate now covers bs=18..32 (rows=144..256)
+    op = load_cpu_triton(ATTN + "fp4_indexer_maca.py")
+    monkeypatch.setenv("SGLANG_C550_DIRECT_INDEX", "1")
+    for bs in (18, 20, 22, 24, 32):
+        rows = bs * 8
+        q = torch.zeros((rows, 32, 128), dtype=torch.bfloat16)
+        req = torch.arange(bs, dtype=torch.int64).repeat_interleave(8)
+        mapping = torch.zeros((bs, 256), dtype=torch.int32)
+        assert op.direct_slots_enabled(q, req, mapping, 2)
+        block, grid_y = op._direct_grid(rows, 1024)
+        assert block == 64 and grid_y == min(16, 1024 // bs)
+
+    # 2) Active prealloc-waiting consensus skip (ELASTIC_DECODE_WAIT_POLL_INTERVAL=2)
+    dc = _load_consensus(monkeypatch)
+    gloo = object()
+    all_reduces = []
+    peer_override = {}
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 8)
+    monkeypatch.setattr(dc.dist, "get_world_size", lambda g=None, group=None: 8)
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        all_reduces.append((group, tensor.numel()))
+        if peer_override:
+            peer = tensor.clone()
+            for idx, val in peer_override.items():
+                peer[idx] = val
+            tensor.copy_(torch.minimum(tensor, peer))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(dc.dist, "all_reduce", fake_all_reduce)
+
+    class FakeAbort:
+        pass
+
+    class FakeKVPoll:
+        Failed = 0
+        Bootstrapping = 1
+        WaitingForInput = 2
+        Transferring = 3
+        Success = 4
+
+    decode_fns = extract_functions(
+        "srt/disaggregation/decode.py",
+        "_process_decode_queue_fast",
+        extra_globals={
+            "encode_queue_check": dc.encode_queue_check,
+            "reduce_coalesced_min": dc.reduce_coalesced_min,
+            "verify_queue_bounds": dc.verify_queue_bounds,
+            "KVPoll": FakeKVPoll,
+            "FINISH_ABORT": FakeAbort,
+            "_poll_with_failure_injection": lambda pollers: [int(p.poll()) for p in pollers],
+            "_apply_metadata_gate": lambda *_: None,
+            "get_disagg": lambda: NS(
+                disaggregation_decode_polling_interval=1,
+                disaggregation_decode_host_receive_threshold=0,
+                disaggregation_decode_enable_offload_kvcache=False,
+            ),
+            "get_parallel": lambda: NS(pp_size=1),
+            "Scheduler": object,
+        },
+    )
+
+    h_req = NS(
+        req=NS(rid="h_wait", bootstrap_room=77, finished_reason=None),
+        is_rebootstrap=False,
+        host_staged=False,
+        kv_receiver=NS(poll=lambda: FakeKVPoll.WaitingForInput),
+    )
+    prealloc = NS(
+        gloo_group=gloo,
+        pp_size=1,
+        retracted_queue=[],
+        queue=[h_req],
+        pending_reqs=[],
+        pop_preallocated=lambda **_kw: ([], []),
+        _cancel_prefill_dp_rank_queries=lambda: None,
+    )
+    transfer = NS(
+        gloo_group=gloo,
+        enable_staging=False,
+        metadata_buffers=[1],
+        queue=[],
+        _deferred_releases=[],
+        pop_transferred=lambda **_kw: [],
+        extend=lambda reqs: transfer.queue.extend(reqs),
+    )
+    sched = NS(
+        disagg_decode_prealloc_queue=prealloc,
+        disagg_decode_transfer_queue=transfer,
+        tree_cache=NS(
+            linker=None,
+            work_list=[],
+            attn_cp_group=None,
+            attn_tp_group=gloo,
+            tp_group=gloo,
+            tp_world_size=8,
+        ),
+        enable_decode_hicache=False,
+        enable_priority_scheduling=False,
+        enable_hisparse=False,
+        waiting_queue=[],
+        _disagg_ingested_count=0,
+    )
+
+    monkeypatch.setenv("ELASTIC_DECODE_WAIT_POLL_INTERVAL", "2")
+    decode_fns._process_decode_queue_fast(sched, False)
+    assert len(all_reduces) == 1
+    assert sched._fast_idle_skip_remaining == 1
+
+    # Next step skips the Gloo all_reduce cleanly
+    decode_fns._process_decode_queue_fast(sched, False)
+    assert len(all_reduces) == 1
+    assert sched._fast_idle_skip_remaining == 0
+
+    # Following step polls again and arms 1-step skip
+    decode_fns._process_decode_queue_fast(sched, False)
+    assert len(all_reduces) == 2
+    assert sched._fast_idle_skip_remaining == 1
+
+    # Instant wakeup when _disagg_ingested_count > 0!
+    sched._disagg_ingested_count = 1
+    decode_fns._process_decode_queue_fast(sched, False)
+    assert len(all_reduces) == 3
+    assert sched._fast_idle_skip_remaining == 1
+
+    # Consume the 1 skip step after the immediate poll
+    sched._disagg_ingested_count = 0
+    decode_fns._process_decode_queue_fast(sched, False)
+    assert len(all_reduces) == 3
+    assert sched._fast_idle_skip_remaining == 0
+
+    # If peer rank has non-prealloc work (local_work_code == -2 at index 89), do NOT skip!
+    peer_override[89] = -2
+    decode_fns._process_decode_queue_fast(sched, False)
+    assert len(all_reduces) == 4
+    assert sched._fast_idle_skip_remaining == 0

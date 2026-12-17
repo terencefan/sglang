@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import msgspec
@@ -15,6 +16,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     SelectMixedAccept,
     SoftmaxTemp,
     accept_greedy_triton,
+    accept_sampling_from_logits_triton,
     finalize_accept_lens_triton,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
@@ -48,8 +50,15 @@ from sglang.srt.speculative.spec_utils import (
     record_stream_for_v2_verify,
     sample_simulated_acc_len,
 )
+from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
+from sglang.srt.utils.invariants import (
+    Bucket,
+    Invariant,
+    NotNaN,
+    expect,
+    resolve_level,
+)
 
 _is_npu = is_npu()
 
@@ -183,9 +192,18 @@ class TargetVerifyExecutor:
             if sampling_info is None or sampling_info.is_all_greedy
             else SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
         )
-        self._tp_sync.sync(site, correct_len)
-        self._tp_sync.sync(site, bonus)
-        self._tp_sync.sync(site, cap_trim_lens)
+        coalesced_buf = getattr(correct_len, "_coalesced_tp_sync_buf", None)
+        if (
+            coalesced_buf is not None
+            and self._simulate_acc_len <= 0
+            and isinstance(self._tp_sync, SpecTpSync)
+            and os.environ.get("ELASTIC_DECODE_COALESCED_ACCEPT_SYNC", "1") == "1"
+        ):
+            self._tp_sync.sync(site, coalesced_buf)
+        else:
+            self._tp_sync.sync(site, correct_len)
+            self._tp_sync.sync(site, bonus)
+            self._tp_sync.sync(site, cap_trim_lens)
 
         finalized = FinalizeAcceptLens.execute(
             correct_len=correct_len,
@@ -843,6 +861,30 @@ def accept_draft_tokens(
             fused_argmax=fused_argmax,
         )
     bs, gamma_rows, vocab = draft_block.corrected_logits.shape
+    if (
+        not _is_npu
+        and os.environ.get("ELASTIC_DECODE_FUSED_ACCEPT_SAMPLING", "1") == "1"
+        and resolve_level() == InvariantCheckLevel.OFF
+        and not sampling_info.is_any_greedy
+        and not sampling_info.need_top_k_sampling
+        and not sampling_info.need_top_p_sampling
+        and not getattr(sampling_info, "need_min_p_sampling", False)
+        and candidates.is_cuda
+        and target_logits.is_cuda
+        and draft_block.corrected_logits.is_cuda
+        and target_logits.stride(-1) == 1
+        and draft_block.corrected_logits.stride(-1) == 1
+    ):
+        return accept_sampling_from_logits_triton(
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_logits=draft_block.corrected_logits,
+            target_temperatures=sampling_info.temperatures,
+            draft_temperatures=draft_block.temperatures,
+            gamma=gamma,
+            verify_num_draft_tokens=verify_num_draft_tokens,
+            cutoff_verify_lens=cutoff_verify_lens,
+        )
     draft_probs = SoftmaxTemp.execute(
         logits=draft_block.corrected_logits.reshape(bs * gamma_rows, vocab),
         temperatures=draft_block.temperatures,

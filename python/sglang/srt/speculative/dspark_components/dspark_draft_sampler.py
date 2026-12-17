@@ -25,7 +25,7 @@ def _base_logits_dtype(model) -> torch.dtype:
     """Dtype of the block logits; a quantized head's packed `weight` carries no
     logits dtype, its kernel emits the activation (draft param) dtype instead."""
     weight = model.lm_head.weight
-    if weight.is_floating_point():
+    if weight.dtype in (torch.float16, torch.bfloat16, torch.float32):
         return weight.dtype
     return next(model.markov_head.parameters()).dtype
 
@@ -134,6 +134,24 @@ class DsparkDraftSampler:
             draft_tokens = self.markov_head.sample_block_greedy_fused(
                 base_logits, first_prev_tokens=anchor
             )
+        elif self.folded_sampling and getattr(
+            self.markov_head, "supports_sharded_sampling", False
+        ):
+            draft_tokens, sharded_corrected = (
+                self.markov_head.sample_block_sharded_sampling(
+                    base_logits,
+                    first_prev_tokens=anchor,
+                    temperatures=self.temperatures[:bs],
+                    greedy_mask=self.greedy_mask[:bs],
+                    exp_noise_buf=self.exp_noise,
+                    out_dtype=self.corrected_out.dtype,
+                    collect_corrected=True,
+                )
+            )
+            if draft_tokens is not None and sharded_corrected is not None:
+                self.corrected_out[: bs * self.gamma].view(
+                    bs, self.gamma, -1
+                ).copy_(sharded_corrected)
 
         if draft_tokens is None:
             if self.folded_sampling:

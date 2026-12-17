@@ -253,6 +253,546 @@ def accept_sampling_triton(
     return correct_len, bonus, cap_trim_lens
 
 
+@triton.jit
+def _logits_lse_partial_kernel(
+    target_logits_ptr,
+    draft_logits_ptr,
+    target_temp_ptr,
+    draft_temp_ptr,
+    tile_max_ptr,
+    tile_sum_ptr,
+    vocab,
+    target_rows,
+    verify_stride,
+    gamma,
+    stride_tl_r,
+    stride_dl_r,
+    n_tiles,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    vmask = offs < vocab
+
+    is_target = row < target_rows
+    if is_target:
+        req = row // verify_stride
+        temp = tl.load(target_temp_ptr + req).to(tl.float32)
+        raw = tl.load(
+            target_logits_ptr + row.to(tl.int64) * stride_tl_r + offs,
+            mask=vmask,
+            other=-float("inf"),
+        ).to(tl.float32)
+    else:
+        d_row = row - target_rows
+        req = d_row // gamma
+        temp = tl.load(draft_temp_ptr + req).to(tl.float32)
+        raw = tl.load(
+            draft_logits_ptr + d_row.to(tl.int64) * stride_dl_r + offs,
+            mask=vmask,
+            other=-float("inf"),
+        ).to(tl.float32)
+
+    x = tl.where(vmask, raw / temp, -float("inf"))
+    nan = vmask & (x != x)
+    has_nan = tl.sum(nan.to(tl.int32), axis=0) > 0
+    t_max = tl.max(tl.where(vmask & (~nan), x, -float("inf")), axis=0)
+    has_inf = t_max == float("inf")
+    x_finite = (x > -float("inf")) & (x < float("inf"))
+    e = tl.where(
+        x_finite,
+        tl.exp(tl.where(x_finite, x - t_max, -float("inf"))),
+        0.0,
+    )
+    t_sum = tl.sum(e, axis=0)
+    bad = has_nan | has_inf
+    out_max = tl.where(bad, float("nan"), t_max)
+    out_sum = tl.where(bad, float("nan"), t_sum)
+    out_idx = row * n_tiles + tile
+    tl.store(tile_max_ptr + out_idx, out_max)
+    tl.store(tile_sum_ptr + out_idx, out_sum)
+
+
+@triton.jit
+def _logits_lse_reduce_kernel(
+    tile_max_ptr,
+    tile_sum_ptr,
+    row_max_ptr,
+    row_sum_ptr,
+    n_tiles,
+    BLOCK_TILES: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_TILES)
+    mask = offs < n_tiles
+    t_max = tl.load(
+        tile_max_ptr + row * n_tiles + offs, mask=mask, other=-float("inf")
+    )
+    t_sum = tl.load(tile_sum_ptr + row * n_tiles + offs, mask=mask, other=0.0)
+    any_nan = (
+        tl.sum(
+            (mask & ((t_max != t_max) | (t_sum != t_sum))).to(tl.int32), axis=0
+        )
+        > 0
+    )
+    g_max = tl.max(tl.where(mask & (t_max == t_max), t_max, -float("inf")), axis=0)
+    bad = any_nan | (g_max == -float("inf")) | (g_max == float("inf"))
+    finite_tile = mask & (t_max > -float("inf")) & (t_max < float("inf"))
+    rescaled = tl.where(
+        finite_tile,
+        t_sum * tl.exp(tl.where(finite_tile, t_max - g_max, -float("inf"))),
+        0.0,
+    )
+    g_sum = tl.sum(rescaled, axis=0)
+    tl.store(row_max_ptr + row, tl.where(bad, float("nan"), g_max))
+    tl.store(row_sum_ptr + row, tl.where(bad, float("nan"), g_sum))
+
+
+@triton.jit
+def _logits_chain_verify_kernel(
+    candidates_ptr,
+    target_logits_ptr,
+    draft_logits_ptr,
+    target_temp_ptr,
+    draft_temp_ptr,
+    row_max_ptr,
+    row_sum_ptr,
+    uniform_ptr,
+    cutoff_ptr,
+    raw_accept_ptr,
+    correct_len_ptr,
+    cap_trim_ptr,
+    target_rows,
+    stride_cand_b,
+    stride_cand_s,
+    stride_tl_r,
+    stride_dl_r,
+    stride_uni_b,
+    stride_uni_s,
+    NUM_SLOTS: tl.constexpr,
+    GAMMA: tl.constexpr,
+    HAS_CUTOFF: tl.constexpr,
+):
+    b = tl.program_id(0)
+    t_temp = tl.load(target_temp_ptr + b).to(tl.float32)
+    d_temp = tl.load(draft_temp_ptr + b).to(tl.float32)
+    cand_base = candidates_ptr + b * stride_cand_b
+    uni_base = uniform_ptr + b * stride_uni_b
+
+    num_accept = 0
+    cur_prob_row = 0
+    step = 1
+    continue_verifying = 1
+
+    while (step < NUM_SLOTS) and (continue_verifying == 1):
+        draft_token = tl.load(cand_base + step * stride_cand_s).to(tl.int64)
+        t_row = b * NUM_SLOTS + cur_prob_row
+        d_row = b * GAMMA + cur_prob_row
+
+        t_logit = (
+            tl.load(
+                target_logits_ptr + t_row.to(tl.int64) * stride_tl_r + draft_token
+            ).to(tl.float32)
+            / t_temp
+        )
+        d_logit = (
+            tl.load(
+                draft_logits_ptr + d_row.to(tl.int64) * stride_dl_r + draft_token
+            ).to(tl.float32)
+            / d_temp
+        )
+        m_t = tl.load(row_max_ptr + t_row)
+        z_t = tl.load(row_sum_ptr + t_row)
+        m_d = tl.load(row_max_ptr + target_rows + d_row)
+        z_d = tl.load(row_sum_ptr + target_rows + d_row)
+
+        p = tl.exp(t_logit - m_t) / z_t
+        q = tl.exp(d_logit - m_d) / z_d
+        coin = tl.load(uni_base + (step - 1) * stride_uni_s)
+
+        q_is_prob = (q > 0.0) & (q <= 1.0)
+        if q_is_prob & (coin * q < p):
+            num_accept += 1
+            cur_prob_row = step
+            step += 1
+        else:
+            continue_verifying = 0
+
+    tl.store(raw_accept_ptr + b, num_accept)
+    if HAS_CUTOFF:
+        vl = tl.load(cutoff_ptr + b).to(tl.int32)
+        ell = vl - 1
+        capped = tl.minimum(num_accept, ell)
+        trim = num_accept - capped
+        tl.store(correct_len_ptr + b, capped)
+        tl.store(cap_trim_ptr + b, trim)
+    else:
+        tl.store(correct_len_ptr + b, num_accept)
+        tl.store(cap_trim_ptr + b, 0)
+
+
+@triton.jit
+def _logits_residual_tile_sum_kernel(
+    target_logits_ptr,
+    draft_logits_ptr,
+    target_temp_ptr,
+    draft_temp_ptr,
+    row_max_ptr,
+    row_sum_ptr,
+    raw_accept_ptr,
+    cap_trim_ptr,
+    res_tile_sum_ptr,
+    vocab,
+    target_rows,
+    stride_tl_r,
+    stride_dl_r,
+    n_tiles,
+    NUM_SLOTS: tl.constexpr,
+    GAMMA: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    HAS_CUTOFF: tl.constexpr,
+):
+    b = tl.program_id(0)
+    tile = tl.program_id(1)
+    trimmed = False
+    if HAS_CUTOFF:
+        trimmed = tl.load(cap_trim_ptr + b) > 0
+
+    if trimmed:
+        tl.store(res_tile_sum_ptr + b * n_tiles + tile, 0.0)
+    else:
+        raw_accept = tl.load(raw_accept_ptr + b)
+        all_accepted = raw_accept == GAMMA
+        offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+        vmask = offs < vocab
+
+        t_row = b * NUM_SLOTS + raw_accept
+        t_temp = tl.load(target_temp_ptr + b).to(tl.float32)
+        m_t = tl.load(row_max_ptr + t_row)
+        z_t = tl.load(row_sum_ptr + t_row)
+        t_x = (
+            tl.load(
+                target_logits_ptr + t_row.to(tl.int64) * stride_tl_r + offs,
+                mask=vmask,
+                other=-float("inf"),
+            ).to(tl.float32)
+            / t_temp
+        )
+        p_val = tl.where(vmask, tl.exp(t_x - m_t) / z_t, 0.0)
+
+        if all_accepted:
+            val = p_val
+        else:
+            d_row = b * GAMMA + raw_accept
+            d_temp = tl.load(draft_temp_ptr + b).to(tl.float32)
+            m_d = tl.load(row_max_ptr + target_rows + d_row)
+            z_d = tl.load(row_sum_ptr + target_rows + d_row)
+            d_x = (
+                tl.load(
+                    draft_logits_ptr + d_row.to(tl.int64) * stride_dl_r + offs,
+                    mask=vmask,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                / d_temp
+            )
+            q_val = tl.where(vmask, tl.exp(d_x - m_d) / z_d, 0.0)
+            q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
+            diff = p_val - q_val
+            val = tl.where(diff > 0.0, diff, 0.0)
+
+        tl.store(res_tile_sum_ptr + b * n_tiles + tile, tl.sum(val, axis=0))
+
+
+@triton.jit
+def _logits_residual_select_kernel(
+    candidates_ptr,
+    target_logits_ptr,
+    draft_logits_ptr,
+    target_temp_ptr,
+    draft_temp_ptr,
+    row_max_ptr,
+    row_sum_ptr,
+    raw_accept_ptr,
+    correct_len_ptr,
+    cap_trim_ptr,
+    res_tile_sum_ptr,
+    uniform_final_ptr,
+    bonus_ptr,
+    vocab,
+    target_rows,
+    stride_cand_b,
+    stride_cand_s,
+    stride_tl_r,
+    stride_dl_r,
+    n_tiles,
+    NUM_SLOTS: tl.constexpr,
+    GAMMA: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    BLOCK_TILES: tl.constexpr,
+    HAS_CUTOFF: tl.constexpr,
+):
+    b = tl.program_id(0)
+    trimmed = False
+    if HAS_CUTOFF:
+        trimmed = tl.load(cap_trim_ptr + b) > 0
+
+    if trimmed:
+        cl = tl.load(correct_len_ptr + b).to(tl.int64)
+        tok = tl.load(
+            candidates_ptr + b * stride_cand_b + (cl + 1) * stride_cand_s
+        ).to(tl.int64)
+        tl.store(bonus_ptr + b, tok)
+    else:
+        t_offs = tl.arange(0, BLOCK_TILES)
+        t_mask = t_offs < n_tiles
+        ts = tl.load(res_tile_sum_ptr + b * n_tiles + t_offs, mask=t_mask, other=0.0)
+        norm_sum = tl.sum(ts, axis=0)
+        coin_final = tl.load(uniform_final_ptr + b)
+        target_u = coin_final * norm_sum
+
+        tile_cum = tl.cumsum(ts, axis=0)
+        win_tile_mask = t_mask & (tile_cum > target_u)
+        has_tile = tl.max(win_tile_mask.to(tl.int32), axis=0)
+
+        if has_tile == 0:
+            final_token = (vocab - 1).to(tl.int64)
+        else:
+            win_tile = tl.min(
+                tl.where(win_tile_mask, t_offs, BLOCK_TILES), axis=0
+            )
+            prev_cum = tl.sum(tl.where(t_offs < win_tile, ts, 0.0), axis=0)
+
+            raw_accept = tl.load(raw_accept_ptr + b)
+            all_accepted = raw_accept == GAMMA
+            v_start = win_tile * BLOCK_V
+            v_local = tl.arange(0, BLOCK_V)
+            offs = v_start + v_local
+            vmask = offs < vocab
+
+            t_row = b * NUM_SLOTS + raw_accept
+            t_temp = tl.load(target_temp_ptr + b).to(tl.float32)
+            m_t = tl.load(row_max_ptr + t_row)
+            z_t = tl.load(row_sum_ptr + t_row)
+            t_x = (
+                tl.load(
+                    target_logits_ptr + t_row.to(tl.int64) * stride_tl_r + offs,
+                    mask=vmask,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                / t_temp
+            )
+            p_val = tl.where(vmask, tl.exp(t_x - m_t) / z_t, 0.0)
+
+            if all_accepted:
+                val = p_val
+            else:
+                d_row = b * GAMMA + raw_accept
+                d_temp = tl.load(draft_temp_ptr + b).to(tl.float32)
+                m_d = tl.load(row_max_ptr + target_rows + d_row)
+                z_d = tl.load(row_sum_ptr + target_rows + d_row)
+                d_x = (
+                    tl.load(
+                        draft_logits_ptr + d_row.to(tl.int64) * stride_dl_r + offs,
+                        mask=vmask,
+                        other=-float("inf"),
+                    ).to(tl.float32)
+                    / d_temp
+                )
+                q_val = tl.where(vmask, tl.exp(d_x - m_d) / z_d, 0.0)
+                q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
+                diff = p_val - q_val
+                val = tl.where(diff > 0.0, diff, 0.0)
+
+            block_cumsum = tl.cumsum(val, axis=0)
+            total_cumsum = prev_cum + block_cumsum
+            cand_mask = vmask & (total_cumsum > target_u)
+            has_match = tl.max(cand_mask.to(tl.int32), axis=0)
+            if has_match != 0:
+                match_idx = tl.min(
+                    tl.where(cand_mask, v_local, BLOCK_V), axis=0
+                )
+            else:
+                # 1-ULP boundary between tree-sum ts[win_tile] and scan cumsum:
+                # clamp to the last positive-mass token inside win_tile.
+                match_idx = tl.max(
+                    tl.where(vmask & (val > 0.0), v_local, 0), axis=0
+                )
+            final_token = (v_start + match_idx).to(tl.int64)
+
+        tl.store(bonus_ptr + b, final_token)
+
+
+def accept_sampling_from_logits_triton(
+    *,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_logits: torch.Tensor,
+    target_temperatures: torch.Tensor,
+    draft_temperatures: torch.Tensor,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Multi-CTA chain speculative rejection sampling directly from BF16/FP32 logits.
+
+    Avoids materializing full-vocab FP32 ``target_probs`` and ``draft_probs`` tensors
+    in HBM (~288 MB/step at bs=24, V=200064) and parallelizes both LogSumExp and
+    residual CDF reduction across ``(rows, cdiv(V, 2048))`` threadblocks.
+    """
+    bs, num_slots = candidates.shape
+    assert num_slots == verify_num_draft_tokens
+    assert gamma == num_slots - 1
+    vocab = target_logits.shape[-1]
+    device = candidates.device
+
+    target_2d = target_logits.reshape(bs * verify_num_draft_tokens, vocab)
+    draft_2d = draft_logits.reshape(bs * gamma, vocab)
+    assert target_2d.stride(1) == 1 and draft_2d.stride(1) == 1
+
+    t_temp = target_temperatures.reshape(bs).to(torch.float32).contiguous()
+    d_temp = draft_temperatures.reshape(bs).to(torch.float32).contiguous()
+
+    if uniform_samples is None:
+        uniform_width = candidates.shape[1] if _is_npu else gamma
+        uniform_samples = torch.rand(
+            (bs, uniform_width), dtype=torch.float32, device=device
+        )
+    if uniform_samples_final is None:
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+
+    BLOCK_V = 2048
+    n_tiles = triton.cdiv(vocab, BLOCK_V)
+    block_tiles = max(16, triton.next_power_of_2(n_tiles))
+    target_rows = bs * verify_num_draft_tokens
+    total_rows = target_rows + bs * gamma
+
+    tile_max = torch.empty((total_rows, n_tiles), dtype=torch.float32, device=device)
+    tile_sum = torch.empty((total_rows, n_tiles), dtype=torch.float32, device=device)
+    row_max = torch.empty((total_rows,), dtype=torch.float32, device=device)
+    row_sum = torch.empty((total_rows,), dtype=torch.float32, device=device)
+
+    _logits_lse_partial_kernel[(total_rows, n_tiles)](
+        target_2d,
+        draft_2d,
+        t_temp,
+        d_temp,
+        tile_max,
+        tile_sum,
+        vocab,
+        target_rows,
+        verify_num_draft_tokens,
+        gamma,
+        target_2d.stride(0),
+        draft_2d.stride(0),
+        n_tiles,
+        BLOCK_V=BLOCK_V,
+    )
+    _logits_lse_reduce_kernel[(total_rows,)](
+        tile_max,
+        tile_sum,
+        row_max,
+        row_sum,
+        n_tiles,
+        BLOCK_TILES=block_tiles,
+    )
+
+    # Coalesce (bonus [int64], correct_len [int32], cap_trim_lens [int32]) into one
+    # contiguous (2, bs) int64 backing buffer so SpecTpSync can broadcast all 3
+    # outputs in a single collective without extra pack/unpack launches.
+    coalesced_buf = torch.empty((2, bs), dtype=torch.int64, device=device)
+    bonus = coalesced_buf[0]
+    packed_i32 = coalesced_buf[1].view(torch.int32)
+    correct_len = packed_i32[:bs]
+    cap_trim_lens = packed_i32[bs : 2 * bs]
+    raw_accept = torch.empty((bs,), dtype=torch.int32, device=device)
+
+    has_cutoff = cutoff_verify_lens is not None
+    cutoff_tensor = (
+        cutoff_verify_lens.to(device=device).contiguous()
+        if has_cutoff
+        else raw_accept
+    )
+
+    _logits_chain_verify_kernel[(bs,)](
+        candidates,
+        target_2d,
+        draft_2d,
+        t_temp,
+        d_temp,
+        row_max,
+        row_sum,
+        uniform_samples,
+        cutoff_tensor,
+        raw_accept,
+        correct_len,
+        cap_trim_lens,
+        target_rows,
+        candidates.stride(0),
+        candidates.stride(1),
+        target_2d.stride(0),
+        draft_2d.stride(0),
+        uniform_samples.stride(0),
+        uniform_samples.stride(1),
+        NUM_SLOTS=num_slots,
+        GAMMA=gamma,
+        HAS_CUTOFF=has_cutoff,
+    )
+
+    res_tile_sum = torch.empty((bs, n_tiles), dtype=torch.float32, device=device)
+    _logits_residual_tile_sum_kernel[(bs, n_tiles)](
+        target_2d,
+        draft_2d,
+        t_temp,
+        d_temp,
+        row_max,
+        row_sum,
+        raw_accept,
+        cap_trim_lens,
+        res_tile_sum,
+        vocab,
+        target_rows,
+        target_2d.stride(0),
+        draft_2d.stride(0),
+        n_tiles,
+        NUM_SLOTS=num_slots,
+        GAMMA=gamma,
+        BLOCK_V=BLOCK_V,
+        HAS_CUTOFF=has_cutoff,
+    )
+    _logits_residual_select_kernel[(bs,)](
+        candidates,
+        target_2d,
+        draft_2d,
+        t_temp,
+        d_temp,
+        row_max,
+        row_sum,
+        raw_accept,
+        correct_len,
+        cap_trim_lens,
+        res_tile_sum,
+        uniform_samples_final.contiguous(),
+        bonus,
+        vocab,
+        target_rows,
+        candidates.stride(0),
+        candidates.stride(1),
+        target_2d.stride(0),
+        draft_2d.stride(0),
+        n_tiles,
+        NUM_SLOTS=num_slots,
+        GAMMA=gamma,
+        BLOCK_V=BLOCK_V,
+        BLOCK_TILES=block_tiles,
+        HAS_CUTOFF=has_cutoff,
+    )
+    correct_len._coalesced_tp_sync_buf = coalesced_buf
+    return correct_len, bonus, cap_trim_lens
+
+
 try:
     from flashinfer.sampling import softmax as _flashinfer_softmax
 except ImportError:
@@ -420,7 +960,7 @@ def softmax_temp_flashinfer(
             "softmax_temp_flashinfer requires flashinfer.sampling.softmax, "
             "which is unavailable in this environment"
         )
-    num_rows, vocab = logits.shape[0], logits.shape[-1]
+    num_rows = logits.shape[0]
     bs = num_rows // rows_per_request
     assert bs * rows_per_request == num_rows, (
         f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"

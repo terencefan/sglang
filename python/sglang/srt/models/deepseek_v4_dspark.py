@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from typing import Iterable, List, Optional, Tuple
 
 import msgspec
@@ -139,7 +140,12 @@ class DSparkAttention(MqaAttentionBase):
 
         self._use_fast_kernel = envs.SGLANG_DSPARK_FAST_KERNEL.get()
         self.alt_streams = alt_streams
-        self._multi_stream_bs_limit = 128 if get_platform().is_blackwell else 64
+        self._multi_stream_bs_limit = int(
+            os.environ.get(
+                "SGLANG_C550_DSPARK_MULTISTREAM_MAX_ROWS",
+                str(128 if get_platform().is_blackwell else 64),
+            )
+        )
         if _is_npu:
             self.register_buffer(
                 "_q_post_norm_weight",
@@ -522,6 +528,97 @@ class DSparkV4MarkovHead(nn.Module):
         return (
             self._is_dsv41 and self._tp_shard is not None and self._opt_markov_w2_bf16
         )
+
+    @property
+    def supports_sharded_sampling(self) -> bool:
+        return (
+            self.supports_sharded_greedy
+            and os.environ.get("ELASTIC_DSPARK_SHARDED_SAMPLING", "1") == "1"
+        )
+
+    def sample_block_sharded_sampling(
+        self,
+        base_logits: torch.Tensor,
+        *,
+        first_prev_tokens: torch.Tensor,
+        temperatures: torch.Tensor,
+        greedy_mask: torch.Tensor,
+        exp_noise_buf: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+        collect_corrected: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if not self.supports_sharded_sampling or not base_logits.is_cuda:
+            return None, None
+        from sglang.kernels.ops.speculative.dspark.sharded_greedy import (
+            sharded_sample_step,
+        )
+
+        batch_size, proposal_len, per_partition = base_logits.shape
+        if proposal_len == 0:
+            empty = torch.empty(
+                batch_size, 0, dtype=torch.long, device=base_logits.device
+            )
+            empty_logits = (
+                torch.empty(
+                    batch_size,
+                    0,
+                    self.vocab_size,
+                    dtype=out_dtype,
+                    device=base_logits.device,
+                )
+                if collect_corrected
+                else None
+            )
+            return empty, empty_logits
+
+        shard = self._tp_shard
+        org_width = shard.org_vocab_end - shard.org_vocab_start
+        weight = self.markov_w2.weight[shard.org_vocab_start : shard.org_vocab_end]
+        noise_width = max(1, org_width)
+        noise_local = exp_noise_buf.view(-1)[: batch_size * noise_width].view(
+            batch_size, noise_width
+        )
+        step_locals = (
+            torch.empty(
+                (proposal_len, batch_size, per_partition),
+                dtype=out_dtype,
+                device=base_logits.device,
+            )
+            if collect_corrected
+            else None
+        )
+        prev = first_prev_tokens.long()
+        tokens = []
+        for step in range(proposal_len):
+            latent = self.get_prev_embeddings(prev)
+            bias = F.linear(latent.to(weight.dtype), weight)
+            noise_local.exponential_()
+            prev = sharded_sample_step(
+                bias,
+                base_logits[:, step],
+                temperatures=temperatures,
+                greedy_mask=greedy_mask,
+                exp_noise_local=noise_local,
+                group=self._shard_group,
+                vocab_start=shard.org_vocab_start,
+                step_local_out=step_locals[step] if collect_corrected else None,
+                gather=self._vocab_gather.gather_stacked,
+            )
+            tokens.append(prev)
+        draft_tokens = torch.stack(tokens, dim=1)
+        if not collect_corrected:
+            return draft_tokens, None
+        flat_locals = step_locals.view(proposal_len * batch_size, per_partition)
+        if self._shard_group.world_size > 1:
+            full = self._shard_group.all_gather(flat_locals, dim=-1)
+        else:
+            full = flat_locals
+        corrected = (
+            full[..., : self.vocab_size]
+            .view(proposal_len, batch_size, self.vocab_size)
+            .transpose(0, 1)
+        )
+        return draft_tokens, corrected
 
     def sample_block_greedy_fused(self, base_logits, *, first_prev_tokens):
         if not self.supports_sharded_greedy or not base_logits.is_cuda:
