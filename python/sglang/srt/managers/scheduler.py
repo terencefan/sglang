@@ -3720,6 +3720,20 @@ class Scheduler(
             or self.enable_unified_cache_external_linker
             or self.enable_lmcache
         ):
+            if (
+                self.disaggregation_mode == DisaggregationMode.PREFILL
+                and os.environ.get("ELASTIC_PREFILL_IDLE_POLL_SKIP", "1") == "1"
+                and not self.waiting_queue
+                and self.chunked_req is None
+                and self.running_batch.is_empty()
+                and getattr(self, "last_batch", None) is None
+            ):
+                ticks = getattr(self, "_idle_hicache_poll_ticks", 0) + 1
+                self._idle_hicache_poll_ticks = ticks
+                if ticks != 1 and (ticks & 63) != 0:
+                    return
+            else:
+                self._idle_hicache_poll_ticks = 0
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage:
                 self._process_storage_prefetch_retries()
@@ -5059,7 +5073,13 @@ class Scheduler(
             ):
                 # Storage and transfer workers need the GIL between I/O calls.
                 # Singleton PD polls no longer yield through a collective.
-                time.sleep(0)
+                if (
+                    self.disaggregation_mode == DisaggregationMode.PREFILL
+                    and os.environ.get("ELASTIC_PREFILL_IDLE_POLL_SKIP", "1") == "1"
+                ):
+                    time.sleep(0.0002)
+                else:
+                    time.sleep(0)
             return
         self.metrics_reporter.record_scheduler_idle()
 
@@ -6002,6 +6022,11 @@ class Scheduler(
     def maybe_sleep_on_idle(self):
         if self.idle_sleeper is not None:
             self.idle_sleeper.maybe_sleep()
+        elif (
+            self.disaggregation_mode == DisaggregationMode.PREFILL
+            and os.environ.get("ELASTIC_PREFILL_IDLE_POLL_SKIP", "1") == "1"
+        ):
+            time.sleep(0.0002)
 
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""

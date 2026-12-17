@@ -725,7 +725,7 @@ def prepare_block_fp8_matmul_inputs(
     else:
         raise NotImplementedError
 
-    M = A.numel() // A.shape[-1]
+    M = A.numel() // A.shape[-1]  # noqa: F841
 
     assert B.ndim == 2
     assert B.is_contiguous()
@@ -777,7 +777,7 @@ def w8a8_mxfp8_matmul_deepgemm(
     assert A.is_contiguous() and B.is_contiguous()
     assert output_dtype == torch.bfloat16 and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
 
-    M = A.numel() // A.shape[-1]
+    M = A.numel() // A.shape[-1]  # noqa: F841
     N, K = B.shape
     C = A.new_empty(A.shape[:-1] + (N,), dtype=output_dtype)
 
@@ -901,7 +901,12 @@ def w8a8_block_fp8_matmul_triton(
     if _MACA_BF16_DOT.value:
         kernel = _w8a8_block_fp8_matmul
         hopper_tuned = False
-        config = small or {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": block_n,
+        block_m = (
+            128
+            if M >= 256 and os.environ.get("ELASTIC_PREFILL_FP8_TILE_M") == "128"
+            else 64
+        )
+        config = small or {"BLOCK_SIZE_M": block_m, "BLOCK_SIZE_N": block_n,
                   "BLOCK_SIZE_K": block_k, "GROUP_SIZE_M": 32,
                   "num_warps": 4, "num_stages": 3}
 

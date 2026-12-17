@@ -276,7 +276,7 @@ def pre_reorder_triton_kernel_for_cutlass_moe(
     ):
         src_idx = src_idx_int32.to(tl.int64)
         token_src2dst_ptr = src2dst_ptr + src_idx * topk
-        token_topk_ids_ptr = topk_ids_ptr + src_idx * topk
+        token_topk_ids_ptr = topk_ids_ptr + src_idx * topk  # noqa: F841
 
         src_ptr_offs = input_ptr + src_idx * hidden_size + offset
         dst_ptr_offs = gateup_input_ptr + offset
@@ -892,7 +892,7 @@ def post_reorder_triton_kernel_for_cutlass_moe(
     ):
         src_idx = src_idx_int32.to(tl.int64)
         token_src2dst_ptr = src2dst_ptr + src_idx * topk
-        token_topk_ids_ptr = topk_ids_ptr + src_idx * topk
+        token_topk_ids_ptr = topk_ids_ptr + src_idx * topk  # noqa: F841
         token_topk_weights_ptr = topk_weights_ptr + src_idx * topk
 
         sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
@@ -972,7 +972,7 @@ def post_reorder_deepgemm_triton_kernel(
     ):
         src_idx = src_idx_int32.to(tl.int64)
         token_src2dst_ptr = src2dst_ptr + src_idx * topk
-        token_topk_ids_ptr = topk_ids_ptr + src_idx * topk
+        token_topk_ids_ptr = topk_ids_ptr + src_idx * topk  # noqa: F841
         token_topk_weights_ptr = topk_weights_ptr + src_idx * topk
 
         sum_vec = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
@@ -988,6 +988,18 @@ def post_reorder_deepgemm_triton_kernel(
         tl.store(store_ptr_offs, sum_vec.to(OutDtype), mask=mask)
 
 
+@triton.jit
+def _direct(X, W, Y, scale, H: tl.constexpr, B: tl.constexpr):
+    i = tl.program_id(0)
+    off = tl.arange(0, B) + tl.program_id(1) * B
+    accum = tl.zeros((B,), tl.float32)
+    for j in tl.static_range(6):
+        w = tl.load(W + i * 6 + j).to(tl.float32)
+        x = tl.load(X + (i * 6 + j) * H + off).to(tl.float32)
+        accum += x * w
+    tl.store(Y + i * H + off, accum * scale)
+
+
 def post_reorder_deepgemm(
     down_output,
     output,
@@ -999,6 +1011,27 @@ def post_reorder_deepgemm(
     hidden_size,
     routed_scaling_factor: float,
 ):
+    if (
+        getattr(src2dst, "_direct6", False)
+        and topk == 6
+        and num_tokens > 0
+        and hidden_size % 512 == 0
+        and down_output.is_contiguous()
+        and output.is_contiguous()
+        and topk_weights.is_contiguous()
+        and down_output.numel() == num_tokens * 6 * hidden_size
+        and topk_weights.numel() == num_tokens * 6
+    ):
+        _direct[(num_tokens, hidden_size // 512)](
+            down_output,
+            topk_weights,
+            output,
+            float(routed_scaling_factor),
+            hidden_size,
+            512,
+            num_warps=4,
+        )
+        return
     if topk == 6 and hidden_size == 5120 and num_tokens > 0 and all(t.is_contiguous() for t in (down_output,output,src2dst,topk_weights)):
         from .weighted_combine import _weighted_six
         block = 1024 if num_tokens >= 32 else 256
@@ -1792,7 +1825,7 @@ def moe_ep_deepgemm_preprocess(
     if block_shape is None:
         block_shape = [128, 128]
     assert len(block_shape) == 2
-    block_n, block_k = block_shape[0], block_shape[1]
+    block_n, block_k = block_shape[0], block_shape[1]  # noqa: F841
     is_fp8 = output_dtype == torch.float8_e4m3fn
     # Quantize FP8 values with the UE8M0 scale directly. Rounding only the
     # scale afterward can change the represented activation by up to 2x.
@@ -2896,7 +2929,7 @@ def grouped_gemm_triton(
     #     a_original = a
 
     #     assert len(block_shape) == 2
-    #     block_n, block_k = block_shape[0], block_shape[1]
+    #     block_n, block_k = block_shape[0], block_shape[1]  # noqa: F841
     #     a, scale_a = per_token_group_quant_fp8(a, block_k)
 
     #     assert triton.cdiv(a.shape[-1], block_k) == scale_a.shape[-1]

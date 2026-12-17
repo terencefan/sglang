@@ -857,3 +857,82 @@ def test_mooncake_linker_digest_min_allreduce_and_multilayer_dispatch():
     linker.pending_loads = {"r2": [transfer]}
     assert ns["start_layer_wise_loading"](linker) == 5
     assert 5 not in linker.broadcast_loads
+
+
+def test_prefill_idle_hicache_poll_skip_and_vendor_fp4_gates(monkeypatch):
+    """Verify lockstep idle poll throttling and vendor_fp4 / _compact_tile_m gates."""
+    import __future__
+
+    import ast
+    import os
+    from types import SimpleNamespace
+
+    from test_c550_prod_patches import PYTHON_ROOT
+
+    source = (PYTHON_ROOT / "sglang/srt/managers/scheduler.py").read_text()
+    fn_node = next(
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef) and node.name == "_process_hicache_events"
+    )
+    ns = {
+        "os": os,
+        "DisaggregationMode": SimpleNamespace(PREFILL="prefill", DECODE="decode"),
+        "get_memory": lambda: SimpleNamespace(enable_flexkv=False),
+    }
+    exec(  # noqa: S102
+        compile(
+            ast.Module(body=[fn_node], type_ignores=[]),
+            "scheduler.py",
+            "exec",
+            flags=__future__.annotations.compiler_flag,
+        ),
+        ns,
+    )
+    polls = []
+    sched = SimpleNamespace(
+        enable_hierarchical_cache=False,
+        enable_unified_cache_external_linker=True,
+        enable_lmcache=False,
+        enable_hicache_storage=False,
+        disaggregation_mode="prefill",
+        waiting_queue=[],
+        chunked_req=None,
+        running_batch=SimpleNamespace(is_empty=lambda: True),
+        last_batch=None,
+        tree_cache=SimpleNamespace(check_hicache_events=lambda: polls.append(1)),
+    )
+    for _ in range(65):
+        ns["_process_hicache_events"](sched)
+    assert len(polls) == 2
+    assert sched._idle_hicache_poll_ticks == 65
+
+    sched.waiting_queue = ["req"]
+    ns["_process_hicache_events"](sched)
+    assert len(polls) == 3
+    assert sched._idle_hicache_poll_ticks == 0
+
+    from test_c550_prod_patches import _load_module_from_path
+
+    moe_w13 = _load_module_from_path(
+        "sglang_test_moe_w13", "sglang/srt/c550/moe_w13.py"
+    )
+    maca_packed_fp4 = _load_module_from_path(
+        "sglang_test_maca_packed_fp4", "sglang/kernels/ops/gemm/maca_packed_fp4.py"
+    )
+
+    monkeypatch.delenv("ELASTIC_PREFILL_MOE_TILE_M", raising=False)
+    assert maca_packed_fp4._compact_tile_m(4096) == 16
+    monkeypatch.setenv("ELASTIC_PREFILL_MOE_TILE_M", "128")
+    assert maca_packed_fp4._compact_tile_m(256) == 16
+    assert maca_packed_fp4._compact_tile_m(4096) == 128
+    monkeypatch.setenv("ELASTIC_PREFILL_MOE_TILE_M", "auto")
+    assert maca_packed_fp4._compact_tile_m(4096) == 32
+    assert maca_packed_fp4._compact_tile_m(16384) == 64
+    assert maca_packed_fp4._compact_tile_m(32768) == 128
+
+    monkeypatch.setenv("ELASTIC_PREFILL_MOE_VENDOR_FP4", "1")
+    monkeypatch.setenv("ELASTIC_PREFILL_MOE_DIRECT_GATHER", "1")
+    monkeypatch.setenv("ELASTIC_PREFILL_VENDOR_FP4_SO", "/nonexistent/vendor_fp4.so")
+    monkeypatch.setattr(moe_w13, "_LIB_FP4", None)
+    assert not moe_w13.vendor_fp4_available()

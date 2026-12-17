@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Tuple, Union
 
@@ -415,7 +416,7 @@ class EagerRunner(BaseRunner):
             input_embeds = kwargs.get("input_embeds")
             if input_embeds is None:
                 input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
-            positions = forward_batch.positions
+            positions = forward_batch.positions  # noqa: F841
             model_kwargs = {}
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
                 model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
@@ -455,6 +456,18 @@ class EagerRunner(BaseRunner):
         )
         if tail is not None:
             forward_batch.attn_cp_metadata = tail.cp_metadata
+        # Drop unused 4-stream hidden_states_before_norm before CP8 all-gather when DSpark aux is active.
+        if (
+            (
+                os.getenv("ELASTIC_PREFILL_CP8_OPT") == "1"
+                or os.getenv("P20_SINGLE_CP8") == "1"
+            )
+            and aux_hidden_states is not None
+            and isinstance(hidden_states, tuple)
+            and len(hidden_states) == 2
+            and tail is None
+        ):
+            hidden_states = hidden_states[0]
         hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
         # DSpark aux tensors ride the same CP token split; gather them the same way.
         if aux_hidden_states is not None:

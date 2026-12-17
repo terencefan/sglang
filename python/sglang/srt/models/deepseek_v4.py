@@ -102,7 +102,7 @@ from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.layer_boundary.adapters.context_parallel import (
     dsa_cp_gather_hidden_states,
-    dsa_cp_reduce_scatter_hidden_states,
+    dsa_cp_reduce_scatter_hidden_states,  # noqa: F401
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
@@ -199,7 +199,7 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     log_info_on_rank0,
     make_layers,
-    get_int_env_var,
+    get_int_env_var,  # noqa: F401
     align_packed_tensor_size,
 )
 from sglang.srt.utils.custom_op import register_custom_op
@@ -4064,14 +4064,35 @@ class DeepseekV4DecoderLayer(nn.Module):
                 skip_shared_experts=_do_shared_local,
             )
         if _use_cp and get_moe_a2a_backend().is_none():
-            if self.config.model_type == "deepseek_v41":
+            if self.config.model_type in ("deepseek_v41", "deepseek_v41_text"):
                 parallel = get_parallel()
-                hidden_states = parallel.tp_group.all_reduce(hidden_states)
-                hidden_states = hidden_states.tensor_split(parallel.attn_cp_size)[
-                    parallel.attn_cp_rank
-                ].contiguous()
+                group = parallel.tp_group
+                if (
+                    (
+                        os.getenv("ELASTIC_PREFILL_CP8_OPT") == "1"
+                        or os.getenv("P20_SINGLE_CP8") == "1"
+                    )
+                    and hidden_states.shape[0] > 0
+                    and group.world_size == parallel.attn_cp_size
+                    and group.rank_in_group == parallel.attn_cp_rank
+                    and hidden_states.shape[0] % group.world_size == 0
+                    and hidden_states.is_contiguous()
+                ):
+                    rs = hidden_states.new_empty(
+                        (
+                            hidden_states.shape[0] // group.world_size,
+                            *hidden_states.shape[1:],
+                        )
+                    )
+                    group.reduce_scatter_tensor(rs, hidden_states)
+                    hidden_states = rs
+                else:
+                    hidden_states = parallel.tp_group.all_reduce(hidden_states)
+                    hidden_states = hidden_states.tensor_split(parallel.attn_cp_size)[
+                        parallel.attn_cp_rank
+                    ].contiguous()
             else:
-                hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)
+                hidden_states = attn_cp_interleave_reduce_scatter(hidden_states)  # noqa: F821
         elif _use_tp_moe_gather:
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_parallel().tp_group),

@@ -3,6 +3,8 @@
 Weights remain packed. Only a tile is unpacked in registers. This is not native
 FP4 arithmetic. Contiguous expert segments must be aligned to 128 rows.
 """
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -101,8 +103,33 @@ def grouped_gemm(lhs, rhs, out, m_indices, *, recipe_a=None, recipe_b=None):
         16, 64, 32, num_warps=4, num_stages=2,
     )
 
+def _compact_tile_m(assignments: int) -> int:
+    if assignments <= 512:
+        return 16
+    raw = os.environ.get("ELASTIC_PREFILL_MOE_TILE_M")
+    if not raw:
+        return 16
+    if raw == "auto":
+        if assignments >= 32768:
+            return 128
+        if assignments >= 12288:
+            return 64
+        return 32
+    val = int(raw)
+    return val if val in (16, 32, 64, 128) else 16
+
+
 def pack_compact(hidden, ids, experts):
     """Sort assignments once and construct exact expert ranges for both GEMMs."""
+    if (
+        ids.numel() > 512
+        and os.environ.get("ELASTIC_PREFILL_MOE_DIRECT_GATHER") == "1"
+        and os.environ.get("ELASTIC_PREFILL_MOE_VENDOR_FP4") == "1"
+    ):
+        from sglang.srt.c550 import moe_w13
+
+        if moe_w13.vendor_fp4_available():
+            return moe_w13.pack_direct_gather(hidden, ids, experts)
     if ids.numel() <= 512:
         rows = torch.arange(ids.numel(), dtype=torch.int32, device=ids.device)
         flat_ids = ids.flatten().int()
@@ -114,10 +141,11 @@ def pack_compact(hidden, ids, experts):
     ordered, permutation = torch.sort(torch.where(valid, flat, experts), stable=True)
     boundaries = torch.searchsorted(ordered, torch.arange(experts + 1, device=ids.device))
     counts = boundaries.diff()
-    tiles = (counts + 15) // 16
+    bm = _compact_tile_m(ids.numel())
+    tiles = (counts + bm - 1) // bm
     owners = torch.repeat_interleave(torch.arange(experts, device=ids.device), tiles)
     tile_base = tiles.cumsum(0) - tiles
-    first = boundaries[owners] + 16 * (torch.arange(owners.numel(), device=ids.device) - tile_base[owners])
+    first = boundaries[owners] + bm * (torch.arange(owners.numel(), device=ids.device) - tile_base[owners])
     metadata = torch.stack((owners, first, boundaries[owners + 1]), dim=1).int().contiguous()
     inverse = torch.empty_like(permutation)
     inverse.scatter_(0, permutation, torch.arange(flat.numel(), device=ids.device))
@@ -131,16 +159,22 @@ def compact_gemm(lhs, rhs, out, tiles):
     groups, n, packed_k = b.shape
     if a.dtype != torch.bfloat16 or packed_k * 2 != k or sb.shape != (groups, n, k // 32):
         raise ValueError("Invalid compact BF16/FP4 operands")
+    if os.environ.get("ELASTIC_PREFILL_MOE_VENDOR_FP4") == "1":
+        from sglang.srt.c550 import moe_w13
+
+        if moe_w13.maybe_vendor_fp4_compact_gemm(a, b, sb, out, tiles):
+            return
     out.zero_()  # Includes ignored assignments at the tail.
     if tiles.shape[0]:
         _gemm[(tiles.shape[0], triton.cdiv(n, 64))](
             a, a, b, sb, out, tiles, m, n, k, *a.stride(), 0, 0,
             *b.stride(), *sb.stride(), *out.stride(), False, False,
-            sb.dtype == torch.uint8, 16, 64, 32, True, num_warps=4, num_stages=2)
+            sb.dtype == torch.uint8, _compact_tile_m(m), 64, 32, True, num_warps=4, num_stages=2)
 
 _standard_compact = compact_gemm
 def compact_gemm(lhs, rhs, out, tiles):
-    from sglang.kernels.ops.gemm.c550_multitile import prepared, project
-    if prepared(rhs[0]):
-        return project(lhs, rhs, out, tiles)
+    if not isinstance(tiles, tuple):
+        from sglang.kernels.ops.gemm.c550_multitile import prepared, project
+        if prepared(rhs[0]):
+            return project(lhs, rhs, out, tiles)
     return _standard_compact(lhs, rhs, out, tiles)
