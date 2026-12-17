@@ -339,10 +339,13 @@ class _SafeLoad:
         self.req._elastic_l3_miss = True
         self.req._elastic_linker_preloaded = False
 
-    def publish(self, wrapper):
-        return wrapper._publish_load(
+    def publish(self, wrapper, *, keep_req_kv=True):
+        result = wrapper._publish_load(
             self.req, self.hit, self.transfers, self.prefix_len, preloaded=True
         )
+        if not keep_req_kv:
+            self.req.kv = self.old_kv
+        return result
 
 
 def async_preloaded(req):
@@ -709,7 +712,7 @@ def drain_async_prefetch(tree_cache, waiting_queue=None, force_abort=False):
         _discard_completions(linker, {load.req.rid for load in loads})
         for load, keep in zip(loads, valid):
             if success and keep:
-                load.publish(wrapper)
+                load.publish(wrapper, keep_req_kv=False)
                 stats["elastic_async_prefetches"] += 1
             else:
                 _abort_async(wrapper, load, failed=not success)
@@ -761,7 +764,7 @@ def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6
                 record_failure(linker, load.req.rid)
             return 0
         for load in staged:
-            load.publish(wrapper)
+            load.publish(wrapper, keep_req_kv=False)
     finally:
         for load in staged:
             load.release(cache)

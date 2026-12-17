@@ -1568,3 +1568,70 @@ def test_elastic_safe_load_cancels_active_wave_and_trips_collective_cooldown(
     reqs3 = [rt.request(4), rt.request(5)]
     assert rt.safe.preload_batch(rt.cache, reqs3) == 2
     assert "start_ok" in events
+
+
+def test_unadmitted_preload_restores_req_kv_and_init_next_round_clamps_evicted_seqlen(
+    linker_runtime, monkeypatch
+):
+    """Regression test for P8/P10 unified_radix_cache.py:1260 crash:
+    `AssertionError: new_prefix_len=15872, len(new_indices)=9984`.
+
+    When `preload_batch` (or `drain_async_prefetch`) publishes an L3 hit into the
+    radix tree for an unadmitted request sitting in `waiting_queue`, PREPARE sets
+    `req.kv.component_evicted_seqlens[SWA] = boundary` for `cache.insert(...)`.
+    Once `cache.insert(...)` completes, `req.kv` MUST be restored to `old_kv`
+    (while keeping `req._elastic_linker_preloaded = True`), and
+    `Req.init_next_round_input` must clamp any stale `evicted_seqlen` when
+    `not self.kv.holds_kv` so a request whose unlocked SWA tail was evicted
+    before admission never enters chunked prefill with `evicted_seqlen > cache_protected_len`.
+    """
+    rt = linker_runtime
+    inserted_evicted = []
+    orig_insert = rt.cache.insert
+
+    def recording_insert(params):
+        inserted_evicted.append(dict(params.component_evicted_seqlens))
+        return orig_insert(params)
+
+    rt.cache.insert = recording_insert
+
+    # 1. preload_batch: tree insert sees {"swa": 2}, unadmitted waiting_queue reqs keep {"swa": 0}
+    reqs = [rt.request(10), rt.request(11)]
+    assert rt.safe.preload_batch(rt.cache, reqs, 2) == 2
+    assert inserted_evicted == [{"swa": 2}, {"swa": 2}]
+    assert all(req._elastic_linker_preloaded is True for req in reqs)
+    assert all(
+        req.kv.component_evicted_seqlens == {"swa": 0} for req in reqs
+    ), f"Unadmitted waiting_queue requests retained poisoned SWA cursor: {[r.kv.component_evicted_seqlens for r in reqs]}"
+
+    # 2. drain_async_prefetch: same guarantee for speculative async prefetch
+    inserted_evicted.clear()
+    monkeypatch.setenv("ELASTIC_ASYNC_L3_PREFETCH", "1")
+    async_reqs = [rt.request(20)]
+    for r in async_reqs:
+        r.is_chunked = 0
+        r.full_untruncated_fill_ids = [1, 2, 3]
+    assert rt.safe.maybe_start_async_prefetch(rt.cache, async_reqs) is True
+    assert rt.safe.drain_async_prefetch(rt.cache, async_reqs) is True
+    assert inserted_evicted == [{"swa": 2}]
+    assert async_reqs[0]._elastic_linker_preloaded is True
+    assert async_reqs[0].kv.component_evicted_seqlens == {"swa": 0}
+
+    # 3. Belt-and-suspenders guard in schedule_batch.py Req.init_next_round_input
+    sb_src = (PYTHON_ROOT / "sglang/srt/managers/schedule_batch.py").read_text()
+    sb_tree = ast.parse(sb_src)
+    req_cls = next(
+        n for n in sb_tree.body if isinstance(n, ast.ClassDef) and n.name == "Req"
+    )
+    init_fn = next(
+        n
+        for n in req_cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "init_next_round_input"
+    )
+    fn_src = ast.get_source_segment(sb_src, init_fn)
+    assert (
+        fn_src is not None
+        and "not self.kv.holds_kv" in fn_src
+        and "component_evicted_seqlens" in fn_src
+    ), "Req.init_next_round_input must clamp stale component_evicted_seqlens when not self.kv.holds_kv"
+
