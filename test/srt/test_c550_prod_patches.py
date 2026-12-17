@@ -1263,6 +1263,8 @@ def test_backend_without_safe_preload_uses_native_queue(linker_runtime):
 
 def test_mooncake_rdma_ep_cap_defaults_and_respects_override(monkeypatch):
     import os
+    from http import HTTPStatus
+    from typing import Optional
 
     mte_src = (
         PYTHON_ROOT
@@ -1271,29 +1273,49 @@ def test_mooncake_rdma_ep_cap_defaults_and_respects_override(monkeypatch):
     ms_src = (
         PYTHON_ROOT / "sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py"
     ).read_text()
-    assert 'DEFAULT_SGLANG_MC_MAX_EP_PER_CTX = "512"' in mte_src
-    assert "ensure_mooncake_rdma_ep_cap()" in mte_src
-    assert '"MC_MAX_EP_PER_CTX"' in ms_src
+    common_src = (PYTHON_ROOT / "sglang/srt/utils/common.py").read_text()
+    assert 'DEFAULT_SGLANG_MC_MAX_EP_PER_CTX = "448"' in mte_src
+    assert 'DEFAULT_SGLANG_MC_TP0_MAX_EP_PER_CTX = "1408"' in mte_src
+    assert "ensure_mooncake_rdma_ep_cap(gpu_id)" in mte_src
+    assert "ensure_mooncake_rdma_ep_cap()" in ms_src
+    assert "str(int(response.status_code))" in common_src
+    assert str(int(HTTPStatus.INTERNAL_SERVER_ERROR)) == "500"
 
-    ns = {"os": os}
+    ns = {"os": os, "Optional": Optional}
     tree = ast.parse(mte_src)
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "DEFAULT_SGLANG_MC_MAX_EP_PER_CTX"
+            isinstance(t, ast.Name)
+            and t.id
+            in (
+                "DEFAULT_SGLANG_MC_MAX_EP_PER_CTX",
+                "DEFAULT_SGLANG_MC_TP0_MAX_EP_PER_CTX",
+            )
             for t in node.targets
         ):
             exec(compile(ast.Module([node], []), "<mte>", "exec"), ns)
-        elif isinstance(node, ast.FunctionDef) and node.name == "ensure_mooncake_rdma_ep_cap":
+        elif isinstance(node, ast.FunctionDef) and node.name in (
+            "_resolve_mooncake_gpu_id",
+            "ensure_mooncake_rdma_ep_cap",
+        ):
             exec(compile(ast.Module([node], []), "<mte>", "exec"), ns)
 
     monkeypatch.delenv("MC_MAX_EP_PER_CTX", raising=False)
     monkeypatch.delenv("SGLANG_MOONCAKE_MAX_EP_PER_CTX", raising=False)
-    assert ns["ensure_mooncake_rdma_ep_cap"]() == "512"
-    assert os.environ["MC_MAX_EP_PER_CTX"] == "512"
+    monkeypatch.delenv("SGLANG_MOONCAKE_TP0_MAX_EP_PER_CTX", raising=False)
+
+    # TP0 (gpu_id=0) stripes host-DRAM aux_data across 4 remote RNICs -> 1408 (> 36*8*4 = 1152)
+    assert ns["ensure_mooncake_rdma_ep_cap"](0) == "1408"
+    assert os.environ["MC_MAX_EP_PER_CTX"] == "1408"
+
+    # TP1..TP7 (gpu_id=1..7) use GPU-affine VRAM only -> 448 (> 36*8*1 = 288)
+    monkeypatch.delenv("MC_MAX_EP_PER_CTX", raising=False)
+    assert ns["ensure_mooncake_rdma_ep_cap"](3) == "448"
+    assert os.environ["MC_MAX_EP_PER_CTX"] == "448"
 
     # Explicit host store override (e.g. 384 for store.py) must NOT be clobbered
     monkeypatch.setenv("MC_MAX_EP_PER_CTX", "384")
-    assert ns["ensure_mooncake_rdma_ep_cap"]() == "384"
+    assert ns["ensure_mooncake_rdma_ep_cap"](0) == "384"
     assert os.environ["MC_MAX_EP_PER_CTX"] == "384"
 
 

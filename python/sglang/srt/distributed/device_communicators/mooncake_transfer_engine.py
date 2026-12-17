@@ -107,24 +107,48 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
     )
 
 
-DEFAULT_SGLANG_MC_MAX_EP_PER_CTX = "512"
+DEFAULT_SGLANG_MC_MAX_EP_PER_CTX = "448"
+DEFAULT_SGLANG_MC_TP0_MAX_EP_PER_CTX = "1408"
 
 
-def ensure_mooncake_rdma_ep_cap() -> str:
+def _resolve_mooncake_gpu_id(gpu_id: Optional[int] = None) -> int:
+    if gpu_id is not None:
+        return int(gpu_id)
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    except Exception:
+        pass
+    return 0
+
+
+def ensure_mooncake_rdma_ep_cap(gpu_id: Optional[int] = None) -> str:
     """Bound per-RdmaContext EndpointStore capacity before libmooncake loads.
 
-    Mooncake defaults MC_MAX_EP_PER_CTX=65536 (clamped only to 100% of
-    ibv_device_attr.max_qp / num_qp_per_ep), assuming a single RdmaContext owns
-    the physical RNIC. On 8-GPU/4-RNIC nodes, 2 PCIe-affine Disagg ranks + 2 L3
-    client ranks + 1 host store share each xscale RNIC while each Prefill CP
-    rank talks to up to N_decode * 8 active TP sessions (240 at 30D, 288 at
-    36D). Setting 512 gives ~1.8x headroom above max live peers (so SIEVE never
-    unilaterally evicts active QPs) while bounding total RNIC QPs to ~60%.
+    Prefill TP0 (gpu_id=0) transfers host-DRAM aux_data striped across all 4
+    remote Decode RNICs (@xscale_0..3), giving an active working set of
+    N_decode * 8 * 4 endpoints (960 at 30D, 1152 at 36D surge) -> cap at 1408
+    (2816 QPs). Prefill TP1..TP7 (gpu_id=1..7) transfer only GPU-affine VRAM
+    (N_decode * 8 * 1 = 240 at 30D, 288 at 36D) -> cap at 448 (896 QPs).
+    Worst-case per-RNIC QPs: 2816 + 2*896 + 768 (store) + ~200 (L3) = 5576 < 5806.
     """
-    return os.environ.setdefault(
-        "MC_MAX_EP_PER_CTX",
-        os.environ.get("SGLANG_MOONCAKE_MAX_EP_PER_CTX", DEFAULT_SGLANG_MC_MAX_EP_PER_CTX),
-    )
+    resolved_gpu = _resolve_mooncake_gpu_id(gpu_id)
+    if resolved_gpu == 0:
+        default_cap = os.environ.get(
+            "SGLANG_MOONCAKE_TP0_MAX_EP_PER_CTX",
+            os.environ.get(
+                "SGLANG_MOONCAKE_MAX_EP_PER_CTX",
+                DEFAULT_SGLANG_MC_TP0_MAX_EP_PER_CTX,
+            ),
+        )
+    else:
+        default_cap = os.environ.get(
+            "SGLANG_MOONCAKE_MAX_EP_PER_CTX",
+            DEFAULT_SGLANG_MC_MAX_EP_PER_CTX,
+        )
+    return os.environ.setdefault("MC_MAX_EP_PER_CTX", default_cap)
 
 
 class MooncakeTransferEngine:
@@ -136,7 +160,7 @@ class MooncakeTransferEngine:
         gpu_id: Optional[int] = None,
         ib_device: Optional[str] = None,
     ):
-        ensure_mooncake_rdma_ep_cap()
+        ensure_mooncake_rdma_ep_cap(gpu_id)
         try:
             from mooncake.engine import TransferEngine
         except ImportError as e:

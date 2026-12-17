@@ -271,10 +271,11 @@ class MooncakeBaseStore:
         self.config = None
 
     def _import_mooncake_store(self):
-        os.environ.setdefault(
-            "MC_MAX_EP_PER_CTX",
-            os.environ.get("SGLANG_MOONCAKE_MAX_EP_PER_CTX", "512"),
+        from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+            ensure_mooncake_rdma_ep_cap,
         )
+
+        ensure_mooncake_rdma_ep_cap()
         try:
             from mooncake.store import MooncakeDistributedStore
 

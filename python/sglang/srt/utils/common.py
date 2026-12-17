@@ -2812,12 +2812,25 @@ def add_prometheus_track_response_middleware(
 
         try:
             response = await call_next(request)
+        except Exception:
+            http_response_counter.labels(
+                **extra_labels,
+                endpoint=path,
+                method=method,
+                status_code="500",
+            ).inc()
+            raise
+        else:
+            try:
+                status_code_str = str(int(response.status_code))
+            except (TypeError, ValueError):
+                status_code_str = str(response.status_code)
 
             http_response_counter.labels(
                 **extra_labels,
                 endpoint=path,
                 method=method,
-                status_code=str(response.status_code),
+                status_code=status_code_str,
             ).inc()
 
             return response
