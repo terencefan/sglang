@@ -7,7 +7,7 @@ import os
 import struct
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from typing import List, Optional, Set, Tuple, Union
 
 import numpy as np
@@ -247,6 +247,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.session_failures = defaultdict(int)
             self.failed_sessions = set()
+            self._retired_sessions: OrderedDict[str, float] = OrderedDict()
+            self._failed_session_probe_counts: dict[str, int] = {}
+            self._max_failed_session_probes = max(
+                1,
+                int(os.environ.get("SGLANG_MOONCAKE_MAX_FAILED_SESSION_PROBES", "24")),
+            )
+            self._max_retired_sessions = max(
+                64,
+                int(os.environ.get("SGLANG_MOONCAKE_MAX_RETIRED_SESSIONS", "512")),
+            )
             self.session_lock = threading.Lock()
             self.start_prefill_thread()
             # Per-room count of chunks not yet transferred; teardown waits for
@@ -2155,22 +2165,36 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 for req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
                     if not req.is_dummy:
-                        # Early exit if the request has failed
+                        # Early exit if the request has failed or session retired
                         with self.session_lock:
-                            if req.mooncake_session_id in self.failed_sessions:
-                                self.conclude_failure(
-                                    bootstrap_room=kv_chunk.room,
-                                    failure_reason=(
-                                        "Decode instance could be dead, remote "
-                                        f"mooncake session {req.mooncake_session_id} "
-                                        "is not alive"
-                                    ),
-                                )
-                                break
+                            is_dead_session = (
+                                req.mooncake_session_id in self.failed_sessions
+                                or req.mooncake_session_id
+                                in getattr(self, "_retired_sessions", ())
+                            )
+                        if is_dead_session:
+                            self.conclude_failure(
+                                bootstrap_room=kv_chunk.room,
+                                failure_reason=(
+                                    "Decode instance could be dead, remote "
+                                    f"mooncake session {req.mooncake_session_id} "
+                                    "is not alive"
+                                ),
+                            )
+                            break
 
-                        target_rank_registration_info: KVArgsRegisterInfo = (
-                            self.decode_kv_args_table[req.mooncake_session_id]
+                        target_rank_registration_info: Optional[KVArgsRegisterInfo] = (
+                            self.decode_kv_args_table.get(req.mooncake_session_id)
                         )
+                        if target_rank_registration_info is None:
+                            self.conclude_failure(
+                                bootstrap_room=kv_chunk.room,
+                                failure_reason=(
+                                    "Decode mooncake session "
+                                    f"{req.mooncake_session_id} is unregistered or retired"
+                                ),
+                            )
+                            break
                         is_dcp_transfer = (
                             target_rank_registration_info.requires_dcp_relayout
                         )
@@ -2538,12 +2562,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         self._init_dcp_pack_buffers_once(
                             decode_kv_args.dst_dcp_size, include_draft=True
                         )
+                    self._retire_superseded_decode_sessions(
+                        mooncake_session_id, decode_kv_args
+                    )
                     self.decode_kv_args_table[mooncake_session_id] = decode_kv_args
                     with self.session_lock:
-                        if mooncake_session_id in self.failed_sessions:
-                            self.failed_sessions.remove(mooncake_session_id)
-                        if mooncake_session_id in self.session_failures:
-                            del self.session_failures[mooncake_session_id]
+                        self.failed_sessions.discard(mooncake_session_id)
+                        self.session_failures.pop(mooncake_session_id, None)
+                        if hasattr(self, "_failed_session_probe_counts"):
+                            self._failed_session_probe_counts.pop(
+                                mooncake_session_id, None
+                            )
+                        if hasattr(self, "_retired_sessions"):
+                            self._retired_sessions.pop(mooncake_session_id, None)
                     logger.debug(
                         f"Register KVArgs from {mooncake_session_id} successfully"
                     )
@@ -2695,9 +2726,81 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def get_session_id(self):
         return self.engine.get_session_id()
 
+    def _record_retired_session_locked(self, session_id: str) -> None:
+        self.failed_sessions.discard(session_id)
+        self.session_failures.pop(session_id, None)
+        if hasattr(self, "_failed_session_probe_counts"):
+            self._failed_session_probe_counts.pop(session_id, None)
+        retired = getattr(self, "_retired_sessions", None)
+        if retired is not None:
+            retired[session_id] = time.monotonic()
+            retired.move_to_end(session_id)
+            cap = getattr(self, "_max_retired_sessions", 512)
+            while len(retired) > cap:
+                retired.popitem(last=False)
+
+    def _close_cached_zmq_endpoint(self, host: str, port: int) -> None:
+        if not hasattr(self, "_socket_lock") or not hasattr(self, "_socket_cache"):
+            return
+        zmq_ep = NetworkAddress(host, port).to_tcp()
+        with self._socket_lock:
+            sock = self._socket_cache.pop(zmq_ep, None)
+            mon = (
+                self._monitor_cache.pop(zmq_ep, None)
+                if hasattr(self, "_monitor_cache")
+                else None
+            )
+            if hasattr(self, "_socket_send_locks"):
+                self._socket_send_locks.pop(zmq_ep, None)
+        if sock is not None:
+            try:
+                sock.close(linger=0)
+            except Exception:
+                pass
+        if mon is not None:
+            try:
+                mon.close()
+            except Exception:
+                pass
+
+    def _retire_superseded_decode_sessions(
+        self, new_session_id: str, new_args: KVArgsRegisterInfo
+    ) -> None:
+        single_engine = (
+            os.environ.get("SGLANG_MOONCAKE_SINGLE_ENGINE_PER_HOST", "1") == "1"
+        )
+        stale: List[Tuple[str, KVArgsRegisterInfo]] = []
+        with self.session_lock:
+            for old_sid, old_args in list(self.decode_kv_args_table.items()):
+                if old_sid == new_session_id:
+                    continue
+                if (
+                    old_args.endpoint == new_args.endpoint
+                    and old_args.dst_tp_rank == new_args.dst_tp_rank
+                    and old_args.dst_dcp_rank == new_args.dst_dcp_rank
+                    and (single_engine or old_sid in self.failed_sessions)
+                ):
+                    stale.append((old_sid, old_args))
+                    self.decode_kv_args_table.pop(old_sid, None)
+                    self._record_retired_session_locked(old_sid)
+        for old_sid, old_args in stale:
+            if (old_args.endpoint, old_args.dst_port) != (
+                new_args.endpoint,
+                new_args.dst_port,
+            ):
+                self._close_cached_zmq_endpoint(old_args.endpoint, old_args.dst_port)
+            logger.info(
+                "Retired superseded mooncake decode session %s (replaced by %s for %s tp_rank=%d)",
+                old_sid,
+                new_session_id,
+                new_args.endpoint,
+                new_args.dst_tp_rank,
+            )
+
     def _run_one_probe_pass(self) -> None:
         with self.session_lock:
             snapshot = list(self.failed_sessions)
+        max_probes = getattr(self, "_max_failed_session_probes", 24)
         for session_id in snapshot:
             send_probe = getattr(self.engine, "send_probe", None)
             if send_probe is None:
@@ -2707,12 +2810,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     rc = send_probe(session_id)
                 except Exception as e:
                     logger.warning("send_probe(%s) raised: %s", session_id, e)
-                    continue
+                    rc = -1
             if rc == 0:
                 with self.session_lock:
                     was_blacklisted = session_id in self.failed_sessions
                     self.failed_sessions.discard(session_id)
                     self.session_failures.pop(session_id, None)
+                    if hasattr(self, "_failed_session_probe_counts"):
+                        self._failed_session_probe_counts.pop(session_id, None)
+                    if hasattr(self, "_retired_sessions"):
+                        self._retired_sessions.pop(session_id, None)
                 if was_blacklisted:
                     logger.info(
                         "Session %s recovered via probe; un-blacklisted",
@@ -2720,7 +2827,35 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     FAILED_SESSION_RECOVERIES.inc()
             else:
-                logger.debug("Probe still failing for %s (rc=%d)", session_id, rc)
+                old_args = None
+                retired_now = False
+                with self.session_lock:
+                    if session_id in self.failed_sessions:
+                        counts = getattr(self, "_failed_session_probe_counts", None)
+                        if counts is None:
+                            counts = {}
+                            self._failed_session_probe_counts = counts
+                        probes = counts.get(session_id, 0) + 1
+                        counts[session_id] = probes
+                        if probes >= max_probes:
+                            self._record_retired_session_locked(session_id)
+                            if hasattr(self, "decode_kv_args_table"):
+                                old_args = self.decode_kv_args_table.pop(
+                                    session_id, None
+                                )
+                            retired_now = True
+                if retired_now:
+                    if old_args is not None:
+                        self._close_cached_zmq_endpoint(
+                            old_args.endpoint, old_args.dst_port
+                        )
+                    logger.warning(
+                        "Retired dead mooncake session %s after %d failed probes so RDMA EndpointStore can evict its QPs",
+                        session_id,
+                        max_probes,
+                    )
+                else:
+                    logger.debug("Probe still failing for %s (rc=%d)", session_id, rc)
 
     def _failed_session_probe_loop(self) -> None:
         logger.info(

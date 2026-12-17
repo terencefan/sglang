@@ -107,6 +107,24 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
     )
 
 
+DEFAULT_SGLANG_MC_MAX_EP_PER_CTX = "180"
+
+
+def ensure_mooncake_rdma_ep_cap() -> str:
+    """Bound per-RdmaContext EndpointStore capacity before libmooncake loads.
+
+    Mooncake defaults MC_MAX_EP_PER_CTX=65536 (clamped only to 100% of
+    ibv_device_attr.max_qp / num_qp_per_ep), assuming a single RdmaContext owns
+    the physical RNIC. When 8 Disagg ranks + 2 HiCache L3 ranks + 1 host store
+    share each xscale RNIC, leaving MC_MAX_EP_PER_CTX unbounded causes ~11x QP
+    overcommit and ibv_create_qp EIO before EndpointStore eviction ever triggers.
+    """
+    return os.environ.setdefault(
+        "MC_MAX_EP_PER_CTX",
+        os.environ.get("SGLANG_MOONCAKE_MAX_EP_PER_CTX", DEFAULT_SGLANG_MC_MAX_EP_PER_CTX),
+    )
+
+
 class MooncakeTransferEngine:
     """Shared Mooncake transfer engine for RDMA/transfer operations."""
 
@@ -116,6 +134,7 @@ class MooncakeTransferEngine:
         gpu_id: Optional[int] = None,
         ib_device: Optional[str] = None,
     ):
+        ensure_mooncake_rdma_ep_cap()
         try:
             from mooncake.engine import TransferEngine
         except ImportError as e:

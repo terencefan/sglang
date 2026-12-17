@@ -765,7 +765,9 @@ def test_all_c550_intra_repo_imports_resolve():
         "sglang/srt/c550/moe_w13.py",
         "sglang/srt/c550/so_loader.py",
         "sglang/srt/disaggregation/common/conn.py",
+        "sglang/srt/disaggregation/mooncake/conn.py",
         "sglang/srt/disaggregation/decode.py",
+        "sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py",
         "sglang/srt/disaggregation/maca_pd_linker_restore.py",
         "sglang/srt/entrypoints/http_server.py",
         "sglang/srt/layers/attention/deepseek_v4_backend.py",
@@ -1257,3 +1259,144 @@ def test_backend_without_safe_preload_uses_native_queue(linker_runtime):
     rt.wrapper.load_back(requests[0])
     assert rt.wrapper.pending_loads == {"0": (42, "pin")}
     assert not rt.votes and "start" not in rt.calls
+
+
+def test_mooncake_rdma_ep_cap_defaults_and_respects_override(monkeypatch):
+    import os
+
+    mte_src = (
+        PYTHON_ROOT
+        / "sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py"
+    ).read_text()
+    ms_src = (
+        PYTHON_ROOT / "sglang/srt/mem_cache/storage/mooncake_store/mooncake_store.py"
+    ).read_text()
+    assert 'DEFAULT_SGLANG_MC_MAX_EP_PER_CTX = "180"' in mte_src
+    assert "ensure_mooncake_rdma_ep_cap()" in mte_src
+    assert '"MC_MAX_EP_PER_CTX"' in ms_src
+
+    ns = {"os": os}
+    tree = ast.parse(mte_src)
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "DEFAULT_SGLANG_MC_MAX_EP_PER_CTX"
+            for t in node.targets
+        ):
+            exec(compile(ast.Module([node], []), "<mte>", "exec"), ns)
+        elif isinstance(node, ast.FunctionDef) and node.name == "ensure_mooncake_rdma_ep_cap":
+            exec(compile(ast.Module([node], []), "<mte>", "exec"), ns)
+
+    monkeypatch.delenv("MC_MAX_EP_PER_CTX", raising=False)
+    monkeypatch.delenv("SGLANG_MOONCAKE_MAX_EP_PER_CTX", raising=False)
+    assert ns["ensure_mooncake_rdma_ep_cap"]() == "180"
+    assert os.environ["MC_MAX_EP_PER_CTX"] == "180"
+
+    # Explicit host store override (e.g. 256 for store.py) must NOT be clobbered
+    monkeypatch.setenv("MC_MAX_EP_PER_CTX", "256")
+    assert ns["ensure_mooncake_rdma_ep_cap"]() == "256"
+    assert os.environ["MC_MAX_EP_PER_CTX"] == "256"
+
+
+def test_mooncake_kv_manager_retires_superseded_and_dead_probe_sessions(monkeypatch):
+    import os
+    import threading
+    import time
+    from collections import OrderedDict, defaultdict
+    from unittest.mock import Mock
+
+    conn_src = (
+        PYTHON_ROOT / "sglang/srt/disaggregation/mooncake/conn.py"
+    ).read_text()
+    tree = ast.parse(conn_src)
+    cls_node = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MooncakeKVManager"
+    )
+    wanted = {
+        "_record_retired_session_locked",
+        "_close_cached_zmq_endpoint",
+        "_retire_superseded_decode_sessions",
+        "_run_one_probe_pass",
+    }
+    ns = {
+        "os": os,
+        "time": time,
+        "List": list,
+        "Tuple": tuple,
+        "Optional": object,
+        "KVArgsRegisterInfo": SimpleNamespace,
+        "NetworkAddress": lambda host, port: SimpleNamespace(
+            to_tcp=lambda: f"tcp://{host}:{port}"
+        ),
+        "FAILED_SESSION_RECOVERIES": Mock(),
+        "logger": Mock(),
+    }
+    for item in cls_node.body:
+        if isinstance(item, ast.FunctionDef) and item.name in wanted:
+            exec(compile(ast.Module([item], []), "<conn>", "exec"), ns)
+
+    mgr = SimpleNamespace(
+        session_lock=threading.Lock(),
+        failed_sessions={"10.120.160.112:14200", "10.120.160.99:15000"},
+        session_failures=defaultdict(
+            int, {"10.120.160.112:14200": 2, "10.120.160.99:15000": 1}
+        ),
+        _retired_sessions=OrderedDict(),
+        _failed_session_probe_counts={},
+        _max_failed_session_probes=3,
+        _max_retired_sessions=4,
+        decode_kv_args_table={
+            "10.120.160.112:14200": SimpleNamespace(
+                endpoint="10.120.160.112", dst_port=30100, dst_tp_rank=0, dst_dcp_rank=0
+            ),
+            "10.120.160.112:14201": SimpleNamespace(
+                endpoint="10.120.160.112", dst_port=30101, dst_tp_rank=1, dst_dcp_rank=0
+            ),
+            "10.120.160.99:15000": SimpleNamespace(
+                endpoint="10.120.160.99", dst_port=30900, dst_tp_rank=0, dst_dcp_rank=0
+            ),
+        },
+        _socket_lock=threading.Lock(),
+        _socket_cache={},
+        _monitor_cache={},
+        _socket_send_locks={},
+        engine=SimpleNamespace(send_probe=Mock(return_value=-1)),
+    )
+    for fn_name in wanted:
+        setattr(mgr, fn_name, ns[fn_name].__get__(mgr, SimpleNamespace))
+
+    old_sock = Mock()
+    old_mon = Mock()
+    mgr._socket_cache["tcp://10.120.160.112:30100"] = old_sock
+    mgr._monitor_cache["tcp://10.120.160.112:30100"] = old_mon
+    dead_sock = Mock()
+    mgr._socket_cache["tcp://10.120.160.99:30900"] = dead_sock
+
+    # 1. In-place restart registers new ephemeral session on (10.120.160.112, tp_rank=0)
+    monkeypatch.setenv("SGLANG_MOONCAKE_SINGLE_ENGINE_PER_HOST", "1")
+    new_args = SimpleNamespace(
+        endpoint="10.120.160.112", dst_port=31200, dst_tp_rank=0, dst_dcp_rank=0
+    )
+    mgr._retire_superseded_decode_sessions("10.120.160.112:16002", new_args)
+
+    assert "10.120.160.112:14200" not in mgr.decode_kv_args_table
+    assert "10.120.160.112:14200" not in mgr.failed_sessions
+    assert "10.120.160.112:14200" in mgr._retired_sessions
+    # Sibling tp_rank=1 on same host MUST stay untouched
+    assert "10.120.160.112:14201" in mgr.decode_kv_args_table
+    old_sock.close.assert_called_once_with(linger=0)
+    old_mon.close.assert_called_once_with()
+
+    # 2. Permanently dead session stops probing after _max_failed_session_probes=3 passes
+    mgr._run_one_probe_pass()
+    mgr._run_one_probe_pass()
+    assert "10.120.160.99:15000" in mgr.failed_sessions
+    mgr._run_one_probe_pass()
+    assert "10.120.160.99:15000" not in mgr.failed_sessions
+    assert "10.120.160.99:15000" not in mgr.decode_kv_args_table
+    assert "10.120.160.99:15000" in mgr._retired_sessions
+    dead_sock.close.assert_called_once_with(linger=0)
+
+    # Next probe pass makes 0 further send_probe calls on retired dead port
+    mgr.engine.send_probe.reset_mock()
+    mgr._run_one_probe_pass()
+    mgr.engine.send_probe.assert_not_called()
