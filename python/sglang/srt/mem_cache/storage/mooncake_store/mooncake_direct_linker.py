@@ -601,19 +601,58 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return True
 
     def offload_thread_func(self) -> None:
+        consecutive_slow_fails = 0
+        breaker_until = 0.0
+        skipped_in_cooldown = 0
         while True:
             task = self.offload_queue.get()
             try:
                 if task is None:
                     return
                 expanded, tokens, ready_event = task
+                slow_call_s = float(
+                    os.environ.get("ELASTIC_L3_OFFLOAD_SLOW_CALL_S", "15.0")
+                )
+                max_fails = max(
+                    1,
+                    int(os.environ.get("ELASTIC_L3_OFFLOAD_CONSECUTIVE_FAILS", "2")),
+                )
+                cooldown_s = float(
+                    os.environ.get("ELASTIC_L3_OFFLOAD_COOLDOWN_S", "120.0")
+                )
+                now = time.monotonic()
+                if cooldown_s > 0 and now < breaker_until:
+                    skipped_in_cooldown += 1
+                    self.offload_results.put(False)
+                    continue
                 ready_event.synchronize()
+                t0 = time.monotonic()
                 results = self.storage.batch_set_v2(expanded)
+                elapsed = time.monotonic() - t0
                 success = all(all(pool_results) for pool_results in results.values())
                 if success:
+                    if consecutive_slow_fails > 0 or skipped_in_cooldown > 0:
+                        logger.info(
+                            "Mooncake offload circuit breaker recovered after %d skipped tasks",
+                            skipped_in_cooldown,
+                        )
+                    consecutive_slow_fails = 0
+                    skipped_in_cooldown = 0
                     self.stats["offload"] += 1
                     if self.stats["offload"] == 1:
                         logger.info("Mooncake direct linker offload: tokens=%d", tokens)
+                elif cooldown_s > 0 and elapsed >= slow_call_s:
+                    consecutive_slow_fails += 1
+                    if consecutive_slow_fails >= max_fails:
+                        breaker_until = time.monotonic() + cooldown_s
+                        logger.warning(
+                            "Mooncake offload circuit breaker tripped: %d consecutive slow failures "
+                            "(last=%.2fs >= %.2fs); fast-failing offloads for %.1fs to prevent HBM pin deadlock",
+                            consecutive_slow_fails,
+                            elapsed,
+                            slow_call_s,
+                            cooldown_s,
+                        )
                 self.offload_results.put(success)
             except BaseException:
                 logger.exception("Mooncake offload failed")
