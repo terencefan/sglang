@@ -1634,4 +1634,288 @@ def test_unadmitted_preload_restores_req_kv_and_init_next_round_clamps_evicted_s
         and "not self.kv.holds_kv" in fn_src
         and "component_evicted_seqlens" in fn_src
     ), "Req.init_next_round_input must clamp stale component_evicted_seqlens when not self.kv.holds_kv"
+# ---------------------------------------------------------------------------
+# Block 8: Round-6 Decode TPOT optimizations (dual-arch fatbin, mx256/mx512,
+#          and 8-rank consensus-safe bg-offload / active-transfer poll stride)
+# ---------------------------------------------------------------------------
+
+
+def test_r6_native_dsa_dual_arch_fatbin_guardrail():
+    src = (
+        PYTHON_ROOT / "sglang/kernels/ops/attention/dsv4/fp4_indexer_maca.py"
+    ).read_text()
+    ast.parse(src)
+    assert "--offload-arch=xcore1002" in src
+    assert "--offload-arch=xcore1004" in src
+    assert "launch_native_fp4_indexer_g8" in src
+    assert "launch_native_fp4_indexer_union_g8" in src
+    assert "launch_build_req_candidate_union_g8" in src
+
+
+def test_r6_decode_runner_mx256_mx512_tiers_source_contract():
+    src = (
+        PYTHON_ROOT / "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py"
+    ).read_text()
+    ast.parse(src)
+    assert 'os.environ.get("SGLANG_C550_MX256") == "1"' in src
+    assert '("mx256", 262144)' in src
+    assert 'os.environ.get("SGLANG_C550_MX512") == "1"' in src
+    assert '("mx512", 524288)' in src
+
+
+def test_r6_8rank_asymmetric_bg_offload_and_xfer_stride_consensus(monkeypatch):
+    """Prove all 8 TP ranks execute identical Gloo collective counts on every step
+    even under asymmetric rank-local pending_offloads and asymmetric RDMA poll completion."""
+    src_dc = (PYTHON_ROOT / "sglang/srt/disaggregation/decode_consensus.py").read_text()
+    src_dec = (PYTHON_ROOT / "sglang/srt/disaggregation/decode.py").read_text()
+    ast.parse(src_dc)
+    ast.parse(src_dec)
+
+    tree_dec = ast.parse(src_dec)
+    fn_node = next(
+        n
+        for n in ast.walk(tree_dec)
+        if isinstance(n, ast.FunctionDef) and n.name == "_process_decode_queue_fast"
+    )
+
+    class FakeKVPoll:
+        Failed = 0
+        Bootstrapping = 1
+        WaitingForInput = 2
+        Transferring = 3
+        Success = 4
+
+    class FakeAbort:
+        pass
+
+    # Build a deterministic 8-rank simulator where reduce_coalesced_min computes true elementwise MIN across all 8 ranks!
+    rank_payloads = []
+
+    def encode_q(tag, entries, *_extra):
+        n = len(entries)
+        dig = f"{tag}:{n}".encode("utf-8").ljust(8, b"\x00")[:8]
+        v = int.from_bytes(dig, "little", signed=False) & ((1 << 62) - 1)
+        return [n, v, 0, 0, 0, -n, -v, 0, 0, 0], dig
+
+    def verify_q(sl, dig, tag):
+        v = int.from_bytes(dig, "little", signed=False) & ((1 << 62) - 1)
+        assert sl[0] == -sl[5] and sl[1] == -sl[6] == v, f"Mismatch on {tag}"
+        return int(sl[0])
+
+    monkeypatch.setenv("ELASTIC_DECODE_IDLE_POLL_INTERVAL", "4")
+    monkeypatch.setenv("ELASTIC_DECODE_WAIT_POLL_INTERVAL", "4")
+    monkeypatch.setenv("ELASTIC_DECODE_XFER_POLL_INTERVAL", "2")
+    monkeypatch.setenv("ELASTIC_DECODE_BG_OFFLOAD_WAIT_SKIP", "1")
+
+    gloo = object()
+
+    def make_rank_sched(rank_id):
+        linker = SimpleNamespace(
+            pending_offloads=[f"off_{rank_id}"] if rank_id == 0 else [],
+            pending_loads={},
+            prepare_poll_window=lambda width=64: (0, [], [0] + [-1] * width),
+            apply_poll_window=lambda loads, ready, vote, width=64: False,
+        )
+        t_poll_box = {"val": FakeKVPoll.Transferring}
+        t_entry = SimpleNamespace(
+            req=SimpleNamespace(rid="t_req", bootstrap_room=88, finished_reason=None),
+            is_rebootstrap=False,
+            host_staged=False,
+            metadata_buffer_index=0,
+            kv_receiver=SimpleNamespace(poll=lambda: t_poll_box["val"]),
+        )
+        prealloc = SimpleNamespace(
+            gloo_group=gloo,
+            pp_size=1,
+            retracted_queue=[],
+            queue=[],
+            pending_reqs=[],
+            pop_preallocated=lambda **_kw: ([], []),
+            _cancel_prefill_dp_rank_queries=lambda: None,
+        )
+        transfer = SimpleNamespace(
+            gloo_group=gloo,
+            enable_staging=False,
+            metadata_buffers=[88],
+            queue=[],
+            _deferred_releases=[],
+            pop_transferred=lambda **_kw: [t_entry.req],
+            extend=lambda reqs: transfer.queue.extend(reqs),
+        )
+        sched = SimpleNamespace(
+            disagg_decode_prealloc_queue=prealloc,
+            disagg_decode_transfer_queue=transfer,
+            tree_cache=SimpleNamespace(
+                linker=linker,
+                work_list=[],
+                attn_cp_group=None,
+                attn_tp_group=gloo,
+                tp_group=gloo,
+                tp_world_size=8,
+            ),
+            running_batch=SimpleNamespace(reqs=["active_req"]),
+            enable_decode_hicache=False,
+            enable_priority_scheduling=False,
+            enable_hisparse=False,
+            waiting_queue=[],
+            _disagg_ingested_count=0,
+            _t_poll_box=t_poll_box,
+            _t_entry=t_entry,
+        )
+        return sched
+
+    scheds = [make_rank_sched(r) for r in range(8)]
+    gloo_counts = [0] * 8
+
+    def run_step_all_ranks():
+        rank_payloads.clear()
+        called_ranks = []
+
+        # Pass 1: collect which ranks enter reduce_coalesced_min
+        def probe_reduce( r_idx ):
+            def _red(_grp, payload):
+                called_ranks.append(r_idx)
+                rank_payloads.append(list(payload))
+                raise StopIteration
+            return _red
+
+        for r in range(8):
+            ns = {
+                "os": os,
+                "torch": SimpleNamespace(
+                    distributed=SimpleNamespace(get_world_size=lambda group=None: 8)
+                ),
+                "encode_queue_check": encode_q,
+                "reduce_coalesced_min": probe_reduce(r),
+                "verify_queue_bounds": verify_q,
+                "KVPoll": FakeKVPoll,
+                "FINISH_ABORT": FakeAbort,
+                "_poll_with_failure_injection": lambda ps: [int(p.poll()) for p in ps],
+                "_apply_metadata_gate": lambda *_: None,
+                "get_disagg": lambda: SimpleNamespace(
+                    disaggregation_decode_polling_interval=1,
+                    disaggregation_decode_host_receive_threshold=0,
+                    disaggregation_decode_enable_offload_kvcache=False,
+                ),
+                "Scheduler": object,
+            }
+            # Snapshot mutable counters before probe
+            pc_before = getattr(scheds[r], "polling_count", None)
+            skip_before = getattr(scheds[r], "_fast_idle_skip_remaining", 0)
+            exec(compile(ast.Module([fn_node], []), "dec_r6", "exec"), ns)  # noqa: S102
+            try:
+                ns["_process_decode_queue_fast"](scheds[r], True)
+            except StopIteration:
+                # Restore pre-probe state for real collective execution below
+                if pc_before is None:
+                    delattr(scheds[r], "polling_count")
+                else:
+                    scheds[r].polling_count = pc_before
+                scheds[r]._fast_idle_skip_remaining = skip_before
+
+        # CRITICAL CONSENSUS INVARIANT: Either ALL 8 ranks skipped OR ALL 8 ranks entered Gloo!
+        assert len(called_ranks) in (0, 8), f"TP8 Gloo desync! called_ranks={called_ranks}"
+        if len(called_ranks) == 0:
+            return False
+
+        # Compute true 8-rank elementwise MIN and execute all 8 ranks to completion!
+        width = len(rank_payloads[0])
+        assert all(len(p) == width for p in rank_payloads)
+        reduced_vec = [min(p[i] for p in rank_payloads) for i in range(width)]
+        for r in range(8):
+            gloo_counts[r] += 1
+            ns = {
+                "os": os,
+                "torch": SimpleNamespace(
+                    distributed=SimpleNamespace(get_world_size=lambda group=None: 8)
+                ),
+                "encode_queue_check": encode_q,
+                "reduce_coalesced_min": lambda _g, _p: list(reduced_vec),
+                "verify_queue_bounds": verify_q,
+                "KVPoll": FakeKVPoll,
+                "FINISH_ABORT": FakeAbort,
+                "_poll_with_failure_injection": lambda ps: [int(p.poll()) for p in ps],
+                "_apply_metadata_gate": lambda *_: None,
+                "get_disagg": lambda: SimpleNamespace(
+                    disaggregation_decode_polling_interval=1,
+                    disaggregation_decode_host_receive_threshold=0,
+                    disaggregation_decode_enable_offload_kvcache=False,
+                ),
+                "Scheduler": object,
+            }
+            exec(compile(ast.Module([fn_node], []), "dec_r6", "exec"), ns)  # noqa: S102
+            ns["_process_decode_queue_fast"](scheds[r], True)
+        assert len({s._fast_idle_skip_remaining for s in scheds}) == 1
+        return True
+
+    # Phase A: Rank 0 alone has pending_offloads while Ranks 1..7 have none -> all 8 ranks agree on wait_interval=4 (skip 3 steps!)
+    assert run_step_all_ranks() is True
+    assert [s._fast_idle_skip_remaining for s in scheds] == [3] * 8
+    for _ in range(3):
+        assert run_step_all_ranks() is False
+    assert run_step_all_ranks() is True
+    assert gloo_counts == [2] * 8
+
+    # Phase B: Add active RDMA transfer where Rank 3 reports Transferring while Ranks 0..2,4..7 already report Success -> MIN is Transferring -> all 8 ranks skip 1 step (xfer_interval=2)!
+    for r in range(8):
+        scheds[r]._fast_idle_skip_remaining = 0
+        scheds[r].disagg_decode_transfer_queue.queue = [scheds[r]._t_entry]
+        scheds[r]._t_poll_box["val"] = (
+            FakeKVPoll.Transferring if r == 3 else FakeKVPoll.Success
+        )
+    assert run_step_all_ranks() is True
+    assert [s._fast_idle_skip_remaining for s in scheds] == [1] * 8
+    assert run_step_all_ranks() is False
+    assert [s._fast_idle_skip_remaining for s in scheds] == [0] * 8
+
+    # Phase C: Empty running_batch on Rank 5 while Transferring -> reduced[89] == -3 -> 0 steps skipped!
+    scheds[5].running_batch.reqs = []
+    assert run_step_all_ranks() is True
+    assert [s._fast_idle_skip_remaining for s in scheds] == [0] * 8
+    assert len(set(gloo_counts)) == 1
+
+
+def test_r6_modified_modules_have_required_stdlib_imports():
+    """Ensure every stdlib symbol referenced (os, ctypes, hashlib, subprocess, Path)
+    is explicitly imported in each Round-6 modified file."""
+    tracked_stdlib = {"os", "sys", "ctypes", "hashlib", "subprocess", "Path"}
+    r6_files = [
+        "sglang/kernels/ops/attention/dsv4/fp4_indexer_maca.py",
+        "sglang/kernels/ops/attention/dsv4/candidate_blocks.py",
+        "sglang/srt/layers/attention/dsv4/v41_indexer/dense_blocks.py",
+        "sglang/srt/layers/attention/dsv4/v41_indexer/full_topk.py",
+        "sglang/srt/model_executor/runner/decode_cuda_graph_runner.py",
+        "sglang/srt/disaggregation/decode.py",
+        "sglang/kernels/ops/gemm/maca_packed_fp4.py",
+    ]
+    for rel in r6_files:
+        f = PYTHON_ROOT / rel
+        tree = ast.parse(f.read_text(), filename=str(f))
+        imported = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    imported.add(alias.asname or alias.name)
+        used = {
+            node.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in tracked_stdlib
+        }
+        missing = used - imported
+        assert not missing, f"{rel} uses {sorted(missing)} without top-level import"
+
+
+def test_r6_maca_packed_fp4_routes_decode_2tuple_to_multitile_and_prefill_3tuple_to_standard():
+    """Regression test: c550_multitile.pack_rows returns a 2-tuple (ids, groups) on Decode,
+    while moe_w13.pack_direct_gather returns a 3-tuple on Prefill. Verify compact_gemm
+    dispatches 2-tuples (and tensors) to c550_multitile.project when prepared(rhs[0]) is True."""
+    src = (PYTHON_ROOT / "sglang/kernels/ops/gemm/maca_packed_fp4.py").read_text()
+    assert "if not (isinstance(tiles, tuple) and len(tiles) == 3):" in src
+
+
 

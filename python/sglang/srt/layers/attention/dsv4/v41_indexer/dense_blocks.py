@@ -3,6 +3,7 @@ its best blocks, a consumer takes its top-k among them."""
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
@@ -44,6 +45,10 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
     rows_per_request: Optional[List[int]] = None
     # MACA INT8 decode keeps one bool per candidate block, shared by consumers.
     mask: Optional[torch.Tensor] = None
+    # MACA FP4 verify=8 decode keeps per-request 8-row union of candidate blocks, shared across all 4 consumer layers.
+    union_blocks: Optional[torch.Tensor] = None
+    union_counts: Optional[torch.Tensor] = None
+    rel_blocks: Optional[torch.Tensor] = None
 
     def tail(self, rows_per_request: List[int]) -> BlockIds:
         assert self.rows_per_request is not None, "prefill block ids missing"
@@ -115,16 +120,43 @@ class DenseBlocksBackend:
             )
             return BlockIds(blocks=blocks, mask=keep)
 
-        published = BlockIds(
-            blocks=select_candidate_block_ids(
-                d.scores,
-                d.lens[:, None],
-                topk_blocks=self.topk_blocks,
-                block_size=self.block_size,
-            )
+        blocks = select_candidate_block_ids(
+            d.scores,
+            d.lens[:, None],
+            topk_blocks=self.topk_blocks,
+            block_size=self.block_size,
         )
+        union_tuple = None
+        if inputs.is_verify and d.direct_ratio in (1, 2):
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer_maca import (
+                build_candidate_block_union,
+                sparse_candidate_consume_enabled,
+            )
+
+            if (
+                os.environ.get("SGLANG_C550_SPARSE_CANDIDATE_CONSUME") == "1"
+                and self.block_size == 8
+                and 8 <= d.bs <= 256
+                and d.bs % 8 == 0
+            ):
+                union_tuple = build_candidate_block_union(
+                    blocks, d.lmax, block_size=self.block_size
+                )
+        if union_tuple is not None:
+            published = BlockIds(
+                blocks=blocks,
+                union_blocks=union_tuple[0],
+                union_counts=union_tuple[1],
+                rel_blocks=union_tuple[2],
+            )
+        else:
+            published = BlockIds(blocks=blocks)
         k = min(inputs.indexer.index_topk, d.lmax)
-        idx = d.scores.topk(k, dim=-1, sorted=False).indices
+        from sglang.kernels.ops.attention.dsv4.fp4_indexer_maca import (
+            decode_radix_topk_indices,
+        )
+
+        idx = decode_radix_topk_indices(d.scores, d.lens, k)
         write_decode(inputs, d, idx)
         return published
 
@@ -133,6 +165,76 @@ class DenseBlocksBackend:
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
+        if (
+            published is not None
+            and published.union_blocks is not None
+            and published.union_counts is not None
+            and published.rel_blocks is not None
+            and inputs.is_verify
+        ):
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer_maca import (
+                fp4_index_logits_decode_candidate_union,
+                sparse_candidate_consume_enabled,
+            )
+            from sglang.srt.layers.attention.dsv4.index_cache_kind import (
+                dsv4_index_cache_kind,
+            )
+            from . import scoring as _scoring_mod
+
+            ratio = inputs.compress_ratio
+            indexer = inputs.indexer
+            req, pos = inputs.req_rows, inputs.positions
+            bs = req.shape[0]
+            kind = dsv4_index_cache_kind()
+            if bs > 0 and kind.is_fp4 and published.blocks.shape[0] == bs:
+                lmax = min(
+                    inputs.paged_metadata.max_compressed_seq_len,
+                    self.req_to_token.shape[1] // ratio,
+                )
+                if _scoring_mod._mx_cols is not None:
+                    lmax = min(lmax, _scoring_mod._mx_cols // ratio)
+                if lmax > 0:
+                    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+                    if sparse_candidate_consume_enabled(
+                        q, req, self.req_to_token, ratio, self.block_size
+                    ):
+                        inputs.reset_outputs()
+                        lens = (pos + 1) // ratio
+                        weights = indexer.head_weights(inputs.x)
+                        table = self.token_to_kv_pool.get_index_k_with_scale_buffer(
+                            inputs.layer_id
+                        )
+                        page_size = table.shape[1] // kind.slot_bytes(
+                            indexer.index_head_dim
+                        )
+                        k = min(indexer.index_topk, lmax)
+                        idx = fp4_index_logits_decode_candidate_union(
+                            q,
+                            weights,
+                            self.req_to_token,
+                            lens,
+                            table,
+                            page_size,
+                            req,
+                            published.blocks,
+                            published.union_blocks,
+                            published.union_counts,
+                            published.rel_blocks,
+                            direct_ratio=ratio,
+                            lmax=lmax,
+                            topk=k,
+                        )
+                        d_sparse = _scoring_mod.DecodeScores(
+                            bs=bs,
+                            lmax=lmax,
+                            lens=lens,
+                            slots=self.req_to_token,
+                            scores=q,
+                            direct_ratio=ratio,
+                        )
+                        write_decode(inputs, d_sparse, idx.masked_fill(idx < 0, lmax))
+                        return
+
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,

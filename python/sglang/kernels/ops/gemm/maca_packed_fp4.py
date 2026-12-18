@@ -173,7 +173,7 @@ def compact_gemm(lhs, rhs, out, tiles):
 
 _standard_compact = compact_gemm
 def compact_gemm(lhs, rhs, out, tiles):
-    if not isinstance(tiles, tuple):
+    if not (isinstance(tiles, tuple) and len(tiles) == 3):
         from sglang.kernels.ops.gemm.c550_multitile import prepared, project
         if prepared(rhs[0]):
             return project(lhs, rhs, out, tiles)

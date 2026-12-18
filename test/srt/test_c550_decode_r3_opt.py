@@ -68,9 +68,10 @@ def load_cpu_triton(monkeypatch):
 
     def loader(rel_path: str):
         path = ROOT / rel_path
-        spec = importlib.util.spec_from_file_location("r3_" + path.stem, path)
+        mod_name = ".".join(("sglang",) + path.relative_to(ROOT).with_suffix("").parts)
+        spec = importlib.util.spec_from_file_location(mod_name, path)
         mod = importlib.util.module_from_spec(spec)
-        monkeypatch.setitem(sys.modules, spec.name, mod)
+        monkeypatch.setitem(sys.modules, mod_name, mod)
         spec.loader.exec_module(mod)
         return mod
 
@@ -1084,3 +1085,155 @@ def test_r5_bs24_direct_indexer_mx_graphs_and_prealloc_wait_skip(
     decode_fns._process_decode_queue_fast(sched, False)
     assert len(all_reduces) == 4
     assert sched._fast_idle_skip_remaining == 0
+
+
+@pytest.mark.parametrize("bs", [9, 13, 15, 17, 23])
+def test_r6_zero_fill_shared_logits_odd_bs_and_mixed_req_parity(
+    load_cpu_triton, monkeypatch, bs
+):
+    op = load_cpu_triton(ATTN + "fp4_indexer_maca.py")
+    slots_mod = load_cpu_triton(INDEX + "index_slots.py")
+    monkeypatch.setenv("SGLANG_C550_DIRECT_INDEX", "1")
+
+    gen = torch.Generator().manual_seed(20261218 + bs)
+    m = bs * 8
+    ratio = 2
+    length = 140
+    mapping = torch.randint(
+        0, 128 * ratio, (bs, length * ratio + 8), dtype=torch.int32, generator=gen
+    )
+    req = torch.arange(bs, dtype=torch.int64).repeat_interleave(8)
+    # Ascending per-group visible lengths (matching DSpark 8-token verify) across wide range
+    base_vis = torch.randint(15, length - 8, (bs,), generator=gen)
+    lens = (base_vis.repeat_interleave(8) + (torch.arange(m) % 8)).clamp(1, length)
+    q = torch.randn(m, 32, 128, dtype=torch.bfloat16, generator=gen)
+    weights = torch.randn(m, 32, generator=gen).abs()
+    table = torch.randint(0, 256, (2, 64 * 68), dtype=torch.uint8, generator=gen)
+    table[:, 64 * 64 :] = 125
+
+    full = slots_mod.slots(mapping, req, lens, length, ratio)
+    # 1) With TILE=32 (matching _fp4_index_logits_kernel_manual BLOCK_L=32), must be bit-exact vs manual out.fill_(-inf)
+    monkeypatch.setenv("SGLANG_C550_INDEX_TILE", "32")
+    ref_manual = op.fp4_index_logits_decode(q, weights, full, lens, table, 64, None)
+    got_tile32 = op.fp4_index_logits_decode(
+        q, weights, mapping, lens, table, 64, req, direct_ratio=ratio, direct_length=length
+    )
+    torch.testing.assert_close(got_tile32, ref_manual, rtol=0, atol=0)
+
+    # 2) Production TILE=64: exact tail -inf mask & bit-exact vs full-slots shared_logits
+    monkeypatch.setenv("SGLANG_C550_INDEX_TILE", "64")
+    ref_shared = op.fp4_index_logits_decode(q, weights, full, lens, table, 64, req)
+    got_direct = op.fp4_index_logits_decode(
+        q, weights, mapping, lens, table, 64, req, direct_ratio=ratio, direct_length=length
+    )
+    cols = torch.arange(length)[None, :]
+    assert torch.equal(got_direct == float("-inf"), cols >= lens[:, None])
+    torch.testing.assert_close(got_direct, ref_shared, rtol=0, atol=0)
+
+    # 3) Mixed-request fallback (`else:` branch inside shared_logits) with TILE=32 vs manual out.fill_(-inf)
+    monkeypatch.setenv("SGLANG_C550_INDEX_TILE", "32")
+    req_mixed = req.clone()
+    req_mixed[3] = (req_mixed[3] + 1) % bs
+    full_mixed = slots_mod.slots(mapping, req_mixed, lens, length, ratio)
+    ref_mixed = op.fp4_index_logits_decode(q, weights, full_mixed, lens, table, 64, None)
+    got_mixed = op.fp4_index_logits_decode(
+        q,
+        weights,
+        mapping,
+        lens,
+        table,
+        64,
+        req_mixed,
+        direct_ratio=ratio,
+        direct_length=length,
+    )
+    assert torch.equal(got_mixed == float("-inf"), cols >= lens[:, None])
+    torch.testing.assert_close(got_mixed, ref_mixed, rtol=0, atol=0)
+
+
+def test_r6_fast_candidate_blocks_and_sparse_union_consume_parity(
+    load_cpu_triton, monkeypatch
+):
+    fp4_mod = load_cpu_triton(ATTN + "fp4_indexer_maca.py")
+    cb_mod = load_cpu_triton(ATTN + "candidate_blocks.py")
+    slots_mod = load_cpu_triton(INDEX + "index_slots.py")
+    monkeypatch.setenv("SGLANG_C550_DIRECT_INDEX", "1")
+    monkeypatch.setenv("SGLANG_C550_FAST_CANDIDATE_BLOCKS", "1")
+    monkeypatch.setenv("SGLANG_C550_SPARSE_CANDIDATE_CONSUME", "1")
+    monkeypatch.setitem(sys.modules, "deep_select", None)
+
+    gen = torch.Generator().manual_seed(20261219)
+    bs = 3
+    m = bs * 8
+    lmax = 96
+    topk_blocks = 6
+    topk = 16
+    ratio = 1
+
+    mapping = torch.randint(0, 128, (bs, lmax + 8), dtype=torch.int32, generator=gen)
+    req = torch.arange(bs, dtype=torch.int64).repeat_interleave(8)
+    lens = torch.tensor(
+        [80 + j for j in range(8)]
+        + [45 + j for j in range(8)]
+        + [9 + j for j in range(8)],
+        dtype=torch.int64,
+    )
+    q_pub = torch.randn(m, 32, 128, dtype=torch.bfloat16, generator=gen)
+    w_pub = torch.randn(m, 32, generator=gen)
+    q_con = torch.randn(m, 32, 128, dtype=torch.bfloat16, generator=gen)
+    w_con = torch.randn(m, 32, generator=gen)
+    table = torch.randint(0, 256, (2, 64 * 68), dtype=torch.uint8, generator=gen)
+    table[:, 64 * 64 :] = 126
+
+    pub_scores = fp4_mod.fp4_index_logits_decode(
+        q_pub,
+        w_pub,
+        mapping,
+        lens,
+        table,
+        64,
+        req,
+        direct_ratio=ratio,
+        direct_length=lmax,
+    )
+    # 1) Fast Triton candidate block selection (with deep_select unavailable!) matches torch ref
+    fast_blks = cb_mod.select_candidate_block_ids(
+        pub_scores, lens[:, None], topk_blocks=topk_blocks, block_size=8
+    )
+    ref_blks = cb_mod._select_candidate_block_ids_torch(
+        pub_scores, lens[:, None], topk_blocks=topk_blocks, block_size=8
+    )
+    for r in range(m):
+        assert set(fast_blks[r].tolist()) == set(ref_blks[r].tolist())
+
+    # 2) Sparse candidate-block union scoring matches full-sequence scoring + topk_among_blocks
+    assert fp4_mod.sparse_candidate_consume_enabled(q_con, req, mapping, ratio, 8)
+    u_tuple = fp4_mod.build_candidate_block_union(fast_blks, lmax, block_size=8)
+    assert u_tuple is not None
+    union_blocks, union_counts, rel_blocks = u_tuple
+
+    got_idx = fp4_mod.fp4_index_logits_decode_candidate_union(
+        q_con,
+        w_con,
+        mapping,
+        lens,
+        table,
+        64,
+        req,
+        fast_blks,
+        union_blocks,
+        union_counts,
+        rel_blocks,
+        direct_ratio=ratio,
+        lmax=lmax,
+        topk=topk,
+    )
+    full_slots = slots_mod.slots(mapping, req, lens, lmax, ratio)
+    full_con_scores = fp4_mod.fp4_index_logits_decode(
+        q_con, w_con, full_slots, lens, table, 64, None
+    )
+    ref_idx = cb_mod._topk_among_blocks_torch(
+        full_con_scores, lens, fast_blks, topk, block_size=8
+    )
+    assert torch.equal(got_idx.sort(dim=-1).values, ref_idx.sort(dim=-1).values)
+

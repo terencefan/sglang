@@ -151,7 +151,11 @@ class FullTopKIndexer:
             )
             return
         k = min(inputs.indexer.index_topk, d.lmax)
-        idx = d.scores.topk(k, dim=-1, sorted=False).indices
+        from sglang.kernels.ops.attention.dsv4.fp4_indexer_maca import (
+            decode_radix_topk_indices,
+        )
+
+        idx = decode_radix_topk_indices(d.scores, d.lens, k)
         write_decode(inputs, d, idx)
 
     def _deep_gemm_prefill_captured(
