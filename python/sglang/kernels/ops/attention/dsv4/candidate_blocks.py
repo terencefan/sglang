@@ -4,6 +4,7 @@ selects among them. Block counts, block keys, the block top-k (JIT / torch), and
 the torch top-k among chosen blocks."""
 
 from typing import Optional, Union
+import os
 
 import torch
 import torch.nn.functional as F
@@ -320,12 +321,16 @@ def select_candidate_block_ids(
     topk_blocks: int,
     block_size: int,
 ) -> torch.Tensor:
-    """Fused block maxima/mask, installed DeepSelect, fused int32 output."""
-    if not envs.MX_ENABLE_FUSE_CANDIDATE_BLOCKS.get():
+    """Fused block maxima/mask, installed DeepSelect (or torch topk fallback), fused int32 output."""
+    fast_c550 = os.environ.get("SGLANG_C550_FAST_CANDIDATE_BLOCKS") == "1"
+    if not (fast_c550 or envs.MX_ENABLE_FUSE_CANDIDATE_BLOCKS.get()):
         return _select_candidate_block_ids_torch(
             logits, compress_lens, topk_blocks, block_size,
         )
-    import deep_select
+    try:
+        import deep_select
+    except ImportError:
+        deep_select = None
 
     rows, width = logits.shape
     nb = triton.cdiv(width, block_size)
@@ -340,22 +345,44 @@ def select_candidate_block_ids(
             lens = lens.expand(rows).contiguous()
         elif lens.numel() != rows:
             raise ValueError("compress_lens must contain one length per row")
-    alignment = deep_select.get_stride_requirement()[0]
-    stride = triton.cdiv(nb * logits.element_size(), alignment) * alignment
-    keys = torch.empty((rows, stride // logits.element_size()),
-                       device=logits.device, dtype=logits.dtype)[:, :nb]
-    _block_ids_maxima[(rows, triton.cdiv(nb, 32))](
+    if deep_select is not None:
+        alignment = deep_select.get_stride_requirement()[0]
+        stride = triton.cdiv(nb * logits.element_size(), alignment) * alignment
+        keys = torch.empty((rows, stride // logits.element_size()),
+                           device=logits.device, dtype=logits.dtype)[:, :nb]
+    else:
+        nb_pad = triton.cdiv(nb, 4) * 4
+        keys = torch.empty((rows, nb_pad), device=logits.device, dtype=logits.dtype)[:, :nb]
+    tile = 64 if deep_select is None else 32
+    _block_ids_maxima[(rows, triton.cdiv(nb, tile))](
         logits, lens, keys, width, nb, *logits.stride(), keys.stride(0),
         scalar, compress_lens if scalar else 0,
-        block_size, triton.next_power_of_2(block_size), 32,
+        block_size, triton.next_power_of_2(block_size), tile,
     )
-    if k <= 4096:
+    if deep_select is not None and k <= 4096:
         values, indices = deep_select.topk(
             keys, k, indices_type=torch.int32,
             sorted_index=False, return_value=True,
         )
-    else:
-        values, indices = keys.topk(k, dim=-1, sorted=False)
+        _block_ids_store[(rows, triton.cdiv(k, 256))](
+            indices, values, out, indices.stride(0), values.stride(0), k, nb, 256,
+        )
+        return out
+    if (
+        fast_c550
+        and k == 2048
+        and nb >= 2048
+        and keys.is_cuda
+        and not scalar
+    ):
+        try:
+            import sgl_kernel
+
+            block_lens = ((lens.to(torch.int32) + (block_size - 1)) // block_size).clamp(0, nb)
+            return sgl_kernel.fast_topk_v2(keys, block_lens, 2048)
+        except Exception:
+            pass
+    values, indices = keys.topk(k, dim=-1, sorted=False)
     _block_ids_store[(rows, triton.cdiv(k, 256))](
         indices, values, out, indices.stride(0), values.stride(0), k, nb, 256,
     )
@@ -435,25 +462,32 @@ def topk_among_blocks(
     """Select positions using fused gather/mapping when enabled."""
     rows, width = scores.shape
     n = blocks.shape[1]
-    if not envs.MX_ENABLE_FUSE_CANDIDATE_BLOCKS.get():
+    fast_c550 = os.environ.get("SGLANG_C550_FAST_CANDIDATE_BLOCKS") == "1"
+    if not (fast_c550 or envs.MX_ENABLE_FUSE_CANDIDATE_BLOCKS.get()):
         return _topk_among_blocks_torch(scores, lens, blocks, k, block_size)
     if rows == 0 or width == 0 or n == 0 or k == 0:
         return torch.full((rows, k), -1, dtype=torch.int64, device=scores.device)
-    # Align row strides for DeepSelect without increasing the logical width.
+    # Align row strides for DeepSelect when present, otherwise compact [rows, candidate_width].
     candidate_width = n * block_size
-    import deep_select
+    try:
+        import deep_select
+    except ImportError:
+        deep_select = None
 
-    alignment = deep_select.get_stride_requirement()[0] // scores.element_size()
-    stride = triton.cdiv(candidate_width, alignment) * alignment
-    flat = torch.empty((rows, stride), dtype=scores.dtype, device=scores.device)
-    flat = flat[:, :candidate_width]
+    if deep_select is not None:
+        alignment = deep_select.get_stride_requirement()[0] // scores.element_size()
+        stride = triton.cdiv(candidate_width, alignment) * alignment
+        flat = torch.empty((rows, stride), dtype=scores.dtype, device=scores.device)
+        flat = flat[:, :candidate_width]
+    else:
+        flat = torch.empty((rows, candidate_width), dtype=scores.dtype, device=scores.device)
     _gather_candidate_scores[(rows, triton.cdiv(candidate_width, 256))](
         scores, lens, blocks, flat,
         *scores.stride(), lens.stride(0), *blocks.stride(), flat.stride(0),
         width, n, block_size, 256,
     )
     keff = min(k, candidate_width)
-    if keff <= 4096:
+    if deep_select is not None and keff <= 4096:
         values, indices = deep_select.topk(
             flat, keff, indices_type=torch.int32,
             sorted_index=False, return_value=True,

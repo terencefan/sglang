@@ -407,11 +407,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         self.attn_backend.init_cuda_graph_state(self.max_bs, self.max_num_token)
         self._mx_max_bs = max(0, int(os.environ.get("SGLANG_C550_MX_MAX_BS", "24")))
-        self._mx_tiers = (
-            (("mx64", 65536), ("mx128", 131072))
-            if os.environ.get("SGLANG_C550_MX64") == "1"
-            else (("mx128", 131072),)
-        )
+        mx_tiers = []
+        if os.environ.get("SGLANG_C550_MX64") == "1":
+            mx_tiers.append(("mx64", 65536))
+        mx_tiers.append(("mx128", 131072))
+        if os.environ.get("SGLANG_C550_MX256") == "1":
+            mx_tiers.append(("mx256", 262144))
+        if os.environ.get("SGLANG_C550_MX512") == "1":
+            mx_tiers.append(("mx512", 524288))
+        self._mx_tiers = tuple(mx_tiers)
 
         # Init PDMux if needed
         self.maybe_init_pdmux()

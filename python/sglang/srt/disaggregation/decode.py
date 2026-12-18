@@ -3443,9 +3443,15 @@ class SchedulerDisaggregationDecodeMixin:
         wait_interval = max(
             1, int(os.environ.get("ELASTIC_DECODE_WAIT_POLL_INTERVAL", "1"))
         )
+        xfer_interval = max(
+            1, int(os.environ.get("ELASTIC_DECODE_XFER_POLL_INTERVAL", "1"))
+        )
+        bg_offload_wait_skip = (
+            os.environ.get("ELASTIC_DECODE_BG_OFFLOAD_WAIT_SKIP") == "1"
+        )
         ingested_count = getattr(self, "_disagg_ingested_count", None)
         if (
-            (idle_interval > 1 or wait_interval > 1)
+            (idle_interval > 1 or wait_interval > 1 or xfer_interval > 1)
             and ingested_count == 0
             and getattr(self, "_fast_idle_skip_remaining", 0) > 0
         ):
@@ -3548,11 +3554,14 @@ class SchedulerDisaggregationDecodeMixin:
         if coalesce_linker:
             loads, ready, linker_local = linker.prepare_poll_window(64)
 
-        local_has_non_prealloc_work = bool(
+        local_has_bg_offload = bool(
+            coalesce_linker
+            and getattr(linker, "pending_offloads", None)
+        )
+        local_has_urgent_work = bool(
             drain_entries
             or prealloc.retracted_queue
             or prealloc.pending_reqs
-            or transfer.queue
             or getattr(self.tree_cache, "work_list", None)
             or (need_hicache and not coalesce_linker)
             or (
@@ -3560,16 +3569,23 @@ class SchedulerDisaggregationDecodeMixin:
                 and (
                     loads > 0
                     or bool(ready)
-                    or bool(getattr(linker, "pending_offloads", None))
                     or bool(getattr(linker, "pending_loads", None))
+                    or (local_has_bg_offload and not bg_offload_wait_skip)
                 )
             )
         )
-        local_work_code = (
-            -2
-            if local_has_non_prealloc_work
-            else (-1 if prealloc.queue else 0)
-        )
+        running_reqs = getattr(getattr(self, "running_batch", None), "reqs", None)
+        has_active_batch = bool(running_reqs)
+        if local_has_urgent_work:
+            local_work_code = -3 if xfer_interval > 1 else -2
+        elif transfer.queue:
+            local_work_code = (
+                (-2 if has_active_batch else -3) if xfer_interval > 1 else -2
+            )
+        elif prealloc.queue or (local_has_bg_offload and bg_offload_wait_skip):
+            local_work_code = -1
+        else:
+            local_work_code = 0
 
         payload = [
             *drain_enc,
@@ -3680,19 +3696,11 @@ class SchedulerDisaggregationDecodeMixin:
             transfer_mutated = _run_prealloc()
 
         if ingested_count is not None:
-            if idle_interval > 1 and consensus_all_idle:
-                self._fast_idle_skip_remaining = idle_interval - 1
-            elif (
-                wait_interval > 1
-                and reduced[89] == -1
-                and not any_full_prealloc
-                and not transfer_mutated
-                and not transferred_reqs
-                and reduced[30] == 0
-                and reduced[35] == 0
-            ):
+            def _consensus_handshake_waiting_only() -> bool:
                 wait_h_len = -int(reduced[25])
-                if (
+                if wait_h_len == 0 and reduced[20] == 0:
+                    return True
+                return (
                     0 < wait_h_len <= poll_window
                     and reduced[20] == wait_h_len
                     and getattr(prealloc, "pp_size", 1) == 1
@@ -3705,8 +3713,60 @@ class SchedulerDisaggregationDecodeMixin:
                         for p in reduced[41 : 41 + wait_h_len]
                     )
                     and all(a == 1 for a in reduced[57 : 57 + wait_h_len])
+                )
+
+            if idle_interval > 1 and consensus_all_idle:
+                self._fast_idle_skip_remaining = idle_interval - 1
+            elif (
+                wait_interval > 1
+                and reduced[89] == -1
+                and not any_full_prealloc
+                and not transfer_mutated
+                and not transferred_reqs
+                and reduced[0] == 0
+                and reduced[5] == 0
+                and reduced[10] == 0
+                and reduced[15] == 0
+                and reduced[30] == 0
+                and reduced[35] == 0
+                and (not coalesce_linker or reduced[90] == 0)
+            ):
+                wait_h_len = -int(reduced[25])
+                if (
+                    (bg_offload_wait_skip and wait_h_len == 0 and reduced[20] == 0)
+                    or (wait_h_len > 0 and _consensus_handshake_waiting_only())
                 ):
                     self._fast_idle_skip_remaining = wait_interval - 1
+            elif (
+                xfer_interval > 1
+                and reduced[89] == -2
+                and not any_full_prealloc
+                and not transfer_mutated
+                and not transferred_reqs
+                and reduced[0] == 0
+                and reduced[5] == 0
+                and reduced[10] == 0
+                and reduced[15] == 0
+                and not enable_decode_hicache
+                and not enable_staging
+                and (not coalesce_linker or reduced[90] == 0)
+                and _consensus_handshake_waiting_only()
+            ):
+                wait_t_len = -int(reduced[35])
+                if (
+                    0 < wait_t_len <= poll_window
+                    and reduced[30] == wait_t_len
+                    and all(
+                        p
+                        in (
+                            int(KVPoll.Bootstrapping),
+                            int(KVPoll.WaitingForInput),
+                            int(KVPoll.Transferring),
+                        )
+                        for p in reduced[73 : 73 + wait_t_len]
+                    )
+                ):
+                    self._fast_idle_skip_remaining = xfer_interval - 1
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_decode_queue(self: Scheduler):
