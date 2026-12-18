@@ -517,8 +517,43 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         sizes,
                         offsets,
                     )
-                    call_elapsed = time.monotonic() - call_t0
                     expected = [sum(item) for item in sizes]
+                    if (
+                        result is not None
+                        and not isinstance(result, int)
+                        and len(result) == len(expected)
+                        and list(result) != expected
+                    ):
+                        result = list(result)
+                        for retry_idx, delay_s in enumerate((0.02, 0.05, 0.10), start=1):
+                            retry_indices = [
+                                i for i, (r, e) in enumerate(zip(result, expected))
+                                if r == -600 and r != e
+                            ]
+                            if not retry_indices:
+                                break
+                            if cancel_event is not None and cancel_event.is_set():
+                                break
+                            if wave_deadline is not None and time.monotonic() + delay_s >= wave_deadline:
+                                break
+                            time.sleep(delay_s)
+                            sub_res = self.storage.store.batch_get_into_multi_buffer_ranges(
+                                [keys[i] for i in retry_indices],
+                                [ptrs[i] for i in retry_indices],
+                                [sizes[i] for i in retry_indices],
+                                [offsets[i] for i in retry_indices],
+                            )
+                            if sub_res is None or isinstance(sub_res, int) or len(sub_res) != len(retry_indices):
+                                break
+                            for i, val in zip(retry_indices, sub_res):
+                                result[i] = val
+                            if result == expected:
+                                logger.warning(
+                                    "Mooncake range get recovered %d/%d -600 keys on retry %d (pool=%s, layer=%d)",
+                                    len(retry_indices), len(expected), retry_idx, name, layer,
+                                )
+                                break
+                    call_elapsed = time.monotonic() - call_t0
                     if (
                         result is None
                         or isinstance(result, int)

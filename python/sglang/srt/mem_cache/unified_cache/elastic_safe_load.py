@@ -184,13 +184,37 @@ class FaultStore:
 
 
 def in_cooldown(linker) -> bool:
+    if getattr(linker, "_elastic_rdma_hung", False):
+        load_q = getattr(linker, "load_queue", None)
+        if load_q is not None and getattr(load_q, "unfinished_tasks", 0) > 0:
+            return True
+        linker._elastic_rdma_hung = False
     return time.monotonic() < getattr(linker, "_elastic_cooldown_until", 0.0)
 
 
 def _trip_cooldown(linker) -> None:
-    cooldown_s = float(os.environ.get("ELASTIC_SAFE_L3_COOLDOWN_S", "30"))
+    cooldown_s = float(os.environ.get("ELASTIC_SAFE_L3_COOLDOWN_S", "3"))
     if cooldown_s > 0:
         linker._elastic_cooldown_until = time.monotonic() + cooldown_s
+
+
+def _drain_load_queue(linker, timeout_s: float) -> bool:
+    """Wait up to timeout_s for load_queue to drain; return False if RDMA thread is hung."""
+    load_q = getattr(linker, "load_queue", None)
+    if load_q is None:
+        return True
+    cond = getattr(load_q, "all_tasks_done", None)
+    if cond is None:
+        load_q.join()
+        return True
+    deadline = time.monotonic() + max(0.01, timeout_s)
+    with cond:
+        while load_q.unfinished_tasks > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            cond.wait(timeout=remaining)
+    return True
 
 
 def _queue(linker, rid, transfers):
@@ -268,7 +292,14 @@ def _finish_load(cache, linker, rids):
         # prepare_broadcast may have allocated a producer before failing.
         success = False
     finally:
-        linker.load_queue.join()
+        drain_s = float(os.environ.get("ELASTIC_SAFE_L3_DRAIN_TIMEOUT_S", "5.0"))
+        if not _drain_load_queue(linker, drain_s):
+            linker._elastic_rdma_hung = True
+            success = False
+            logger.error(
+                "L3 load_queue failed to drain within %.2fs; quarantining L3 until RDMA unblocks",
+                drain_s,
+            )
         if fault:
             linker.storage.store = original
 
