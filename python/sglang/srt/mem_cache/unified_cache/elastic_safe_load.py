@@ -183,6 +183,40 @@ class FaultStore:
         return -600
 
 
+def in_cooldown(linker) -> bool:
+    if getattr(linker, "_elastic_rdma_hung", False):
+        load_q = getattr(linker, "load_queue", None)
+        if load_q is not None and getattr(load_q, "unfinished_tasks", 0) > 0:
+            return True
+        linker._elastic_rdma_hung = False
+    return time.monotonic() < getattr(linker, "_elastic_cooldown_until", 0.0)
+
+
+def _trip_cooldown(linker) -> None:
+    cooldown_s = float(os.environ.get("ELASTIC_SAFE_L3_COOLDOWN_S", "3"))
+    if cooldown_s > 0:
+        linker._elastic_cooldown_until = time.monotonic() + cooldown_s
+
+
+def _drain_load_queue(linker, timeout_s: float) -> bool:
+    """Wait up to timeout_s for load_queue to drain; return False if RDMA thread is hung."""
+    load_q = getattr(linker, "load_queue", None)
+    if load_q is None:
+        return True
+    cond = getattr(load_q, "all_tasks_done", None)
+    if cond is None:
+        load_q.join()
+        return True
+    deadline = time.monotonic() + max(0.01, timeout_s)
+    with cond:
+        while load_q.unfinished_tasks > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            cond.wait(timeout=remaining)
+    return True
+
+
 def _queue(linker, rid, transfers):
     try:
         return transfers is not None and linker.load(rid, transfers)
@@ -192,18 +226,21 @@ def _queue(linker, rid, transfers):
 
 
 def preload(cache, linker, rid, transfers):
-    queued = agree(cache, _queue(linker, rid, transfers))
+    cooled = in_cooldown(linker)
+    queued = agree(cache, (not cooled) and _queue(linker, rid, transfers))
     if queued and _finish_load(cache, linker, [rid]):
         return True
     # load() only stages metadata. No DMA can start before the queue vote.
     linker.pending_loads.pop(rid, None)
-    record_failure(linker, rid)
+    if not cooled:
+        record_failure(linker, rid)
     return False
 
 
 def wait_for_layers(counter, index):
     """Bound the total wait across all layers of a single load."""
-    deadline = time.monotonic() + 180
+    timeout_s = max(0.01, float(os.environ.get("ELASTIC_SAFE_L3_LOAD_TIMEOUT_S", "30")))
+    deadline = time.monotonic() + timeout_s
     futures = counter.futures[index]
     if len(futures) != counter.num_layers:
         raise RuntimeError("Incomplete L3 layer futures")
@@ -238,6 +275,7 @@ def _finish_load(cache, linker, rids):
     fault = _inject_failure()
     counter = linker.layer_done_counter
     previous = set(counter.futures)
+    index = -1
     success = False
     if fault:
         linker.storage.store = FaultStore(original)
@@ -248,10 +286,20 @@ def _finish_load(cache, linker, rids):
             success = True
     except Exception:
         logger.exception("L3 load failed for %d requests", len(rids))
+        cancel = getattr(linker, "cancel_active_load", None)
+        if callable(cancel) and index >= 0:
+            cancel(index)
         # prepare_broadcast may have allocated a producer before failing.
         success = False
     finally:
-        linker.load_queue.join()
+        drain_s = float(os.environ.get("ELASTIC_SAFE_L3_DRAIN_TIMEOUT_S", "5.0"))
+        if not _drain_load_queue(linker, drain_s):
+            linker._elastic_rdma_hung = True
+            success = False
+            logger.error(
+                "L3 load_queue failed to drain within %.2fs; quarantining L3 until RDMA unblocks",
+                drain_s,
+            )
         if fault:
             linker.storage.store = original
 
@@ -260,11 +308,12 @@ def _finish_load(cache, linker, rids):
         finish_broadcast(linker, index)
         linker.num_completed_loads()
     else:
+        _trip_cooldown(linker)
         for rid in rids:
             linker.pending_loads.pop(rid, None)
-        for index in set(counter.futures) - previous:
-            counter.futures.pop(index, None)
-            linker.broadcast_loads.pop(index, None)
+        for idx in set(counter.futures) - previous:
+            counter.futures.pop(idx, None)
+            linker.broadcast_loads.pop(idx, None)
     _discard_completions(linker, set(rids))
     return success
 
@@ -321,10 +370,13 @@ class _SafeLoad:
         self.req._elastic_l3_miss = True
         self.req._elastic_linker_preloaded = False
 
-    def publish(self, wrapper):
-        return wrapper._publish_load(
+    def publish(self, wrapper, *, keep_req_kv=True):
+        result = wrapper._publish_load(
             self.req, self.hit, self.transfers, self.prefix_len, preloaded=True
         )
+        if not keep_req_kv:
+            self.req.kv = self.old_kv
+        return result
 
 
 def async_preloaded(req):
@@ -415,7 +467,7 @@ def _stage_wave(tree_cache, waiting_queue, width, fraction, token_cap=0):
     )
     budget = (
         int(available() * fraction)
-        if callable(available) and not linker.pending_loads
+        if callable(available) and not linker.pending_loads and not in_cooldown(linker)
         else 0
     )
     candidates = []
@@ -584,7 +636,8 @@ def _stage_one(tree_cache, wrapper, linker, waiting_queue, max_hbm_fraction, tok
     # Even an empty local queue must participate. Never sweep another read
     # into start_layer_wise_loading(), which consumes all pending metadata.
     eligible = (
-        req is not None
+        not in_cooldown(linker)
+        and req is not None
         and not linker.pending_loads
         and not _cancelled(req)
         and not getattr(req, "is_chunked", 0)
@@ -642,6 +695,9 @@ def drain_async_prefetch(tree_cache, waiting_queue=None, force_abort=False):
             success = True
     except Exception:
         logger.exception("Async L3 wave failed")
+        cancel = getattr(linker, "cancel_active_load", None)
+        if callable(cancel) and state.index >= 0:
+            cancel(state.index)
     finally:
         # A failed/expired future does not imply the worker stopped writing.
         linker.load_queue.join()
@@ -658,6 +714,8 @@ def drain_async_prefetch(tree_cache, waiting_queue=None, force_abort=False):
         for load in loads
     ]
     success, *valid = _minimum(wrapper.cache, [int(success), *valid])
+    if not success:
+        _trip_cooldown(linker)
     stats = linker.stats
     for key in (
         "prefetches",
@@ -685,7 +743,7 @@ def drain_async_prefetch(tree_cache, waiting_queue=None, force_abort=False):
         _discard_completions(linker, {load.req.rid for load in loads})
         for load, keep in zip(loads, valid):
             if success and keep:
-                load.publish(wrapper)
+                load.publish(wrapper, keep_req_kv=False)
                 stats["elastic_async_prefetches"] += 1
             else:
                 _abort_async(wrapper, load, failed=not success)
@@ -737,7 +795,7 @@ def preload_batch(tree_cache, waiting_queue, max_seqs=None, max_hbm_fraction=0.6
                 record_failure(linker, load.req.rid)
             return 0
         for load in staged:
-            load.publish(wrapper)
+            load.publish(wrapper, keep_req_kv=False)
     finally:
         for load in staged:
             load.release(cache)
@@ -753,10 +811,12 @@ def _stage_blocking(tree_cache, wrapper, waiting_queue, max_seqs, max_hbm_fracti
     cache, linker = wrapper.cache, wrapper.cache_linker
     available = cache.token_to_kv_pool_allocator.available_size
     candidates = waiting_queue[:max_seqs]
+    cooled = in_cooldown(linker)
     # Lookup itself can be collective. Agree on the order before entering it.
     eligible = [
         int(
-            not getattr(req, "_elastic_l3_miss", False)
+            not cooled
+            and not getattr(req, "_elastic_l3_miss", False)
             and not async_preloaded(req)
             and not getattr(req, "is_chunked", 0)
         )

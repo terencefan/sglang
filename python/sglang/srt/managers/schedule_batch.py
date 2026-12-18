@@ -1680,6 +1680,14 @@ class Req(ReqDllmMixin):
                 self.kv.cache_protected_len = match_result.cache_protected_len
             else:
                 self.kv.cache_protected_len = len(self.prefix_indices)
+            if not self.kv.holds_kv and self.kv.component_evicted_seqlens:
+                for comp_type, evicted_len in list(
+                    self.kv.component_evicted_seqlens.items()
+                ):
+                    if evicted_len > self.kv.cache_protected_len:
+                        self.kv.set_evicted_seqlen(
+                            comp_type, self.kv.cache_protected_len
+                        )
 
             if self.is_dllm():
                 self._update_block_offset_for_dllm()

@@ -1422,3 +1422,216 @@ def test_mooncake_kv_manager_retires_superseded_and_dead_probe_sessions(monkeypa
     mgr.engine.send_probe.reset_mock()
     mgr._run_one_probe_pass()
     mgr.engine.send_probe.assert_not_called()
+
+
+def test_load_layer_wise_aborts_remaining_layers_on_slow_replica_or_cancel(monkeypatch):
+    import os
+    import threading
+    import time
+    from unittest.mock import Mock
+
+    mdl_src = (
+        PYTHON_ROOT
+        / "sglang/srt/mem_cache/storage/mooncake_store/mooncake_direct_linker.py"
+    ).read_text()
+    tree = ast.parse(mdl_src)
+    cls_node = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "MooncakeDirectLinker"
+    )
+    ns = {
+        "os": os,
+        "time": time,
+        "threading": threading,
+        "logger": Mock(),
+        "PoolName": object,
+        "PoolTransfer": object,
+    }
+    for item in cls_node.body:
+        if isinstance(item, ast.FunctionDef) and item.name in (
+            "cancel_active_load",
+            "load_layer_wise",
+        ):
+            exec(compile(ast.Module([item], []), "<mdl>", "exec"), ns)
+
+    assert "cancel_active_load" in ns, "MooncakeDirectLinker must expose cancel_active_load"
+
+    # Case 1: Slow primary replica times out before succeeding on replica 2 -> must abort after layer 0, not repeat 61x
+    monkeypatch.setenv("ELASTIC_L3_SINGLE_CALL_MAX_SECONDS", "0.03")
+    monkeypatch.setenv("ELASTIC_SAFE_L3_LOAD_TIMEOUT_S", "5.0")
+    layer_calls = []
+
+    def slow_but_succeeding_get(keys, ptrs, sizes, offsets):
+        layer_calls.append(list(keys))
+        time.sleep(0.05)
+        return [sum(item) for item in sizes]
+
+    store = SimpleNamespace(
+        batch_get_session_start=Mock(return_value=[0]),
+        batch_get_into_multi_buffer_ranges=Mock(side_effect=slow_but_succeeding_get),
+        batch_get_session_end=Mock(),
+    )
+    counter = SimpleNamespace(complete=Mock(), fail=Mock())
+    linker = SimpleNamespace(
+        num_layers=61,
+        _load_cancel_lock=threading.Lock(),
+        _load_cancel_events={},
+        storage=SimpleNamespace(
+            store=store,
+            _get_hybrid_page_component_keys=lambda keys, transfer: (keys, None),
+            _tag_keys=lambda keys: keys,
+        ),
+        pools={
+            "kv": SimpleNamespace(
+                prepare_locations=lambda indices: list(indices),
+                get_prepared_layer_range_meta=lambda locs, layer: ([[1]], [[16]], [[0]]),
+            )
+        },
+        layer_done_counter=counter,
+    )
+    linker.cancel_active_load = ns["cancel_active_load"].__get__(linker, SimpleNamespace)
+    linker.load_layer_wise = ns["load_layer_wise"].__get__(linker, SimpleNamespace)
+
+    transfers = [[SimpleNamespace(name="kv", keys=["k0"], host_indices=[0])]]
+    linker.load_layer_wise(3, transfers)
+    assert len(layer_calls) == 1, f"Expected abort after layer 0, got {len(layer_calls)} layer calls"
+    counter.fail.assert_called_once()
+    store.batch_get_session_end.assert_called_once_with(["k0"])
+
+    # Case 2: Explicit cancel_active_load stops remaining layers immediately
+    monkeypatch.setenv("ELASTIC_L3_SINGLE_CALL_MAX_SECONDS", "10.0")
+    layer_calls.clear()
+    ev = threading.Event()
+    linker._load_cancel_events[4] = ev
+    counter2 = SimpleNamespace(complete=Mock(), fail=Mock())
+    linker.layer_done_counter = counter2
+
+    def cancel_on_first_layer(keys, ptrs, sizes, offsets):
+        layer_calls.append(list(keys))
+        linker.cancel_active_load(4)
+        return [sum(item) for item in sizes]
+
+    store.batch_get_into_multi_buffer_ranges = Mock(side_effect=cancel_on_first_layer)
+    store.batch_get_session_end.reset_mock()
+    linker.load_layer_wise(4, transfers)
+    assert len(layer_calls) == 1
+    counter2.fail.assert_called_once()
+    store.batch_get_session_end.assert_called_once_with(["k0"])
+
+
+def test_elastic_safe_load_cancels_active_wave_and_trips_collective_cooldown(
+    linker_runtime, monkeypatch
+):
+    import time
+
+    rt = linker_runtime
+    monkeypatch.setenv("ELASTIC_SAFE_L3_LOAD_TIMEOUT_S", "0.02")
+    monkeypatch.setenv("ELASTIC_SAFE_L3_COOLDOWN_S", "0.15")
+
+    events = []
+
+    def start_hanging():
+        events.append("start")
+        def hang(timeout=None):
+            raise TimeoutError("layer timeout")
+        rt.backend.layer_done_counter.futures[1] = [SimpleNamespace(result=hang)]
+        return 1
+
+    rt.backend.start_layer_wise_loading = start_hanging
+    rt.backend.cancel_active_load = lambda idx: events.append(("cancel", idx))
+    rt.backend.load_queue = SimpleNamespace(join=lambda: events.append("join"))
+
+    reqs1 = [rt.request(0), rt.request(1)]
+    assert rt.safe.preload_batch(rt.cache, reqs1) == 0
+    assert ("cancel", 1) in events
+    assert events.index(("cancel", 1)) < events.index("join")
+
+    # While cooldown is active, subsequent waves must collectively skip L3 without starting DMA
+    events.clear()
+    reqs2 = [rt.request(2), rt.request(3)]
+    assert rt.safe.preload_batch(rt.cache, reqs2) == 0
+    assert "start" not in events
+
+    # Once cooldown expires, L3 preloading resumes normally
+    time.sleep(0.18)
+    def start_ok():
+        events.append("start_ok")
+        rt.backend.completed_loads.put(list(rt.backend.pending_loads))
+        rt.backend.pending_loads.clear()
+        rt.backend.layer_done_counter.futures[2] = [
+            SimpleNamespace(result=lambda timeout=None: True)
+        ]
+        return 2
+
+    rt.backend.start_layer_wise_loading = start_ok
+    reqs3 = [rt.request(4), rt.request(5)]
+    assert rt.safe.preload_batch(rt.cache, reqs3) == 2
+    assert "start_ok" in events
+
+
+def test_unadmitted_preload_restores_req_kv_and_init_next_round_clamps_evicted_seqlen(
+    linker_runtime, monkeypatch
+):
+    """Regression test for P8/P10 unified_radix_cache.py:1260 crash:
+    `AssertionError: new_prefix_len=15872, len(new_indices)=9984`.
+
+    When `preload_batch` (or `drain_async_prefetch`) publishes an L3 hit into the
+    radix tree for an unadmitted request sitting in `waiting_queue`, PREPARE sets
+    `req.kv.component_evicted_seqlens[SWA] = boundary` for `cache.insert(...)`.
+    Once `cache.insert(...)` completes, `req.kv` MUST be restored to `old_kv`
+    (while keeping `req._elastic_linker_preloaded = True`), and
+    `Req.init_next_round_input` must clamp any stale `evicted_seqlen` when
+    `not self.kv.holds_kv` so a request whose unlocked SWA tail was evicted
+    before admission never enters chunked prefill with `evicted_seqlen > cache_protected_len`.
+    """
+    rt = linker_runtime
+    inserted_evicted = []
+    orig_insert = rt.cache.insert
+
+    def recording_insert(params):
+        inserted_evicted.append(dict(params.component_evicted_seqlens))
+        return orig_insert(params)
+
+    rt.cache.insert = recording_insert
+
+    # 1. preload_batch: tree insert sees {"swa": 2}, unadmitted waiting_queue reqs keep {"swa": 0}
+    reqs = [rt.request(10), rt.request(11)]
+    assert rt.safe.preload_batch(rt.cache, reqs, 2) == 2
+    assert inserted_evicted == [{"swa": 2}, {"swa": 2}]
+    assert all(req._elastic_linker_preloaded is True for req in reqs)
+    assert all(
+        req.kv.component_evicted_seqlens == {"swa": 0} for req in reqs
+    ), f"Unadmitted waiting_queue requests retained poisoned SWA cursor: {[r.kv.component_evicted_seqlens for r in reqs]}"
+
+    # 2. drain_async_prefetch: same guarantee for speculative async prefetch
+    inserted_evicted.clear()
+    monkeypatch.setenv("ELASTIC_ASYNC_L3_PREFETCH", "1")
+    async_reqs = [rt.request(20)]
+    for r in async_reqs:
+        r.is_chunked = 0
+        r.full_untruncated_fill_ids = [1, 2, 3]
+    assert rt.safe.maybe_start_async_prefetch(rt.cache, async_reqs) is True
+    assert rt.safe.drain_async_prefetch(rt.cache, async_reqs) is True
+    assert inserted_evicted == [{"swa": 2}]
+    assert async_reqs[0]._elastic_linker_preloaded is True
+    assert async_reqs[0].kv.component_evicted_seqlens == {"swa": 0}
+
+    # 3. Belt-and-suspenders guard in schedule_batch.py Req.init_next_round_input
+    sb_src = (PYTHON_ROOT / "sglang/srt/managers/schedule_batch.py").read_text()
+    sb_tree = ast.parse(sb_src)
+    req_cls = next(
+        n for n in sb_tree.body if isinstance(n, ast.ClassDef) and n.name == "Req"
+    )
+    init_fn = next(
+        n
+        for n in req_cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "init_next_round_input"
+    )
+    fn_src = ast.get_source_segment(sb_src, init_fn)
+    assert (
+        fn_src is not None
+        and "not self.kv.holds_kv" in fn_src
+        and "component_evicted_seqlens" in fn_src
+    ), "Req.init_next_round_input must clamp stale component_evicted_seqlens when not self.kv.holds_kv"
+

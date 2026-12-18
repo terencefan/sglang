@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
+import time
 from concurrent.futures import Future
 from queue import Empty, Queue
 
@@ -196,6 +198,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.layer_done_counter
             )
         self.pending_loads: dict[str, list[PoolTransfer]] = {}
+        self._load_cancel_lock = threading.Lock()
+        self._load_cancel_events: dict[int, threading.Event] = {}
         self.gc_frozen = False
         self.load_queue: Queue[
             tuple[int, dict[str, list[PoolTransfer]], object] | None
@@ -366,9 +370,24 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 ready_event,
             )
         if broadcaster is None or broadcaster.is_src:
+            with self._load_cancel_lock:
+                self._load_cancel_events[counter_index] = threading.Event()
             self.load_queue.put((counter_index, pending, ready_event))
         self.stats["load"] += len(pending)
         return counter_index
+
+    def cancel_active_load(self, counter_index: int) -> None:
+        events = getattr(self, "_load_cancel_events", None)
+        if not events:
+            return
+        lock = getattr(self, "_load_cancel_lock", None)
+        if lock is not None:
+            with lock:
+                ev = events.get(counter_index)
+        else:
+            ev = events.get(counter_index)
+        if ev is not None:
+            ev.set()
 
     def _broadcast_loaded_layers(self, index: int, threshold: int) -> None:
         batch = self.broadcast_loads.get(index)
@@ -414,15 +433,38 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     self.layer_done_counter.fail(counter_index, error)
                     logger.exception("Mooncake layer-wise load batch failed")
                 finally:
+                    with self._load_cancel_lock:
+                        self._load_cancel_events.pop(counter_index, None)
                     if not replicated:
                         self.completed_loads.put(list(pending))
             finally:
                 self.load_queue.task_done()
 
     def load_layer_wise(
-        self, counter_index: int, request_transfers: list[list[PoolTransfer]]
+        self,
+        counter_index: int,
+        request_transfers: list[list[PoolTransfer]],
+        cancel_event: threading.Event | None = None,
     ) -> None:
         started = []
+        if cancel_event is None:
+            events = getattr(self, "_load_cancel_events", None)
+            lock = getattr(self, "_load_cancel_lock", None)
+            if events:
+                if lock is not None:
+                    with lock:
+                        cancel_event = events.get(counter_index)
+                else:
+                    cancel_event = events.get(counter_index)
+        max_call_s = float(
+            os.environ.get("ELASTIC_L3_SINGLE_CALL_MAX_SECONDS", "15.0")
+        )
+        max_total_s = float(
+            os.environ.get("ELASTIC_SAFE_L3_LOAD_TIMEOUT_S", "30.0")
+        )
+        wave_deadline = (
+            (time.monotonic() + max_total_s) if max_total_s > 0 else None
+        )
         try:
             batches: dict[PoolName, tuple[list[str], list[int]]] = {}
             for transfers in request_transfers:
@@ -438,6 +480,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         )
                     )
             for keys, _ in batches.values():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TimeoutError("Mooncake layer-wise load cancelled before session start")
                 result = self.storage.store.batch_get_session_start(keys)
                 if list(result) != [0] * len(keys):
                     raise RuntimeError(
@@ -447,13 +491,26 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 started.append(keys)
 
             for layer in range(self.num_layers):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TimeoutError(
+                        f"Mooncake layer-wise load cancelled at layer={layer}/{self.num_layers}"
+                    )
+                if wave_deadline is not None and time.monotonic() >= wave_deadline:
+                    raise TimeoutError(
+                        f"Mooncake layer-wise load exceeded {max_total_s:.1f}s budget at layer={layer}/{self.num_layers}"
+                    )
                 for name, (keys, locations) in batches.items():
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TimeoutError(
+                            f"Mooncake layer-wise load cancelled at pool={name}, layer={layer}/{self.num_layers}"
+                        )
                     meta = self.pools[name].get_prepared_layer_range_meta(
                         locations, layer
                     )
                     if meta is None:
                         continue
                     ptrs, sizes, offsets = meta
+                    call_t0 = time.monotonic()
                     result = self.storage.store.batch_get_into_multi_buffer_ranges(
                         keys,
                         ptrs,
@@ -461,6 +518,42 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         offsets,
                     )
                     expected = [sum(item) for item in sizes]
+                    if (
+                        result is not None
+                        and not isinstance(result, int)
+                        and len(result) == len(expected)
+                        and list(result) != expected
+                    ):
+                        result = list(result)
+                        for retry_idx, delay_s in enumerate((0.02, 0.05, 0.10), start=1):
+                            retry_indices = [
+                                i for i, (r, e) in enumerate(zip(result, expected))
+                                if r == -600 and r != e
+                            ]
+                            if not retry_indices:
+                                break
+                            if cancel_event is not None and cancel_event.is_set():
+                                break
+                            if wave_deadline is not None and time.monotonic() + delay_s >= wave_deadline:
+                                break
+                            time.sleep(delay_s)
+                            sub_res = self.storage.store.batch_get_into_multi_buffer_ranges(
+                                [keys[i] for i in retry_indices],
+                                [ptrs[i] for i in retry_indices],
+                                [sizes[i] for i in retry_indices],
+                                [offsets[i] for i in retry_indices],
+                            )
+                            if sub_res is None or isinstance(sub_res, int) or len(sub_res) != len(retry_indices):
+                                break
+                            for i, val in zip(retry_indices, sub_res):
+                                result[i] = val
+                            if result == expected:
+                                logger.warning(
+                                    "Mooncake range get recovered %d/%d -600 keys on retry %d (pool=%s, layer=%d)",
+                                    len(retry_indices), len(expected), retry_idx, name, layer,
+                                )
+                                break
+                    call_elapsed = time.monotonic() - call_t0
                     if (
                         result is None
                         or isinstance(result, int)
@@ -470,6 +563,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                             f"Mooncake range get failed for pool={name}, "
                             f"layer={layer}: transferred={result}, "
                             f"expected={expected}"
+                        )
+                    if (
+                        max_call_s > 0
+                        and call_elapsed >= max_call_s
+                        and layer + 1 < self.num_layers
+                    ):
+                        raise TimeoutError(
+                            f"Mooncake slow-replica circuit breaker tripped for pool={name}, "
+                            f"layer={layer}/{self.num_layers}: call took {call_elapsed:.2f}s >= {max_call_s:.2f}s"
                         )
                 self.layer_done_counter.complete(counter_index, layer)
         except BaseException as error:
