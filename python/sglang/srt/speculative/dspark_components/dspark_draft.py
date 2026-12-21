@@ -29,7 +29,7 @@ from sglang.srt.speculative.spec_info import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import draft_tp_context
-from sglang.srt.utils.common import is_pin_memory_available
+from sglang.srt.utils.common import is_maca, is_pin_memory_available
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 logger = logging.getLogger(__name__)
@@ -50,6 +50,14 @@ _DRAFT_STEP_LOGITS = Invariant("dspark.draft.step_logits", Bucket.GUARD, NotNaN(
 _DRAFT_PROBS = Invariant(
     "dspark.draft.probs", Bucket.SOFTEN, NotNaN(), recover=_one_hot_token0
 )
+
+
+def _draft_token_count(num_tokens: int, device: str | torch.device) -> torch.Tensor:
+    if is_maca() and envs.SGLANG_C550_ENABLE_ASYNC_DRAFT_COUNT.get():
+        # Enqueue the scalar fill on the consumer stream. torch.tensor with
+        # a host scalar blocks here on the preceding target graph.
+        return torch.full((), num_tokens, dtype=torch.int32, device=device)
+    return torch.tensor(num_tokens, dtype=torch.int32, device=device)
 
 
 def _make_num_token_non_padded(
@@ -444,8 +452,8 @@ class DraftBlockProposer:
             ),
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
-        draft_forward_batch.num_token_non_padded = torch.tensor(
-            draft_block_ids.numel(), dtype=torch.int32, device=device
+        draft_forward_batch.num_token_non_padded = _draft_token_count(
+            draft_block_ids.numel(), device
         )
         draft_forward_batch.num_token_non_padded_cpu = draft_block_ids.numel()
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)

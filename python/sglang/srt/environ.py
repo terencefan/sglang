@@ -1557,6 +1557,11 @@ class Envs:
     # DeepSeek V4
     # ===================================================================
 
+    # MetaX C550 decode experiments. Set identically on all TP ranks before capture.
+    SGLANG_C550_ENABLE_CHUNKED_VOCAB_GATHER = EnvBool(False)
+    SGLANG_C550_ENABLE_PACKED_MHC = EnvBool(False)
+    SGLANG_C550_ENABLE_ASYNC_DRAFT_COUNT = EnvBool(False)
+
     # Model and Quantization
     # Set False when using FP4-to-FP8 converted DeepSeek V4 checkpoint.
     SGLANG_DSV4_FP4_EXPERTS = EnvBool(True)

@@ -2234,6 +2234,7 @@ def _hc_mix_stats_partial_kernel(
     BLOCK_K: tl.constexpr,
     PART_MIX_MAJOR: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
+    PACKED: tl.constexpr = False,
 ):
     """Mixing dot products and row sum of squares over one K slice."""
     pid_m = tl.program_id(0)
@@ -2261,19 +2262,28 @@ def _hc_mix_stats_partial_kernel(
         ).to(tl.float32)
         acc += tl.dot(x_tile, w_tile, input_precision=DOT_PRECISION)
         sq += tl.sum(x_tile * x_tile, axis=1)
-    if PART_MIX_MAJOR:
+    if PACKED:
+        # One aligned row per slice. Column 24 holds the square sum.
+        packed = tl.where(offs_n[None, :] == MIX, sq[:, None], acc)
         tl.store(
-            part_mix_ptr + (pid_s * MIX + offs_n[:, None]) * M + offs_m[None, :],
-            tl.trans(acc),
-            mask=mask_n[:, None] & mask_m[None, :],
+            part_mix_ptr + (pid_s * M + offs_m[:, None]) * MIX_PAD + offs_n[None, :],
+            packed,
+            mask=mask_m[:, None] & (offs_n[None, :] <= MIX),
         )
     else:
-        tl.store(
-            part_mix_ptr + (pid_s * M + offs_m[:, None]) * MIX + offs_n[None, :],
-            acc,
-            mask=mask_m[:, None] & mask_n[None, :],
-        )
-    tl.store(part_sq_ptr + pid_s * M + offs_m, sq, mask=mask_m)
+        if PART_MIX_MAJOR:
+            tl.store(
+                part_mix_ptr + (pid_s * MIX + offs_n[:, None]) * M + offs_m[None, :],
+                tl.trans(acc),
+                mask=mask_n[:, None] & mask_m[None, :],
+            )
+        else:
+            tl.store(
+                part_mix_ptr + (pid_s * M + offs_m[:, None]) * MIX + offs_n[None, :],
+                acc,
+                mask=mask_m[:, None] & mask_n[None, :],
+            )
+        tl.store(part_sq_ptr + pid_s * M + offs_m, sq, mask=mask_m)
 
 
 @triton.jit
@@ -2469,6 +2479,7 @@ def _hc_mix_reduce_sinkhorn_kernel(
     EPS: tl.constexpr,
     part_mix_residual_ptr=None,
     PART_MIX_MAJOR: tl.constexpr = False,
+    PACKED: tl.constexpr = False,
 ):
     """One CTA per row keeps the sinkhorn reductions two-dimensional."""
     row = tl.program_id(0)
@@ -2478,32 +2489,45 @@ def _hc_mix_reduce_sinkhorn_kernel(
     jj = j[:, None]
     kk = j[None, :]
 
-    a_pre = tl.zeros([HC], dtype=tl.float32)
-    a_post = tl.zeros([HC], dtype=tl.float32)
-    a_comb = tl.zeros([HC, HC], dtype=tl.float32)
-    sq = tl.zeros([], dtype=tl.float32)
-    for s in tl.static_range(NUM_SLICES):
-        if PART_MIX_MAJOR:
-            off = s * MIX * m + row
-            pre_off = off + j * m
-            post_off = off + (HC + j) * m
-            comb_off = off + (2 * HC + jj * HC + kk) * m
-        else:
-            off = (s * m + row) * MIX
-            pre_off = off + j
-            post_off = off + HC + j
-            comb_off = off + 2 * HC + jj * HC + kk
-        v_pre = tl.load(part_mix_ptr + pre_off)
-        v_post = tl.load(part_mix_ptr + post_off)
-        v_comb = tl.load(part_mix_ptr + comb_off)
-        if part_mix_residual_ptr is not None:
-            v_pre += tl.load(part_mix_residual_ptr + pre_off)
-            v_post += tl.load(part_mix_residual_ptr + post_off)
-            v_comb += tl.load(part_mix_residual_ptr + comb_off)
-        a_pre += v_pre
-        a_post += v_post
-        a_comb += v_comb
-        sq += tl.load(part_sq_ptr + s * m + row)
+    if PACKED:
+        tl.static_assert(HC == 4 and MIX == 24)
+        cols = tl.arange(0, 32)
+        acc = tl.zeros([32], dtype=tl.float32)
+        # Keep the original serial FP32 addition order, including for sq.
+        for s in tl.static_range(NUM_SLICES):
+            off = (s * m + row) * 32
+            acc += tl.load(part_mix_ptr + off + cols, mask=cols <= MIX, other=0.0)
+        a_pre = tl.gather(acc, j, 0)
+        a_post = tl.gather(acc, HC + j, 0)
+        a_comb = tl.reshape(tl.gather(acc, 2 * HC + tl.arange(0, 16), 0), (HC, HC))
+        sq = tl.reshape(tl.gather(acc, MIX + tl.arange(0, 1), 0), ())
+    else:
+        a_pre = tl.zeros([HC], dtype=tl.float32)
+        a_post = tl.zeros([HC], dtype=tl.float32)
+        a_comb = tl.zeros([HC, HC], dtype=tl.float32)
+        sq = tl.zeros([], dtype=tl.float32)
+        for s in tl.static_range(NUM_SLICES):
+            if PART_MIX_MAJOR:
+                off = s * MIX * m + row
+                pre_off = off + j * m
+                post_off = off + (HC + j) * m
+                comb_off = off + (2 * HC + jj * HC + kk) * m
+            else:
+                off = (s * m + row) * MIX
+                pre_off = off + j
+                post_off = off + HC + j
+                comb_off = off + 2 * HC + jj * HC + kk
+            v_pre = tl.load(part_mix_ptr + pre_off)
+            v_post = tl.load(part_mix_ptr + post_off)
+            v_comb = tl.load(part_mix_ptr + comb_off)
+            if part_mix_residual_ptr is not None:
+                v_pre += tl.load(part_mix_residual_ptr + pre_off)
+                v_post += tl.load(part_mix_residual_ptr + post_off)
+                v_comb += tl.load(part_mix_residual_ptr + comb_off)
+            a_pre += v_pre
+            a_post += v_post
+            a_comb += v_comb
+            sq += tl.load(part_sq_ptr + s * m + row)
     rsqrt = 1.0 / tl.sqrt(sq * inv_k + rms_eps)
 
     s0 = tl.load(scale_ptr + 0)
@@ -2556,12 +2580,26 @@ def hc_mix_stats_sinkhorn(
     num_slices = _num_slices_for(k)
     mix_pad = max(16, triton.next_power_of_2(mix))
     part_mix_major = _part_mix_major_for(m)
-    part_mix = torch.empty(
-        (num_slices, mix, m) if part_mix_major else (num_slices, m, mix),
-        dtype=torch.float32,
-        device=dev,
+    packed = (
+        _is_maca
+        and not _is_hip
+        and m <= 256
+        and k == 20480
+        and hc_mult == 4
+        and sinkhorn_iters == 20
+        and x_flat.dtype == torch.bfloat16
+        and envs.SGLANG_C550_ENABLE_PACKED_MHC.get()
     )
-    part_sq = torch.empty((num_slices, m), dtype=torch.float32, device=dev)
+    if packed:
+        part_mix = torch.empty((num_slices, m, mix_pad), dtype=torch.float32, device=dev)
+        part_sq = None
+    else:
+        part_mix = torch.empty(
+            (num_slices, mix, m) if part_mix_major else (num_slices, m, mix),
+            dtype=torch.float32,
+            device=dev,
+        )
+        part_sq = torch.empty((num_slices, m), dtype=torch.float32, device=dev)
     block_m = _block_m_for(m)
     _hc_mix_stats_partial_kernel[(triton.cdiv(m, block_m), num_slices)](
         x_flat,
@@ -2578,6 +2616,7 @@ def hc_mix_stats_sinkhorn(
         BLOCK_M=block_m,
         BLOCK_K=_HC_MIX_BLOCK_K,
         PART_MIX_MAJOR=part_mix_major,
+        PACKED=packed,
         DOT_PRECISION=_HC_MIX_DOT_PRECISION,
         num_warps=_num_warps_for(m),
         num_stages=_num_stages_for(m, k),
@@ -2617,6 +2656,7 @@ def hc_mix_stats_sinkhorn(
         ITERS=sinkhorn_iters,
         EPS=hc_eps,
         PART_MIX_MAJOR=part_mix_major,
+        PACKED=packed,
         num_warps=1,
     )
     return pre, post, comb
