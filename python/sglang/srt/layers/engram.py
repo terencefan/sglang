@@ -327,19 +327,41 @@ class EngramHasher(nn.Module):
             kmode = MODE_DECODE
             commit_rows, commit_last = req_slots, None
         elif mode.is_target_verify():
-            block = int(forward_batch.spec_info.draft_token_num)
-            num_real = bs * block
-            allow_padded_verify = (
-                _is_maca
-                and os.environ.get("SGLANG_METAX_PADDED_VERIFY_METADATA") == "1"
-                and num_tokens >= num_real
+            from sglang.srt.speculative.ragged_verify import (
+                resolve_ragged_verify_layout,
             )
-            assert num_tokens == num_real or allow_padded_verify, (
-                "engram target-verify expects one equal block per request, got "
-                f"{num_tokens} tokens for {bs} requests of {block}"
-            )
-            kmode = MODE_VERIFY
-            commit_rows = commit_last = None
+
+            ragged_layout = resolve_ragged_verify_layout(forward_batch)
+            if ragged_layout is not None:
+                # Read qo_indptr_device (refreshed in-place on every CUDA graph
+                # replay by _stage_ragged_verify_layout) rather than extend_start_loc.
+                qo_indptr = ragged_layout.qo_indptr_device
+                starts = qo_indptr[:-1].to(torch.int64)
+                t_idx = torch.arange(
+                    num_tokens, device=device, dtype=qo_indptr.dtype
+                )
+                row = (
+                    torch.searchsorted(qo_indptr[1:], t_idx, right=True)
+                    .clamp(max=bs - 1)
+                    .to(torch.int64)
+                )
+                num_real = num_tokens
+                kmode = MODE_EXTEND
+                commit_rows = commit_last = None
+            else:
+                block = int(forward_batch.spec_info.draft_token_num)
+                num_real = bs * block
+                allow_padded_verify = (
+                    _is_maca
+                    and os.environ.get("SGLANG_METAX_PADDED_VERIFY_METADATA") == "1"
+                    and num_tokens >= num_real
+                )
+                assert num_tokens == num_real or allow_padded_verify, (
+                    "engram target-verify expects one equal block per request, got "
+                    f"{num_tokens} tokens for {bs} requests of {block}"
+                )
+                kmode = MODE_VERIFY
+                commit_rows = commit_last = None
         else:
             assert mode.is_extend(), (
                 f"engram serves extend, target-verify and decode, not {mode}"
