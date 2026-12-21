@@ -2932,6 +2932,7 @@ class DeepseekV4AttnBackend(
             _is_maca
             and os.environ.get("SGLANG_METAX_PADDED_VERIFY_METADATA") == "1"
             and forward_batch.forward_mode.is_target_verify()
+            and resolve_ragged_verify_layout(forward_batch) is None
             and not in_prefill_graph
             and x.shape[0] == positions.shape[0]
         ):

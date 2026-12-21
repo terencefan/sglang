@@ -64,6 +64,23 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     if forward_batch.forward_mode.is_decode():
         return req
     if forward_batch.forward_mode.is_target_verify():
+        from sglang.srt.speculative.ragged_verify import (
+            resolve_ragged_verify_layout,
+        )
+
+        ragged_layout = resolve_ragged_verify_layout(forward_batch)
+        if ragged_layout is not None:
+            qo_indptr = ragged_layout.qo_indptr_device
+            total = (
+                int(num_tokens)
+                if num_tokens is not None
+                else int(ragged_layout.graph_num_tokens)
+            )
+            t_idx = torch.arange(total, device=req.device, dtype=qo_indptr.dtype)
+            row = torch.searchsorted(
+                qo_indptr[1:], t_idx, right=True
+            ).clamp(max=req.shape[0] - 1)
+            return req[row]
         return torch.repeat_interleave(
             req, int(forward_batch.spec_info.draft_token_num), output_size=num_tokens
         )

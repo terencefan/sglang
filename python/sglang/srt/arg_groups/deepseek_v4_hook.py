@@ -255,7 +255,10 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             and cfg.cp_strategy == "interleave"
         )
         if (
-            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+            (
+                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+                and cfg.disaggregation_mode != "decode"
+            )
             or cfg.disaggregation_transfer_backend not in ("mooncake", "fake")
             or (
                 (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
@@ -264,7 +267,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             or cfg.dcp_size != 1
         ):
             raise ValueError(
-                "DeepSeek-V4.1 DSpark PD requires static verify, Mooncake, "
+                "DeepSeek-V4.1 DSpark PD requires static verify on prefill, Mooncake, "
                 "fake test backend, "
                 "DCP=1, and CP=1 on decode. Prefill CP requires "
                 "--enable-prefill-cp with the interleave strategy. "
