@@ -71,6 +71,7 @@ from sglang.srt.utils import (
     is_cuda_alike,
     is_gfx95_supported,
     is_hip,
+    is_maca,
     is_musa,
     is_npu,
     is_shm_available,
@@ -1371,6 +1372,24 @@ class GroupCoordinator:
             # + wait_tensor, which invokes sycl_event.wait() and breaks XPU graph capture.
             reg_all_gather_into_tensor(output, input, group_name=self.unique_name)
 
+    def _c550_gather_vocab(self, local: torch.Tensor) -> torch.Tensor:
+        # 64 rows of the BF16 shard still used FC8 in the C550 TP8 trace.
+        # Reuse one rank-major scratch on the current stream. Each transpose
+        # lands directly in the final row range, including a short last chunk.
+        rows, width = local.shape
+        chunk_rows = 64
+        result = local.new_empty((rows, self.world_size, width))
+        scratch = local.new_empty((self.world_size * chunk_rows, width))
+        for start in range(0, rows, chunk_rows):
+            chunk = local[start : start + chunk_rows].contiguous()
+            n = chunk.shape[0]
+            stacked = scratch[: self.world_size * n]
+            self.all_gather_into_tensor(stacked, chunk)
+            result[start : start + n].copy_(
+                stacked.view(self.world_size, n, width).transpose(0, 1)
+            )
+        return result.view(rows, -1)
+
     def all_gather(
         self,
         input_: torch.Tensor,
@@ -1414,6 +1433,20 @@ class GroupCoordinator:
             # Convert negative dim to positive.
             dim += input_.dim()
         input_size = input_.size()
+        # Only replicated shape/dtype/group properties decide the collective
+        # sequence. Never branch on a rank's pointer alignment or stride.
+        if (
+            dim == 1
+            and world_size == 8
+            and input_.ndim == 2
+            and input_size[1] == 16160
+            and 64 < input_size[0] <= 192
+            and input_.dtype == torch.bfloat16
+            and input_.is_cuda
+            and is_maca()
+            and envs.SGLANG_C550_ENABLE_CHUNKED_VOCAB_GATHER.get()
+        ):
+            return self._c550_gather_vocab(input_)
         # NOTE: we have to use concat-style all-gather here,
         # stack-style all-gather has compatibility issues with
         # torch.compile . see https://github.com/pytorch/pytorch/issues/138795
