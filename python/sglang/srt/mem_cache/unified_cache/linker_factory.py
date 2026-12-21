@@ -42,6 +42,7 @@ def create_unified_cache_linker(
     forward_stream: torch.cuda.Stream | None = None,
 ) -> UnifiedCacheLinker:
     load_mode, prefetch_policy, backend_config = parse_linker_load_options(config)
+    restore_checkpoint = (config or {}).get("restore_bounded_replay_checkpoint", False)
     extra_config = backend_config
     if backend == "dynamic":
         config = UnifiedCacheLinkerConfig.from_dict(
@@ -91,6 +92,7 @@ def create_unified_cache_linker(
         extra_config=deepcopy(extra_config),
         forward_stream=forward_stream,
     )
+    linker.restore_bounded_replay_checkpoint = restore_checkpoint
     linker.load_mode = load_mode
     linker.prefetch_policy = prefetch_policy
     return linker

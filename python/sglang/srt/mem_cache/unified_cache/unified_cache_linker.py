@@ -26,6 +26,7 @@ Prefetch publishes complete KV before admission and recomputes failed reads.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
@@ -61,6 +62,14 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+
+def production_even_tail_mode(value: str) -> str:
+    """Only the disabled and deployed restore paths belong to this snapshot."""
+    if value not in {"off", "production_restore"}:
+        raise ValueError("even-tail mode must be off or production_restore")
+    return value
+
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
@@ -194,6 +203,14 @@ class UnifiedCacheLinker(ABC):
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
+    def configure_decode_complete_windows(self, pool_names: set[str]) -> None:
+        """Isolate window keys from legacy objects; only Decode may write them.
+
+        Backends must explicitly implement this provenance contract before the
+        wrapper can consume a checkpoint past the local replay holdback.
+        """
+        raise NotImplementedError("Backend has no Decode-complete window namespace")
+
     def record_transfer_ready(self) -> TransferReady:
         """Record what a transfer waits on before it touches device pages.
 
@@ -242,6 +259,9 @@ class UnifiedCacheLinker(ABC):
     def finish_layer_wise_loading(self, counter_index: int) -> bool:
         """Wait until the batch started as ``counter_index`` stops writing to
         device memory; True when every layer landed."""
+
+    def discard_lookup(self, rid: str) -> None:
+        """Release request-local lookup metadata when no load is ever queued."""
 
     @abstractmethod
     def cancel_queued_load(self, rid: str) -> bool:
@@ -340,6 +360,24 @@ class UnifiedCacheLinkerWrapper:
             for window in self._windows
             if window.pool_name not in cache_linker.pools
         )
+        self.restore_bounded_replay_checkpoint = getattr(
+            cache_linker, "restore_bounded_replay_checkpoint", False
+        )
+        if self.restore_bounded_replay_checkpoint and (
+            self.load_mode != "layer_wise"
+            or not getattr(cache, "decoder_swa_bounded_replay", False)
+            or not self._windows
+            or self._skipped_windows
+            or not all(w.gates_prefix_match for w in self._windows)
+        ):
+            raise ValueError(
+                "Bounded replay checkpoint restore requires bounded replay, "
+                "layer_wise loading and every native paged window pool."
+            )
+        if self.restore_bounded_replay_checkpoint:
+            cache_linker.configure_decode_complete_windows(
+                {w.pool_name for w in self._windows}
+            )
         self._components = tuple(
             component
             for component in cache._components_tuple
@@ -358,6 +396,19 @@ class UnifiedCacheLinkerWrapper:
         self.pending_offloads: list[_PendingOffload] = []
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
+        self.complete_window_min_prefix_len = 0
+        self.even_tail_shadow = None
+        tail_mode = production_even_tail_mode(
+            os.environ.get("SGLANG_EXPERIMENTAL_EVEN_TAIL_MODE", "off")
+        )
+        if tail_mode != "off":
+            from sglang.srt.mem_cache.experimental_even_tail_manager import (
+                EvenTailShadowManager,
+            )
+
+            self.even_tail_shadow = EvenTailShadowManager(
+                cache, cache_linker, mode=tail_mode
+            )
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
@@ -370,12 +421,75 @@ class UnifiedCacheLinkerWrapper:
         return self.cache_linker.layer_done_counter
 
     def has_hit(self, rid: str) -> bool:
-        return rid in self.hit_markers
+        return rid in self.hit_markers or (
+            getattr(self, "even_tail_shadow", None) is not None
+            and rid in self.even_tail_shadow.pending
+        )
+
+    def observe_even_tail(self, req, result, max_prefix_len):
+        manager = getattr(self, "even_tail_shadow", None)
+        if manager is None:
+            return result
+        # A rematch supersedes the prior stage and its warm anchor.
+        manager.pending.pop(req.rid, None)
+        candidate = manager.observe_match(req, result, max_prefix_len)
+        if (
+            manager.mode not in {"canary_restore", "production_restore"}
+            or candidate is None
+            or (getattr(req, "cache_salt", None) or "").startswith(
+                "even-tail-canary-shadow-"
+            )
+        ):
+            return result
+        count = candidate.payload.frontier - candidate.payload.anchor
+        if count < 128 or count > 254:
+            return result
+        if result.host_hit_length and req.rid not in self.hit_markers:
+            return result
+        if len(manager.pending) >= 8 and req.rid not in manager.pending:
+            return result
+        manager.pending[req.rid] = candidate
+        if req.rid in self.hit_markers:
+            # Admission permits a load to reveal additional FULL tokens; keep the
+            # aligned promise so failed tail loading can retain that baseline.
+            return result
+        window_hits = dict(result.window_host_hit_lengths)
+        for window in self._windows:
+            window_hits[window.window_sub_pool] = max(
+                window_hits.get(window.window_sub_pool, 0), count
+            )
+        return result._replace(
+            last_host_node=result.best_match_node,
+            host_hit_length=count,
+            window_host_hit_lengths=window_hits,
+        )
 
     # ---- match: probe the remote store and report host_hit_length ----
 
-    def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
+    def match(
+        self,
+        key: RadixKey,
+        req: Req,
+        result: MatchResult,
+        *,
+        storage_max_prefix_len: int | None = None,
+    ) -> MatchResult:
         cache = self.cache
+        legacy_key_len = len(key)
+        # Local radix rows still obey the replay holdback. Only remote state
+        # validated by every pool and rank can cross it. Do not reconstruct the
+        # caller's logprob/embedding/DLLM cap from the request: use its exact cap.
+        if (
+            self.restore_bounded_replay_checkpoint
+            and storage_max_prefix_len is not None
+            and not key.is_bigram
+        ):
+            key = RadixKey(
+                key.token_ids,
+                extra_key=key.extra_key,
+                cache_salt=key.cache_salt,
+                limit=max(0, min(storage_max_prefix_len, len(key.token_ids) - 1)),
+            )
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
         page = cache.page_size
         device_hit_len = result.device_prefix_len
@@ -398,6 +512,10 @@ class UnifiedCacheLinkerWrapper:
                 return result
             lookup_transfers.append(transfer)
         by_pool = {transfer.name: transfer for transfer in lookup_transfers}
+        if self.restore_bounded_replay_checkpoint:
+            by_pool[PoolName.KV].legacy_lookup_max_pages = max(
+                0, (legacy_key_len - device_hit_len) // page
+            )
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         hit_pages = self._sync_restorable_prefix(
@@ -704,6 +822,11 @@ class UnifiedCacheLinkerWrapper:
         cache = self.cache
         hit = self.hit_markers.pop(req.rid, None)
         if hit is None:
+            if getattr(self, "even_tail_shadow", None) is not None:
+                tail = self.even_tail_shadow.restore_append(req)
+                if tail is not None:
+                    self.private_load_indices[req.rid] = tail
+                    return len(tail), req.last_node
             return 0, req.last_node
 
         device_hit_len = hit.device_hit_len
@@ -768,11 +891,16 @@ class UnifiedCacheLinkerWrapper:
             and req.swa_branching_seqlen <= prefix_len
         ):
             req.swa_branching_seqlen = None
-        self.private_load_indices[req.rid] = full_transfer.device_indices
+        loaded_indices = full_transfer.device_indices
+        if getattr(self, "even_tail_shadow", None) is not None:
+            extended = self.even_tail_shadow.restore_append(req, loaded_indices)
+            if extended is not None:
+                loaded_indices = extended
+        self.private_load_indices[req.rid] = loaded_indices
         self.inflight_load_rids.append(req.rid)
         # The tail comes from the external store, not a host tier.
         req.host_hit_is_storage = True
-        return len(full_transfer.device_indices), req.last_node
+        return len(loaded_indices), req.last_node
 
     def _update_load(
         self,
@@ -811,6 +939,14 @@ class UnifiedCacheLinkerWrapper:
             if self._skipped_windows:
                 skipped = {window.pool_name for window in self._skipped_windows}
                 transfers = [t for t in transfers if t.name not in skipped]
+            if (
+                self.restore_bounded_replay_checkpoint
+                and self.complete_window_min_prefix_len
+            ):
+                end = self.cache.tree_core.collect_path_info([node_id])[0][-1].path_end
+                if end < self.complete_window_min_prefix_len:
+                    windows = {w.pool_name for w in self._windows}
+                    transfers = [t for t in transfers if t.name not in windows]
             if self.offload_skip_prefix_len:
                 transfers = self._drop_offload_skip_prefix(node_id, transfers)
                 if transfers is None:
@@ -818,13 +954,21 @@ class UnifiedCacheLinkerWrapper:
             self._offload_node(node_id, transfers)
 
     @contextmanager
-    def skip_offload_prefix(self, length: int):
-        """Skip offloading the first ``length`` radix-key units during an insert."""
+    def skip_offload_prefix(
+        self, length: int, *, complete_window_min_prefix_len: int = 0
+    ):
+        """Skip delegated pages and reject Decode checkpoints before its prompt.
+
+        The initial P transfer only guarantees the last SWA window. A rounded
+        checkpoint before the prompt end may include unwritten late-layer rows.
+        """
+        previous = self.offload_skip_prefix_len, self.complete_window_min_prefix_len
         self.offload_skip_prefix_len = length
+        self.complete_window_min_prefix_len = complete_window_min_prefix_len
         try:
             yield
         finally:
-            self.offload_skip_prefix_len = 0
+            self.offload_skip_prefix_len, self.complete_window_min_prefix_len = previous
 
     def _drop_offload_skip_prefix(
         self, node_id: NodeId, transfers: list[PoolTransfer]
@@ -979,6 +1123,8 @@ class UnifiedCacheLinkerWrapper:
         self._clear_state()
 
     def _clear_state(self) -> None:
+        if getattr(self, "even_tail_shadow", None) is not None:
+            self.even_tail_shadow.pending.clear()
         for request, state in list(self.prefetches.items()):
             state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
@@ -997,12 +1143,21 @@ class UnifiedCacheLinkerWrapper:
 
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
+        if getattr(self, "even_tail_shadow", None) is not None:
+            self.even_tail_shadow.pending.pop(rid, None)
         self.hit_markers.pop(rid, None)
+        if self.restore_bounded_replay_checkpoint:
+            self.cache_linker.discard_lookup(rid)
         self._cancel_prefetch(request, reason="released")
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and self.cache_linker.cancel_queued_load(rid):
             self.inflight_load_rids.remove(rid)
+            self.private_load_indices.pop(rid, None)
+        if (
+            getattr(self, "even_tail_shadow", None) is not None
+            and rid not in self.inflight_load_rids
+        ):
             self.private_load_indices.pop(rid, None)
 
     def close(self) -> None:

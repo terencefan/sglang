@@ -209,6 +209,11 @@ class PoolTransfer:
     # BLOCK_GROUPS geometry: FULL pages per block and keys (pages) per group.
     block_pages: int = 0
     group_pages: int = 0
+    # Direct-Linker request-local namespace selection; never mutate Store globals
+    # while asynchronous loads from another request may still be in flight.
+    storage_suffix_override: Optional[str] = None
+    # Tail-relative old replay-safe bound, only used by the opt-in checkpoint path.
+    legacy_lookup_max_pages: Optional[int] = None
 
     def __post_init__(self):
         self.name = host_pool_name(self.name)
@@ -272,6 +277,8 @@ class PoolTransferResult:
     # per-rank maximum would pick a length that is illegal on another rank; the
     # caller intersects these sets instead.
     restorable_prefix_pages: Optional[List[int]] = None
+    # Opt-in physical existence hint. A logical KV anchor is not a cache hit.
+    physical_object_hit: bool = False
 
     @classmethod
     def empty(cls) -> PoolTransferResult:

@@ -1006,6 +1006,11 @@ class SchedulerBatchResultProcessor:
         # result.grammar_retained_tokens below instead of re-advancing.
         self.advance_grammar_fsm(result, batch)
 
+        record_acceptance = (
+            self.metrics_collector is not None
+            and self.metrics_reporter.is_stats_logging_rank
+        )
+        acceptance_counts = {} if record_acceptance else None
         predict_tokens = []
         for i, req in enumerate(batch.reqs):
             accept_tokens = next_token_ids[i * stride : i * stride + accept_lens[i]]
@@ -1024,6 +1029,10 @@ class SchedulerBatchResultProcessor:
                 num_accept_tokens = len(accept_tokens)
                 req.kv.commit_decode(num_accept_tokens)
                 req.spec_verify_ct += 1
+                if acceptance_counts is not None:
+                    acceptance_counts[num_accept_tokens] = (
+                        acceptance_counts.get(num_accept_tokens, 0) + 1
+                    )
 
                 num_correct_drafts = result.num_correct_drafts_per_req_cpu[i]
                 req.spec_num_correct_drafts += num_correct_drafts
@@ -1037,6 +1046,10 @@ class SchedulerBatchResultProcessor:
 
             predict_tokens.append(accept_tokens)
 
+        if acceptance_counts:
+            self.metrics_collector.observe_spec_acceptance_counts(
+                acceptance_counts, verify_width=stride
+            )
         return predict_tokens
 
     def _accept_grammar_tokens(

@@ -41,6 +41,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_serving,
+    get_spec,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.gauge_histogram import GaugeHistogram
@@ -385,6 +386,12 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
+        self.storage_waiting_reqs = Gauge(
+            name="sglang:storage_waiting_reqs",
+            documentation="Queued requests with an outstanding poll-observed L3 wait; phases may overlap.",
+            labelnames=[*labels.keys(), "phase"],
+            multiprocess_mode="mostrecent",
+        )
         self.num_grammar_queue_reqs = Gauge(
             name="sglang:num_grammar_queue_reqs",
             documentation="The number of requests in the grammar waiting queue.",
@@ -544,6 +551,38 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Speculative decoding
         # =================================================================
+        # Live spec-v2 counters share the KV-commit accounting point. Unlike
+        # request-finish metrics, long-running requests contribute immediately.
+        self.spec_committed_tokens_total = Counter(
+            name="sglang:spec_committed_tokens_total",
+            documentation="Spec-v2 tokens committed to KV after grammar truncation, including bonus, before EOS/output-limit emission trimming.",
+            labelnames=labels.keys(),
+        ).labels(**labels)
+        self.spec_request_verifications_total = Counter(
+            name="sglang:spec_request_verifications_total",
+            documentation="Spec-v2 request verification rounds settled into KV; excludes retired rows, includes zero-token grammar settlements.",
+            labelnames=labels.keys(),
+        ).labels(**labels)
+        self.spec_accept_length_occurrences_total = Counter(
+            name="sglang:spec_accept_length_occurrences_total",
+            documentation="Spec-v2 KV-committed length per request verification round, including bonus; integer lengths, not cumulative buckets.",
+            labelnames=[*labels.keys(), "accepted_length"],
+        )
+        self._spec_accept_length_children = {}
+        # Export zero baselines before the first decode, so initial accepted
+        # lengths are not lost when rate() first sees a histogram series.
+        initial_verify_width = (
+            int(get_spec().speculative_num_draft_tokens or 0)
+            if server_args is not None
+            else 0
+        )
+        for length in range(initial_verify_width + 1):
+            child = self.spec_accept_length_occurrences_total.labels(
+                **labels, accepted_length=str(length)
+            )
+            child.inc(0)
+            self._spec_accept_length_children[length] = child
+
         self.spec_accept_length = Gauge(
             name="sglang:spec_accept_length",
             documentation="Mean acceptance length of speculative decoding (accepted drafts + bonus token per forward).",
@@ -1399,6 +1438,36 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
+
+    def observe_spec_acceptance_counts(
+        self, counts: Dict[int, int], *, verify_width: int
+    ) -> None:
+        """Record already-CPU batch counts; no GPU reads or per-token updates.
+
+        Only the attention TP/CP leader calls this. Explicit zero bins distinguish
+        an unobserved length from a missing exporter. The width comes from the
+        actual verify result, including for adaptive-width batches.
+        """
+        if not counts:
+            return
+        if verify_width < 1 or any(
+            length < 0 or length > verify_width or count < 0
+            for length, count in counts.items()
+        ):
+            raise ValueError("invalid speculative acceptance counts or verify width")
+        for length in range(verify_width + 1):
+            if length not in self._spec_accept_length_children:
+                child = self.spec_accept_length_occurrences_total.labels(
+                    **self.labels, accepted_length=str(length)
+                )
+                child.inc(0)
+                self._spec_accept_length_children[length] = child
+        self.spec_committed_tokens_total.inc(
+            sum(length * count for length, count in counts.items())
+        )
+        self.spec_request_verifications_total.inc(sum(counts.values()))
+        for length, count in counts.items():
+            self._spec_accept_length_children[length].inc(count)
 
     @classmethod
     def init_new(

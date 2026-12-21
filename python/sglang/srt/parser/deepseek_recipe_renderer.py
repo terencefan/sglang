@@ -277,9 +277,17 @@ class DeepSeekRecipe:
         """Prompt ids for `body` (see `pre_normalize`); a request recipe rejects
         raises ValueError. `image_urls` receives the images in placeholder order."""
         conversation = self.convert(body, effort_budget=effort_budget)
-        prompt_ids = self.encode_conversation(conversation, effort_budget=effort_budget)
+        encoding = self._encoding
+        clear = (body.get("chat_template_kwargs") or {}).get("clear_thinking")
+        if clear is not None:
+            if not isinstance(clear, bool):
+                raise ValueError("clear_thinking must be boolean")
+            encoding = encoding.with_clear_thinking(clear)
+        prompt_ids = self.encode_conversation(
+            conversation, effort_budget=effort_budget, encoding=encoding
+        )
         if image_urls is not None:
-            rendered = self._encoding.render_conversation(conversation)
+            rendered = encoding.render_conversation(conversation)
             image_urls.extend(
                 source.url or source.data_url for source in rendered.image_sources
             )
@@ -336,13 +344,18 @@ class DeepSeekRecipe:
         )
 
     def encode_conversation(
-        self, conversation: Any, *, effort_budget: Optional[int] = None
+        self,
+        conversation: Any,
+        *,
+        effort_budget: Optional[int] = None,
+        encoding: Any = None,
     ) -> list[int]:
         """Encode a recipe `Conversation`, including a prefix of its messages."""
+        encoding = self._encoding if encoding is None else encoding
         if self._fast_prompt_tokenizer is None:
-            prompt_ids = self._encoding.encode(conversation)
+            prompt_ids = encoding.encode(conversation)
         else:
-            rendered = self._encoding.render_conversation(conversation)
+            rendered = encoding.render_conversation(conversation)
             prompt = rendered.prompt
             segments = []
             cursor = 0

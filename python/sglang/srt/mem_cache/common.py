@@ -196,6 +196,7 @@ def match_kv_cache(
             cow_mamba=cow_mamba,
             defer_cow_slot=defer_cow_slot,
             req=req,
+            storage_max_prefix_len=max_prefix_len,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():

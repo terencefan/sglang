@@ -236,6 +236,20 @@ class TestExternalLinkerFactory(unittest.TestCase):
                 "args", "params", components={"full"}, forward_stream=forward_stream
             )
 
+    def test_checkpoint_restore_option_is_common_not_backend_config(self):
+        linker = self._create(restore_bounded_replay_checkpoint=True)
+        self.assertTrue(linker.restore_bounded_replay_checkpoint)
+        self.assertNotIn("restore_bounded_replay_checkpoint", linker.args[3])
+        self.assertFalse(self._create().restore_bounded_replay_checkpoint)
+        for value in ("true", 1, None):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "boolean"),
+            ):
+                self._create(restore_bounded_replay_checkpoint=value)
+        with self.assertRaisesRegex(ValueError, "layer_wise"):
+            self._create(restore_bounded_replay_checkpoint=True, load_mode="prefetch")
+
     def test_passes_forward_stream_to_plugin(self):
         """Legacy layer-wise plugins remain usable without a prefetch override."""
         stream = object()

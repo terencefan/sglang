@@ -1052,6 +1052,8 @@ class ChatCompletionRequest(PDRoutingFields):
     # Flat sampling masks in choices[].meta_info (requires return_meta_info); base64 by default as above.
     return_flat_raw_sampling_mask: bool = False
     return_flat_raw_sampling_mask_b64: bool = True
+    clear_thinking: Optional[bool] = None
+    fast: Optional[bool] = None
     reasoning_effort: ReasoningEffortType = Field(
         default=None,
         description="Constrains effort on reasoning for reasoning models. "
