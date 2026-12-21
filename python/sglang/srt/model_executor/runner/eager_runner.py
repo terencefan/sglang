@@ -15,16 +15,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Tuple, Union
 
 import torch
 
-from sglang.kernels.ops.attention.kv_indices import (
-    create_chunked_prefix_cache_kv_indices,
-)
-from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.utils import (
@@ -34,38 +32,76 @@ from sglang.srt.layers.cp.utils import (
     is_cp_active,
     prepare_cp_forward,
 )
-from sglang.srt.layers.dp_attention import get_eager_max_batch_size, require_mlp_sync
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
-from sglang.srt.model_executor.cuda_graph_buffer_registry import build_eager_registry
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+    build_eager_registry,
+)
+from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
+    create_chunked_prefix_cache_kv_indices,
+)
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    ForwardMode,
+    PPProxyTensors,
+)
 from sglang.srt.model_executor.forward_context import (
+    ForwardContext,
     forward_context,
-    get_forward_context,
+    get_attn_backend,
     get_req_to_token_pool,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
-from sglang.srt.model_executor.runner_utils.shared_read_event import (
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    enable_tc_piecewise_cuda_graph,
+    set_tc_piecewise_forward_context,
+)
+from sglang.srt.model_executor.runner_utils import (
     maybe_publish_prefill_shared_read_done,
 )
 from sglang.srt.runtime_context import (
     get_exec,
-    get_parallel,
     get_spec,
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
 )
-from sglang.srt.utils import is_npu
-from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils.common import (
+    ceil_align,
+    get_eager_max_batch_size,
+    require_mlp_sync,
+)
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 logger = logging.getLogger(__name__)
 
+_is_hip = is_hip()
+
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+def _cp_late_layer_tail(model, forward_batch: ForwardBatch):
+    """The late-layer tail the model body selected for this prefill CP extend.
+
+    Non-CP returns it to the caller through ``DeepseekV4ForCausalLM.forward``; the
+    CP path calls the body directly, so re-derive it from the backend here. Returns
+    None unless that tail carries a CP layout.
+    """
+    # TODO(upstream): No community-merged fix is available yet; this redundant
+    # implementation is a temporary workaround. Remove once upstream lands.
+    body = getattr(model, "model", None)
+    if getattr(body, "late_layer_start", None) is None:
+        return None
+    if not forward_batch.forward_mode.is_extend_without_speculative():
+        return None
+    tail = getattr(
+        getattr(get_attn_backend(), "tail_forward_metadata", None),
+        "late_layer_tail",
+        None,
+    )
+    return tail if (tail is not None and tail.cp_metadata is not None) else None
 
 
 class EagerRunner(BaseRunner):
@@ -117,6 +153,7 @@ class EagerRunner(BaseRunner):
             max_num_token = ceil_align(max_num_token, self.attn_tp_size)
             max_num_token = ceil_align(max_num_token, get_cp_padding_align_size())
         self._eager_max_bs = max_bs
+        self._eager_num_tokens_per_req = num_tokens_per_req
         is_encoder_decoder = mr.model_config.is_encoder_decoder
         self._eager_registry = build_eager_registry(
             device=mr.device,
@@ -199,21 +236,33 @@ class EagerRunner(BaseRunner):
     def execute(
         self, forward_batch: ForwardBatch, pp_proxy_tensors=None, **kwargs
     ) -> Any:
-        with self.model_context():
-            mode = forward_batch.forward_mode
-            if mode.is_mixed() and not is_npu() and get_cp_strategy() is None:
-                # A mixed batch is extend-shaped (decode tails are 1-token
-                # extends); run it as EXTEND. NPU keeps MIXED for its dedicated
-                # kernel; CP keeps it to skip the zigzag split.
-                forward_batch.forward_mode = ForwardMode.EXTEND
-                mode = ForwardMode.EXTEND
-            if mode.is_decode():
-                return self._execute_decode(forward_batch, pp_proxy_tensors)
-            if mode.is_idle():
-                return self._execute_idle(forward_batch, pp_proxy_tensors)
-            if mode.is_extend(include_draft_extend_v2=True):
-                return self._execute_extend(forward_batch, pp_proxy_tensors)
-            raise ValueError(f"Invalid forward mode for eager runner: {mode}")
+        mode = forward_batch.forward_mode
+        if mode.is_mixed() and not is_npu() and get_cp_strategy() is None:
+            # A mixed batch is extend-shaped (decode tails are 1-token
+            # extends); run it as EXTEND. NPU keeps MIXED for its dedicated
+            # kernel; CP keeps it to skip the zigzag split.
+            forward_batch.forward_mode = ForwardMode.EXTEND
+            mode = ForwardMode.EXTEND
+        if mode.is_decode():
+            return self._execute_decode(forward_batch, pp_proxy_tensors)
+        if mode.is_idle():
+            return self._execute_idle(forward_batch, pp_proxy_tensors)
+        if mode.is_extend(include_draft_extend_v2=True):
+            return self._execute_extend(forward_batch, pp_proxy_tensors)
+        raise ValueError(f"Invalid forward mode for eager runner: {mode}")
+
+    def _resolve_decode_pdmux(
+        self,
+    ) -> Tuple[Any, contextlib.AbstractContextManager]:
+        """Resolve the (attn_backend, forward_context) the eager decode forward
+        runs under. PDmux selects a per-stream backend and publishes it via an
+        active ForwardContext; non-pdmux uses attn_backend + the ambient ctx."""
+        model_runner = self.model_runner
+        if self.enable_pdmux:
+            return model_runner.decode_attn_backend, forward_context(
+                ForwardContext(attn_backend=model_runner.decode_attn_backend)
+            )
+        return model_runner.attn_backend, contextlib.nullcontext()
 
     def _execute_decode(
         self,
@@ -221,22 +270,22 @@ class EagerRunner(BaseRunner):
         pp_proxy_tensors=None,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
         model_runner = self.model_runner
-        forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
+        enable_pdmux = self.enable_pdmux
+        attn_backend, pdmux_ctx = self._resolve_decode_pdmux()
+        if not enable_pdmux:
+            forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
         if forward_batch.needs_forward_metadata_init():
             if hasattr(model_runner.model, "prepare_forward_batch"):
                 # Prepare model-specific attention metadata before planning,
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
+            attn_backend.init_forward_metadata(forward_batch)
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
 
         ctx = device_timer_ctx(model_runner.device_timer, "decode")
 
-        with (
-            ctx,
-            forward_context(get_forward_context(), forward_batch=forward_batch),
-        ):
+        with ctx, pdmux_ctx:
             return model_runner.model.forward(
                 forward_batch.input_ids,
                 forward_batch.positions,
@@ -252,7 +301,8 @@ class EagerRunner(BaseRunner):
         model_runner = self.model_runner
         kwargs = model_runner._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
 
-        forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
+        if not self.enable_pdmux:
+            forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
 
         cp_active = is_cp_active(forward_batch)
         if cp_active:
@@ -269,17 +319,8 @@ class EagerRunner(BaseRunner):
             or cp_active
             or forward_batch.forward_mode.is_target_verify()
         ):
-            if (
-                get_parallel().attn_dcp_size > 1
-                and hasattr(
-                    model_runner.model, "prepare_context_parallel_metadata_for_dcp"
-                )
-                and forward_batch.extend_prefix_lens is not None
-                # MLA target verify reads rank-local decode KV, not the gathered layout.
-                and not (
-                    forward_batch.forward_mode.is_target_verify()
-                    and model_runner.model_config.attention_arch == AttentionArch.MLA
-                )
+            if model_runner.attn_dcp_size > 1 and hasattr(
+                model_runner.model, "prepare_context_parallel_metadata_for_dcp"
             ):
                 # prepare kv cache buffer for dcp to gather kv cache
                 forward_batch.attn_dcp_metadata = (
@@ -302,14 +343,13 @@ class EagerRunner(BaseRunner):
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
             model_runner.attn_backend.init_forward_metadata(forward_batch)
-            shared_read_ends = (
-                model_runner.attn_backend.resolve_prefill_shared_read_ends(
-                    forward_batch
-                )
+            model_runner.attn_backend.prepare_prefill_shared_read_snapshot(
+                forward_batch,
+                num_qo_tokens=len(forward_batch.input_ids),
             )
             maybe_publish_prefill_shared_read_done(
                 model_runner,
-                shared_read_ends,
+                forward_batch,
                 torch.get_device_module(model_runner.device),
             )
 
@@ -321,17 +361,35 @@ class EagerRunner(BaseRunner):
             if forward_batch.forward_mode.is_target_verify()
             else "extend"
         )
-        with (
-            device_timer_ctx(model_runner.device_timer, category),
-            forward_context(get_forward_context(), forward_batch=forward_batch),
-        ):
-            if cp_active and (
-                not get_parallel().enable_cp_tp_group_sharing
-                or getattr(model_runner.model, "prepare_cp_inputs", None) is not None
+        with device_timer_ctx(model_runner.device_timer, category):
+            pcg_runner = model_runner.prefill_cuda_graph_runner
+            if (
+                _is_hip
+                and pcg_runner is not None
+                and not isinstance(pcg_runner, EagerRunner)
+                and not cp_active
             ):
-                # GLM and Kimi-K3 delegate their CP boundary to this runner via
-                # prepare_cp_inputs. Other group-sharing models keep owning the
-                # layout in forward().
+                # HIP PCG eager fallback: enter the PCG context so Dynamo guards
+                # and PCG-specific MoE/attention paths stay consistent.
+                with (
+                    enable_tc_piecewise_cuda_graph(),
+                    set_tc_piecewise_forward_context(
+                        forward_batch,
+                        model_runner.attention_layers,
+                        getattr(model_runner.model, "quant_config", None),
+                        model_runner.moe_layers,
+                        model_runner.moe_fusions,
+                        dsa_indexers=model_runner.dsa_indexers,
+                        mha_companion_layers=model_runner.mha_companion_layers,
+                    ),
+                ):
+                    ret = model_runner.model.forward(
+                        forward_batch.input_ids,
+                        forward_batch.positions,
+                        forward_batch,
+                        **kwargs,
+                    )
+            elif cp_active:
                 ret = self._execute_extend_cp(forward_batch, kwargs)
             else:
                 ret = model_runner.model.forward(
@@ -350,56 +408,66 @@ class EagerRunner(BaseRunner):
         """
         model = self.model_runner.model
 
-        input_ids = forward_batch.input_ids
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
             input_embeds, positions, model_kwargs = prepare_inputs(
                 forward_batch, **kwargs
             )
         else:
             input_embeds = kwargs.get("input_embeds")
-            # Prepare multimodal embeddings and model IDs in global token order.
-            input_ids, input_embeds = prepare_language_model_inputs(
-                model, input_ids, forward_batch, input_embeds
-            )
             if input_embeds is None:
-                input_embeds = model.get_input_embeddings()(input_ids)
-            positions = forward_batch.positions
+                input_embeds = model.get_input_embeddings()(forward_batch.input_ids)
+            positions = forward_batch.positions  # noqa: F841
             model_kwargs = {}
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
                 model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
 
         with cp_shard_model_inputs(
             input_embeds,
-            positions,
+            forward_batch.positions,
             forward_batch,
-            input_ids,
+            forward_batch.input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
-            model_kwargs["input_embeds"] = sharded_input_embeds
-            body = model.model
-            if hasattr(body, "logits_processor"):
-                # A multimodal wrapper exposes its causal LM as `.model`; run
-                # that LM's text body, as the gather/logits tail below does.
-                body = body.model
-            hidden_states = body(
+            model_kwargs = {"input_embeds": sharded_input_embeds}
+            if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
+                model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
+            hidden_states = model.model(
                 model_input_ids,
                 sharded_positions,
                 forward_batch,
                 **model_kwargs,
             )
-        if not model.pp_group.is_last_rank:
-            # A middle stage may return a PP proxy rather than a tuple.
-            return hidden_states
-
-        # A model with compact output rows must gather with its output layout and
-        # pass matching token indices and lengths to logits/aux-state consumers.
-        if postprocess_cp_output := getattr(model, "postprocess_cp_output", None):
-            return postprocess_cp_output(hidden_states, forward_batch)
-
+        capture_aux_hidden_states = getattr(model, "capture_aux_hidden_states", False)
         aux_hidden_states = None
-        if getattr(model, "capture_aux_hidden_states", False):
+        if capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
 
+        if not model.pp_group.is_last_rank:
+            return (
+                (hidden_states, aux_hidden_states)
+                if capture_aux_hidden_states
+                else hidden_states
+            )
+
         stream = torch.cuda.current_stream()
+        tail = (
+            _cp_late_layer_tail(model, forward_batch)
+            if aux_hidden_states is not None
+            else None
+        )
+        if tail is not None:
+            forward_batch.attn_cp_metadata = tail.cp_metadata
+        # Drop unused 4-stream hidden_states_before_norm before CP8 all-gather when DSpark aux is active.
+        if (
+            (
+                os.getenv("ELASTIC_PREFILL_CP8_OPT") == "1"
+                or os.getenv("P20_SINGLE_CP8") == "1"
+            )
+            and aux_hidden_states is not None
+            and isinstance(hidden_states, tuple)
+            and len(hidden_states) == 2
+            and tail is None
+        ):
+            hidden_states = hidden_states[0]
         hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
         # DSpark aux tensors ride the same CP token split; gather them the same way.
         if aux_hidden_states is not None:
@@ -420,14 +488,28 @@ class EagerRunner(BaseRunner):
             # DSpark aux capture is on, else it overrides the packed aux.
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        return model.logits_processor(
+        input_ids = forward_batch.input_ids
+        logits_metadata = forward_batch
+        if tail is not None:
+            # Mirrors the implementation in DeepseekV4Model::forward()
+            from sglang.srt.layers.logits_processor import LogitsMetadata
+
+            input_ids = input_ids[tail.cp_extend_indices]
+            logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            logits_metadata.extend_seq_lens = tail.extend_seq_lens
+            logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
+            logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
+        output = model.logits_processor(
             input_ids,
             hidden_states,
             model.lm_head,
-            forward_batch,
+            logits_metadata,
             aux_hidden_states,
             **logits_kwargs,
         )
+        if tail is not None:
+            output.hidden_states_token_indices = tail.cp_extend_indices
+        return output
 
     def _execute_idle(
         self, forward_batch: ForwardBatch, pp_proxy_tensors=None
@@ -436,16 +518,14 @@ class EagerRunner(BaseRunner):
         # Padded idle (DP-attn MLP sync) needs metadata reinit; unpadded must
         # drop stale forward_metadata to avoid an SWA use-after-free on req_pool.
         if forward_batch.batch_size > 0:
-            forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
+            if not self.enable_pdmux:
+                forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
             model_runner.attn_backend.init_forward_metadata(forward_batch)
         else:
             model_runner.attn_backend.forward_metadata = None
 
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
-        with (
-            device_timer_ctx(model_runner.device_timer, "idle"),
-            forward_context(get_forward_context(), forward_batch=forward_batch),
-        ):
+        with device_timer_ctx(model_runner.device_timer, "idle"):
             return model_runner.model.forward(
                 forward_batch.input_ids,
                 forward_batch.positions,

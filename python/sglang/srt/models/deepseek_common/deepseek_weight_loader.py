@@ -14,8 +14,7 @@
 
 import concurrent.futures
 import logging
-import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import torch
@@ -23,18 +22,11 @@ import torch.nn as nn
 import tqdm
 from transformers import PretrainedConfig
 
-from sglang.kernels.arch import current_arch
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
-    CompressedTensorsLinearMethod,
-)
-from sglang.srt.layers.quantization.compressed_tensors.schemes import (
-    CompressedTensorsWNA16,
-)
 from sglang.srt.layers.quantization.fp8_utils import (
     block_quant_dequant,
     block_quant_to_tensor_quant,
@@ -56,7 +48,6 @@ from sglang.srt.model_loader.utils import (
 from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
-    maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
@@ -64,51 +55,18 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_hip,
     _is_musa,
     _is_npu,
-    _is_sail,
     _is_xpu,
     _use_aiter_gfx95,
     awq_dequantize_func,
     enable_nextn_moe_bf16_cast_to_fp8,
-    fuse_qkv_a_proj_tensors,
     is_wint4afp8_or_wint4a16_config,
 )
-from sglang.srt.models.utils import bind_or_assign
-from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils import bind_or_assign, get_bool_env_var, log_info_on_rank0
 
 if _use_aiter_gfx95:
     from sglang.srt.layers.quantization.quark.utils import quark_post_load_weights
 
 logger = logging.getLogger(__name__)
-
-_EXPERT_INPUT_SCALE_RE = re.compile(r"(?:^|\.)experts\.\d+\.w[123]\.input_scale$")
-
-
-def has_expert_input_scale_checkpoint(
-    quant_config: Optional[QuantizationConfig],
-) -> bool:
-    if is_wint4afp8_or_wint4a16_config(quant_config):
-        return True
-
-    from sglang.srt.layers.quantization.humming import HummingConfig
-
-    # Humming preserves the checkpoint quantization in full_config.
-    return (
-        isinstance(quant_config, HummingConfig)
-        and quant_config.full_config.get("quant_method") == "w4afp8"
-    )
-
-
-def expert_input_scale_has_destination(
-    quant_config: Optional[QuantizationConfig],
-    params_dict: Dict[str, torch.nn.Parameter],
-) -> bool:
-    """Load expert activation scales only when the quant method registered them."""
-    if not has_expert_input_scale_checkpoint(quant_config):
-        return False
-    return any(
-        name.endswith(("w13_input_scale", "w2_input_scale")) for name in params_dict
-    )
-
 
 # Optional quantization for DeepSeek nvfp4 checkpoint
 NVFP4_CKPT_FP8_ATTN_QUANT_MODULES = ["q_b_proj"]
@@ -128,32 +86,6 @@ def _get_indexer_weight_block_size(
     return [128, 128]
 
 
-def _resolve_quark_fp8_block_scale_name(
-    name: str, params_dict: Dict[str, torch.Tensor]
-) -> str:
-    """Map Quark block-FP8 scale names to the shared FP8 parameter name."""
-    if name.endswith("weight_scale") and name not in params_dict:
-        candidate = name.removesuffix("weight_scale") + "weight_scale_inv"
-        if candidate in params_dict:
-            return candidate
-    return name
-
-
-def _resolve_layer_weight_block_size(
-    layer: nn.Module,
-    quant_config: Optional[QuantizationConfig],
-) -> Optional[List[int]]:
-    """Return the resolved layer's block size, with legacy config fallback."""
-    quant_method = getattr(layer, "quant_method", None)
-    if quant_method is not None and hasattr(quant_method, "weight_block_size"):
-        return quant_method.weight_block_size
-
-    selected_quant_config = getattr(quant_config, "linear_fp8_config", None)
-    if selected_quant_config is None:
-        selected_quant_config = quant_config
-    return getattr(selected_quant_config, "weight_block_size", None)
-
-
 def _load_fused_indexer_wk(
     name: str,
     loaded_weight: torch.Tensor,
@@ -163,9 +95,7 @@ def _load_fused_indexer_wk(
 ) -> bool:
     """Load an indexer wk / weights_proj shard into the fused bf16 wk_weights_proj
     param: wk fills the top head_dim rows (dequantized from block-fp8 if needed),
-    weights_proj the bottom n_heads rows. A block-fp8 weight and its scale wait
-    in ``pending`` by module name and name suffix until both arrive, as clones:
-    the caller may reuse its buffer meanwhile.
+    weights_proj the bottom n_heads rows.
 
     Returns False when there is no fused param (non-CUDA, or CUDA with
     SGLANG_DISABLE_DSA_INDEXER_FUSION set, where wk and weights_proj are
@@ -176,39 +106,45 @@ def _load_fused_indexer_wk(
     if fused_param is None or fused_param.dtype != torch.bfloat16:
         return False
 
-    # A bf16 checkpoint copies straight in; block-fp8 needs weight + scale.
-    is_scale = name.endswith((".weight_scale_inv", ".weight_scale"))
-    if not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
-        rows = _clone_if_runai_streamed_tensor(loaded_weight)
-    else:
-        rows = _pair_block_fp8_half(name, loaded_weight, pending, quant_config)
-        if rows is None:
-            return True
     if ".indexer.weights_proj." in name:
-        fused_param.data[-rows.shape[0] :].copy_(rows)
-    else:
-        fused_param.data[: rows.shape[0]].copy_(rows)
+        is_scale = name.endswith(".weight_scale_inv")
+        if not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
+            w = _clone_if_runai_streamed_tensor(loaded_weight)
+            fused_param.data[-w.shape[0] :].copy_(w)
+            return True
+
+        entry = pending.setdefault(fused_name + ".weights_proj", {})
+        entry["scale" if is_scale else "weight"] = _clone_if_runai_streamed_tensor(
+            loaded_weight
+        )
+        if "weight" in entry and "scale" in entry:
+            pending.pop(fused_name + ".weights_proj")
+            block_size = _get_indexer_weight_block_size(quant_config)
+            weights_bf16 = block_quant_dequant(
+                entry["weight"], entry["scale"], block_size, torch.bfloat16
+            )
+            fused_param.data[-weights_bf16.shape[0] :].copy_(weights_bf16)
+        return True
+
+    # wk: a bf16 checkpoint copies straight in; block-fp8 needs weight + scale.
+    is_scale = name.endswith(".weight_scale_inv")
+    if not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
+        w = _clone_if_runai_streamed_tensor(loaded_weight)
+        fused_param.data[: w.shape[0]].copy_(w)
+        return True
+
+    entry = pending.setdefault(fused_name, {})
+    entry["scale" if is_scale else "weight"] = _clone_if_runai_streamed_tensor(
+        loaded_weight
+    )
+    if "weight" in entry and "scale" in entry:
+        pending.pop(fused_name)
+        block_size = _get_indexer_weight_block_size(quant_config)
+        wk_bf16 = block_quant_dequant(
+            entry["weight"], entry["scale"], block_size, torch.bfloat16
+        )
+        fused_param.data[: wk_bf16.shape[0]].copy_(wk_bf16)
     return True
-
-
-def _pair_block_fp8_half(
-    name: str,
-    loaded_weight: torch.Tensor,
-    pending: Dict[str, Dict[str, torch.Tensor]],
-    quant_config: Optional[QuantizationConfig],
-) -> Optional[torch.Tensor]:
-    """Hold one half of a block-fp8 weight and scale pair until the other
-    arrives, then return the dequantized bf16 weight."""
-    module_name, suffix = name.rsplit(".", 1)
-    entry = pending.setdefault(module_name, {})
-    entry[suffix] = loaded_weight.clone()
-    if len(entry) < 2:
-        return None
-    del pending[module_name]
-    weight = entry.pop("weight")
-    (scale,) = entry.values()
-    block_size = _get_indexer_weight_block_size(quant_config)
-    return block_quant_dequant(weight, scale, block_size, torch.bfloat16)
 
 
 def _load_fused_expert_tensor(
@@ -247,20 +183,6 @@ def _load_fused_expert_tensor(
                 )
         return True
     return False
-
-
-@dataclass
-class _PendingWeightHalves:
-    """Halves of fused params held until the other half arrives. The model keeps
-    them across load_weights calls: a chunked online update can split a pair."""
-
-    # q_a_proj / kv_a_proj_with_mqa tensors by name, fused into fused_qkv_a_proj_with_mqa
-    qkv_a_proj: Dict[str, torch.Tensor] = field(default_factory=dict)
-    # fp8 indexer wk / weights_proj weights and block scales, fused into
-    # wk_weights_proj: {checkpoint module name: {name suffix: tensor}}
-    indexer_wk_weights_proj: Dict[str, Dict[str, torch.Tensor]] = field(
-        default_factory=dict
-    )
 
 
 @dataclass(frozen=True)
@@ -320,42 +242,37 @@ class DeepseekV2WeightLoaderMixin:
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.n_routed_experts + self.num_fused_shared_experts,
         )
+        # Params for special naming rules in mixed-precision models, for example:
+        # model.layers.xx.mlp.experts.xx.w1.input_scale. For details,
+        # see https://huggingface.co/Barrrrry/DeepSeek-R1-W4AFP8/blob/main.
+        if is_wint4afp8_or_wint4a16_config(self.quant_config):
+            expert_params_mapping += FusedMoE.make_expert_input_scale_params_mapping(
+                num_experts=self.config.n_routed_experts
+            )
+
         # Fuse q_a_proj and kv_a_proj_with_mqa along output dimension when q_lora_rank is not None
         fuse_qkv_a_proj = hasattr(self.config, "q_lora_rank") and (
             self.config.q_lora_rank is not None
         )
-        pending_halves = self._get_pending_weight_halves()
-        pending_qkv_a_proj = pending_halves.qkv_a_proj
-        pending_indexer_wk = pending_halves.indexer_wk_weights_proj
+        cached_a_proj = {} if fuse_qkv_a_proj else None
+
+        pending_indexer_wk: Dict[str, Dict[str, torch.Tensor]] = {}
 
         if self.num_fused_shared_experts > 0:
             assert self.num_fused_shared_experts == 1
             log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
 
-        with concurrent.futures.ThreadPoolExecutor() as executor:
+        load_model_workers = envs.SGLANG_LOAD_MODEL_WORKERS.get()
+        max_workers = load_model_workers if load_model_workers > 0 else None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = []
             params_dict = dict(self.named_parameters())
-            if expert_input_scale_has_destination(self.quant_config, params_dict):
-                expert_params_mapping += (
-                    FusedMoE.make_expert_input_scale_params_mapping(
-                        num_experts=self.config.n_routed_experts
-                    )
-                )
-                expert_input_scale_unused = False
-            else:
-                expert_input_scale_unused = has_expert_input_scale_checkpoint(
-                    self.quant_config
-                )
             indexer_present_prefixes = {
                 n.rsplit(".indexer.", 1)[0] for n in params_dict if ".indexer." in n
             }
             weight_names = []
 
-            num_unused_expert_input_scale = 0
             for name, loaded_weight in weights:
-                if expert_input_scale_unused and _EXPERT_INPUT_SCALE_RE.search(name):
-                    num_unused_expert_input_scale += 1
-                    continue
                 use_async_loading = should_async_load(loaded_weight)
                 layer_id = get_layer_id(name)
                 if (
@@ -403,16 +320,6 @@ class DeepseekV2WeightLoaderMixin:
                                     >= self.config.num_hidden_layers
                                 ):
                                     continue
-
-                if (
-                    _is_npu
-                    and self.quant_config is not None
-                    and self.quant_config.get_name() == "modelslim"
-                    and name.endswith((".scale", ".offset"))
-                ):
-                    name = maybe_remap_kv_scale_name(name, params_dict)
-                    if name is None:
-                        continue
 
                 if _load_fused_expert_tensor(name, loaded_weight, params_dict):
                     continue
@@ -475,7 +382,17 @@ class DeepseekV2WeightLoaderMixin:
                             name = name.replace("weight_packed", "weight")
                         name = name.replace(weight_name, param_name)
                         if name not in params_dict:
-                            continue
+                            # W4A8 stores expert weights as ``*_packed`` while
+                            # MXFP4 stores expert scales as ``*_inv``. Resolve
+                            # both from the unchanged base name so the fallbacks
+                            # cannot accidentally form ``*_packed_inv``.
+                            for suffix in ("_packed", "_inv"):
+                                compatible_name = name + suffix
+                                if compatible_name in params_dict:
+                                    name = compatible_name
+                                    break
+                            else:
+                                continue
                         param = params_dict[name]
                         weight_loader = param.weight_loader
                         maybe_executor_submit(
@@ -507,8 +424,9 @@ class DeepseekV2WeightLoaderMixin:
                         if fuse_qkv_a_proj and (
                             "q_a_proj" in name or "kv_a_proj_with_mqa" in name
                         ):
-                            # The caller may reuse its buffer while the half waits.
-                            pending_qkv_a_proj[name] = loaded_weight.clone()
+                            cached_a_proj[name] = _clone_if_runai_streamed_tensor(
+                                loaded_weight
+                            )
                             q_a_proj_name = (
                                 name
                                 if "q_a_proj" in name
@@ -522,18 +440,28 @@ class DeepseekV2WeightLoaderMixin:
 
                             # When both q_a_proj and kv_a_proj_with_mqa has been cached, load the fused weight to parameter
                             if (
-                                q_a_proj_name in pending_qkv_a_proj
-                                and kv_a_proj_name in pending_qkv_a_proj
+                                q_a_proj_name in cached_a_proj
+                                and kv_a_proj_name in cached_a_proj
                             ):
-                                q_a_proj_weight = pending_qkv_a_proj[q_a_proj_name]
-                                kv_a_proj_weight = pending_qkv_a_proj[kv_a_proj_name]
+                                q_a_proj_weight = cached_a_proj[q_a_proj_name]
+                                kv_a_proj_weight = cached_a_proj[kv_a_proj_name]
 
-                                fused_weight = fuse_qkv_a_proj_tensors(
-                                    name,
-                                    q_a=q_a_proj_weight,
-                                    kv_a=kv_a_proj_weight,
-                                    quant_config=self.quant_config,
-                                )
+                                if q_a_proj_weight.shape == torch.Size(
+                                    []
+                                ) and kv_a_proj_weight.shape == torch.Size([]):
+                                    fused_weight = q_a_proj_weight
+                                else:
+                                    cat_dim = 0
+                                    if self.quant_config is not None and (
+                                        self.quant_config.get_name() == "awq"
+                                        or self.quant_config.get_name() == "awq_marlin"
+                                        or self.quant_config.get_name() == "moe_wna16"
+                                    ):
+                                        cat_dim = 1
+
+                                    fused_weight = torch.cat(
+                                        [q_a_proj_weight, kv_a_proj_weight], dim=cat_dim
+                                    )
 
                                 param_name = (
                                     name.replace(
@@ -545,16 +473,6 @@ class DeepseekV2WeightLoaderMixin:
                                         "fused_qkv_a_proj_with_mqa",
                                     )
                                 )
-                                param_name = _resolve_quark_fp8_block_scale_name(
-                                    param_name, params_dict
-                                )
-                                if param_name not in params_dict:
-                                    logger.warning(
-                                        f"{param_name} not found in params_dict."
-                                    )
-                                    pending_qkv_a_proj.pop(q_a_proj_name, None)
-                                    pending_qkv_a_proj.pop(kv_a_proj_name, None)
-                                    continue
                                 param = params_dict[param_name]
 
                                 weight_loader = getattr(
@@ -567,8 +485,8 @@ class DeepseekV2WeightLoaderMixin:
                                     func=weight_loader,
                                     func_args=(param, fused_weight),
                                 )
-                                pending_qkv_a_proj.pop(q_a_proj_name)
-                                pending_qkv_a_proj.pop(kv_a_proj_name)
+                                cached_a_proj.pop(q_a_proj_name)
+                                cached_a_proj.pop(kv_a_proj_name)
                         else:
                             if (
                                 "k_scale" in name or "v_scale" in name
@@ -580,9 +498,6 @@ class DeepseekV2WeightLoaderMixin:
                                             f"{scale[0]}_proj", "attn_mqa"
                                         )
                                         break
-                            name = _resolve_quark_fp8_block_scale_name(
-                                name, params_dict
-                            )
                             if name not in params_dict:
                                 # modelopt ckpt contains not needed weights for MTP module:
                                 # model.decoder.self_attn.attn_mqa.v_scale and
@@ -601,40 +516,11 @@ class DeepseekV2WeightLoaderMixin:
                                 func_args=(param, loaded_weight),
                             )
 
-            if num_unused_expert_input_scale:
-                log_info_on_rank0(
-                    logger,
-                    f"Skipped {num_unused_expert_input_scale} expert input_scale "
-                    "tensors with no registered destination.",
-                )
-
             # Wait for all tasks to complete and raise any exceptions.
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
-
-    def _get_pending_weight_halves(self) -> _PendingWeightHalves:
-        # The mixin has no __init__ of its own, so the first load creates it.
-        if not hasattr(self, "_pending_weight_halves"):
-            self._pending_weight_halves = _PendingWeightHalves()
-        return self._pending_weight_halves
-
-    def discard_pending_weight_halves(self) -> List[str]:
-        """Drop the halves still waiting for their pair and return their names.
-        A weight update calls it before it loads, and when its session ends."""
-        halves = self._get_pending_weight_halves()
-        self._pending_weight_halves = _PendingWeightHalves()
-        return sorted(
-            [
-                *halves.qkv_a_proj,
-                *(
-                    f"{module_name}.{suffix}"
-                    for module_name, entry in halves.indexer_wk_weights_proj.items()
-                    for suffix in entry
-                ),
-            ]
-        )
 
     def _initialize_nextn_conf(self, is_nextn: bool) -> NextNConfig:
         """
@@ -722,21 +608,6 @@ class DeepseekV2WeightLoaderMixin:
                     raise ValueError(
                         "AWQ dequantize function is not supported for the current device"
                     )
-            elif isinstance(
-                self_attn.kv_b_proj.quant_method, CompressedTensorsLinearMethod
-            ) and isinstance(self_attn.kv_b_proj.scheme, CompressedTensorsWNA16):
-                # Still in the checkpoint layout: the kernel repack runs after
-                # load_weights.
-                w = self_attn.kv_b_proj.scheme.dequantize_weight(self_attn.kv_b_proj)
-                # Once repacked it cannot be read back, so an online update's
-                # post_load_weights could not rebuild w_kc/w_vc. Refuse updates
-                # before they write any weight.
-                self_attn.kv_b_proj._derived_weight_cache_error = (
-                    "Online weight updates are not supported for compressed-"
-                    "tensors WNA16 MLA checkpoints: the absorbed w_kc/w_vc "
-                    "weights are built from kv_b_proj before its kernel repack "
-                    "and cannot be rebuilt afterwards."
-                )
             else:
                 w = self_attn.kv_b_proj.weight
 
@@ -749,9 +620,16 @@ class DeepseekV2WeightLoaderMixin:
                 torch.float8_e4m3fn,
                 torch.float8_e4m3fnuz,
             ):
-                weight_block_size = _resolve_layer_weight_block_size(
-                    self_attn.kv_b_proj,
-                    self.quant_config,
+                # For mixed quantization (experts int4, linear fp8), use linear_fp8_config
+                selected_quant_config = getattr(
+                    self.quant_config, "linear_fp8_config", None
+                )
+                if selected_quant_config is None:
+                    selected_quant_config = self.quant_config
+                weight_block_size = (
+                    selected_quant_config.weight_block_size
+                    if selected_quant_config is not None
+                    else None
                 )
                 if weight_block_size is not None:
                     assert hasattr(self_attn.kv_b_proj, "weight_scale_inv") or hasattr(
@@ -762,8 +640,9 @@ class DeepseekV2WeightLoaderMixin:
                         if hasattr(self_attn.kv_b_proj, "weight_scale")
                         else self_attn.kv_b_proj.weight_scale_inv
                     )
-                    format_ue8m0 = getattr(weight_scale, "format_ue8m0", False)
-                    is_ue8m0_uint8 = format_ue8m0 and weight_scale.dtype == torch.uint8
+                    is_ue8m0_uint8 = (
+                        weight_scale.format_ue8m0 and weight_scale.dtype == torch.uint8
+                    )
                     if _is_fp8_fnuz and not is_ue8m0_uint8:
                         weight, weight_scale, _ = normalize_e4m3fn_to_e4m3fnuz(
                             weight=w,
@@ -780,9 +659,13 @@ class DeepseekV2WeightLoaderMixin:
                         )
                     elif (
                         should_deepgemm_weight_requant_ue8m0(
-                            weight_block_size=weight_block_size
+                            weight_block_size=(
+                                self.quant_config.weight_block_size
+                                if self.quant_config is not None
+                                else None
+                            )
                         )
-                        and format_ue8m0
+                        and weight_scale.format_ue8m0
                     ):
                         weight_scale = inverse_transform_scale_ue8m0(
                             weight_scale, mn=weight.shape[-2]
@@ -795,8 +678,8 @@ class DeepseekV2WeightLoaderMixin:
                     ):
                         if (
                             deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-                            and (_is_musa or current_arch().is_sm(9))
-                            and envs.SGLANG_USE_DEEPGEMM_BMM.get()
+                            and not deep_gemm_wrapper.DEEPGEMM_BLACKWELL
+                            and get_bool_env_var("SGL_USE_DEEPGEMM_BMM", "false")
                         ):
                             block_scale = weight_scale
                             use_deep_gemm_bmm = True
@@ -827,12 +710,8 @@ class DeepseekV2WeightLoaderMixin:
                         if weight_scale.dim() == 1:
                             weight_scale = weight_scale.view(-1, 1)
 
-                    if _is_sail:
-                        # dequant channel-wise fp8 to bf16
-                        w = w.to(torch.bfloat16) * weight_scale.to(torch.bfloat16)
-                    else:
-                        w, scale = channel_quant_to_tensor_quant(weight, weight_scale)
-                        self_attn.w_scale = scale
+                    w, scale = channel_quant_to_tensor_quant(weight, weight_scale)
+                    self_attn.w_scale = scale
 
             if w.dtype == torch.int8:
                 weight_block_size = (
@@ -849,10 +728,17 @@ class DeepseekV2WeightLoaderMixin:
                         torch.bfloat16
                     )
                 else:
-                    # channel-wise int8 need it
-                    w = w.to(torch.bfloat16) * self_attn.kv_b_proj.weight_scale.to(
-                        torch.bfloat16
-                    )
+                    if self.enable_dequant_bf16:
+                        # channel-wise int8 need it
+                        w = w.to(torch.bfloat16) * self_attn.kv_b_proj.weight_scale.to(
+                            torch.bfloat16
+                        )
+                    else:
+                        w_kc_scale, w_vc_scale = self_attn.kv_b_proj.weight_scale.unflatten(
+                            0, (-1, self_attn.qk_nope_head_dim + self_attn.v_head_dim)
+                        ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
+                        self_attn.w_kc_scale = w_kc_scale.transpose(1, 2).contiguous().transpose(1, 2)
+                        self_attn.w_vc_scale = w_vc_scale.contiguous().transpose(1, 2)
 
             # GLM ships kv_b_proj as bf16, which falls back to torch.bmm. Quantize to
             # per-tensor e4m3fn (not fnuz) to match forward_mla_rocm's dtype gate.
@@ -885,6 +771,11 @@ class DeepseekV2WeightLoaderMixin:
                 self_attn.w_kc = bind_or_assign(
                     self_attn.w_kc, w_kc.transpose(1, 2).contiguous().transpose(1, 2)
                 )
+
+                self_attn.w_kc = self_attn.w_kc.contiguous()
+                if (self.enable_dequant_bf16 is False) and self_attn.w_kc.dtype == torch.int8 and self_attn.w_kc_scale is not None:
+                    self_attn.w_kc = (self_attn.w_kc.to(torch.float32) * self_attn.w_kc_scale).to(torch.bfloat16)
+
                 w_vc = w_vc.contiguous().transpose(1, 2)
                 if _is_npu:
                     w_vc = w_vc.contiguous()

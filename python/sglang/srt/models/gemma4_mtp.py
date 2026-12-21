@@ -28,12 +28,12 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.gemma4_causal import Gemma4ForCausalLM, Gemma4TextModel
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.frozen_kv_mtp_info import FrozenKVMTPContext
+from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -212,16 +212,10 @@ class Gemma4AssistantForCausalLM(Gemma4ForCausalLM):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    @staticmethod
-    def sliding_layer_window_size(config) -> int:
+    def get_attention_sliding_window_size(self) -> int:
         # Gemma 4 config treats the bound as inclusive; SGLang attention metadata
         # uses an exclusive window size, matching the target Gemma 4 models.
-        # Before load the config may still wrap the text config the built
-        # model keeps.
-        return _get_text_config(config).sliding_window - 1
-
-    def get_attention_sliding_window_size(self) -> int:
-        return self.sliding_layer_window_size(self.config)
+        return self.config.sliding_window - 1
 
     @torch.no_grad()
     def forward(

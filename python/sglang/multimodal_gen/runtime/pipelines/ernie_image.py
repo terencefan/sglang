@@ -40,9 +40,7 @@ class ErnieImagePipeline(LoRAPipeline, ComposedPipelineBase):
     def _has_pe_in_model_index(self, server_args) -> bool:
         try:
             model_index = maybe_download_model_index(server_args.model_path)
-            entry = model_index.get("pe")
-            # model_index.json records an absent component as [null, null].
-            return bool(entry) and entry[0] is not None
+            return "pe" in model_index and model_index["pe"] is not None
         except Exception:
             return False
 

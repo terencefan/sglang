@@ -10,14 +10,13 @@
 
 #include <bit>
 #include <cstdint>
-#ifndef USE_ROCM
-#include <cuda_fp4.h>
+#if !defined(USE_ROCM) && !defined(__MACACC__)
 #include <cuda_fp8.h>
 #endif
 
 // Paged fp8 / fp4 KV cache layouts read by the d_qk = 512 sparse MLA decode
-// kernels. A block-split page is `page_size` data rows followed by `page_size`
-// scale rows, so the scale region starts at byte `page_size * kDataBytes`:
+// kernels. A page block is `page_size` data rows followed by `page_size` scale
+// rows, so the scale region starts at byte `page_size * kDataBytes`:
 //
 //   V4       584 B/token: 448 e4m3 + 64 bf16 (RoPE) data, 7 ue8m0 scales + 1 pad,
 //            one scale per 64 e4m3 values.
@@ -26,27 +25,16 @@
 //   V41_FP4  288 B/token: 512 e2m1 data packed two per byte (even index in the
 //            low nibble), 32 e4m3 scales, one per 16 values.
 //
-// V41_NEW / V41_FP4_NEW (FlashMLA's 2026.09.30 kernels) store the V41 / V41_FP4
-// bytes interleaved: each token is its data immediately followed by its scales,
-// 528 / 288 B apart, with no page padding.
-//
-// The block-split reader requires the rows of a page to be contiguous and the
-// page stride to be a multiple of kPageAlign (its TMA row stride), which is what
-// kv_page_bytes pads to. The pure-torch reference of the V41 quantizers is
-// `sglang.test.kernels.deepseek_v4.dsv41_kv_quant_reference`.
+// The reader requires the rows of a page to be contiguous and the page stride
+// to be a multiple of kPageAlign (its TMA row stride), which is what
+// kv_page_bytes pads to. The pure-torch reference of the V41 (fp8) quantizer is
+// `sglang.kernels.ops.attention.dsv4.torch_quant`.
 
 namespace sglang {
 
 namespace deepseek_v4 {
 
-enum class KVLayout : int32_t { V4 = 0, V41 = 1, V41_FP4 = 2, UNIFORM_FP8 = 3, V41_NEW = 4, V41_FP4_NEW = 5 };
-
-/// The token encoding of a layout: V41_NEW / V41_FP4_NEW store the V41 / V41_FP4 bytes.
-constexpr KVLayout kv_encoding(KVLayout layout) {
-  if (layout == KVLayout::V41_NEW) return KVLayout::V41;
-  if (layout == KVLayout::V41_FP4_NEW) return KVLayout::V41_FP4;
-  return layout;
-}
+enum class KVLayout : int32_t { V4 = 0, V41 = 1, V41_FP4 = 2 };
 
 template <KVLayout kLayout>
 struct KVLayoutTraits;
@@ -57,7 +45,6 @@ struct KVLayoutTraits<KVLayout::V4> {
   static constexpr int64_t kScaleBytes = 8;
   static constexpr int64_t kTileSize = 64;
   static constexpr int64_t kPageAlign = 576;
-  static constexpr bool kInterleaved = false;
   static constexpr int64_t kBytesPerToken = kDataBytes + kScaleBytes;
 };
 
@@ -67,7 +54,6 @@ struct KVLayoutTraits<KVLayout::V41> {
   static constexpr int64_t kScaleBytes = 16;
   static constexpr int64_t kTileSize = 32;
   static constexpr int64_t kPageAlign = 512;
-  static constexpr bool kInterleaved = false;
   static constexpr int64_t kBytesPerToken = kDataBytes + kScaleBytes;
 };
 
@@ -77,31 +63,8 @@ struct KVLayoutTraits<KVLayout::V41_FP4> {
   static constexpr int64_t kScaleBytes = 32;
   static constexpr int64_t kTileSize = 16;
   static constexpr int64_t kPageAlign = 256;
-  static constexpr bool kInterleaved = false;
   static constexpr int64_t kBytesPerToken = kDataBytes + kScaleBytes;
 };
-
-template <>
-struct KVLayoutTraits<KVLayout::UNIFORM_FP8> {
-  static constexpr int64_t kDataBytes = 512;
-  static constexpr int64_t kScaleBytes = 0;
-  static constexpr int64_t kTileSize = 512;
-  static constexpr int64_t kPageAlign = 512;
-  static constexpr bool kInterleaved = false;
-  static constexpr int64_t kBytesPerToken = kDataBytes;
-};
-
-template <KVLayout kLayout>
-struct InterleavedKVLayoutTraits : KVLayoutTraits<kv_encoding(kLayout)> {
-  static constexpr bool kInterleaved = true;
-  static constexpr int64_t kPageAlign = KVLayoutTraits<kv_encoding(kLayout)>::kBytesPerToken;
-};
-
-template <>
-struct KVLayoutTraits<KVLayout::V41_NEW> : InterleavedKVLayoutTraits<KVLayout::V41_NEW> {};
-
-template <>
-struct KVLayoutTraits<KVLayout::V41_FP4_NEW> : InterleavedKVLayoutTraits<KVLayout::V41_FP4_NEW> {};
 
 /// Bytes of one page block: `page_size` tokens, padded up to the reader's row stride.
 template <KVLayout kLayout>
@@ -110,16 +73,14 @@ constexpr int64_t kv_page_bytes(int64_t page_size) {
   return (page_size * Traits::kBytesPerToken + Traits::kPageAlign - 1) / Traits::kPageAlign * Traits::kPageAlign;
 }
 
-/// Addressing of a paged cache of `1 << kPageBits` tokens per page, padded to kPageAlign:
-/// slot `i`'s data at `i * kDataStride`, its scales at `kScaleBase + i * kScaleStride`.
+/// Addressing of a paged cache: `1 << kPageBits` data rows then as many scale rows, padded to kPageAlign.
 template <KVLayout kLayout, uint32_t kPageBits>
 struct PagedKV {
   using Traits = KVLayoutTraits<kLayout>;
   static constexpr int64_t kPageSize = int64_t{1} << kPageBits;
   static constexpr int64_t kPageBytes = kv_page_bytes<kLayout>(kPageSize);
-  static constexpr int64_t kDataStride = Traits::kInterleaved ? Traits::kBytesPerToken : Traits::kDataBytes;
-  static constexpr int64_t kScaleBase = Traits::kInterleaved ? Traits::kDataBytes : Traits::kDataBytes << kPageBits;
-  static constexpr int64_t kScaleStride = Traits::kInterleaved ? Traits::kBytesPerToken : Traits::kScaleBytes;
+  /// Byte offset of the scale rows inside a page.
+  static constexpr int64_t kScaleBase = Traits::kDataBytes << kPageBits;
 
   template <typename LocT>
   static constexpr LocT page_of(LocT loc) {
@@ -132,11 +93,11 @@ struct PagedKV {
   /// Byte offsets of token `loc`'s data row and scale row from the cache base.
   template <typename LocT>
   static constexpr int64_t data_offset(LocT loc) {
-    return page_of(loc) * kPageBytes + slot_of(loc) * kDataStride;
+    return page_of(loc) * kPageBytes + slot_of(loc) * Traits::kDataBytes;
   }
   template <typename LocT>
   static constexpr int64_t scale_offset(LocT loc) {
-    return page_of(loc) * kPageBytes + kScaleBase + slot_of(loc) * kScaleStride;
+    return page_of(loc) * kPageBytes + kScaleBase + slot_of(loc) * Traits::kScaleBytes;
   }
 
   struct Row {
@@ -147,7 +108,7 @@ struct PagedKV {
   template <typename LocT>
   SGL_DEVICE static Row row(uint8_t* cache, LocT loc) {
     uint8_t* page = cache + page_of(loc) * kPageBytes;
-    return {page + slot_of(loc) * kDataStride, page + kScaleBase + slot_of(loc) * kScaleStride};
+    return {page + slot_of(loc) * Traits::kDataBytes, page + kScaleBase + slot_of(loc) * Traits::kScaleBytes};
   }
 };
 
@@ -225,7 +186,7 @@ SGL_DEVICE void store_row_fp4(uint8_t* data_row, uint8_t* scale_row, uint32_t tx
 #pragma unroll
   for (uint32_t i = 0; i < kVecSize / 2; ++i) {
     // IEEE division by the rounded scale, as the reference does; a reciprocal multiply could cross an e2m1 tie.
-#ifdef USE_ROCM
+#if defined(USE_ROCM) || defined(__MACACC__)
     out[i] = static_cast<uint8_t>(fp4::e2m1x2_code({__fdiv_rn(v[2 * i], scale), __fdiv_rn(v[2 * i + 1], scale)}));
 #else
     out[i] = static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(
@@ -242,15 +203,8 @@ SGL_DEVICE void store_row_fp4(uint8_t* data_row, uint8_t* scale_row, uint32_t tx
 template <KVLayout kLayout, uint32_t kVecSize>
 SGL_DEVICE void store_row(uint8_t* data_row, uint8_t* scale_row, uint32_t tx, const float (&v)[kVecSize]) {
   static_assert(kLayout != KVLayout::V4, "V4 rows are written by the caller");
-  if constexpr (kv_encoding(kLayout) == KVLayout::V41) {
+  if constexpr (kLayout == KVLayout::V41) {
     store_row_fp8(data_row, scale_row, tx, v);
-  } else if constexpr (kLayout == KVLayout::UNIFORM_FP8) {
-    device::AlignedVector<fp8x2_e4m3_t, kVecSize / 2> out;
-#pragma unroll
-    for (uint32_t i = 0; i < kVecSize / 2; ++i) {
-      out[i] = fp8::pack_fp8(v[2 * i], v[2 * i + 1]);
-    }
-    out.store(data_row, tx);
   } else {
     store_row_fp4(data_row, scale_row, tx, v);
   }

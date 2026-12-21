@@ -27,6 +27,7 @@ from sglang.srt.layers.moe.utils import (
     get_deepep_config,
     get_deepep_output_dtype,
     is_tbo_enabled,
+    get_moe_runner_backend,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import (
@@ -38,6 +39,12 @@ from sglang.srt.utils import (
     is_npu,
     load_json_config,
 )
+import triton
+from sglang.kernels.ops.moe.ep_moe_kernels import (
+    deepep_permute_triton_kernel_opt,
+    deepep_post_reorder_triton_kernel,
+    deepep_run_moe_deep_preprocess,
+)
 
 _is_npu = is_npu()
 _use_zbal = _is_npu and envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() > 0
@@ -45,7 +52,6 @@ _use_zbal = _is_npu and envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() > 0
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import CombineOverlapArgs
 
-_deepep_import_error: Optional[BaseException] = None
 try:
     if _use_zbal:
         from zbal.zbal.deepep_adaptor import Config
@@ -59,11 +65,8 @@ try:
         )
 
     use_deepep = True
-except Exception as exc:
-    # deep_ep's import-time host checks raise more than ImportError; defer any
-    # failure to the first DeepEP use so other models still start.
+except ImportError:
     use_deepep = False
-    _deepep_import_error = exc
 
 from enum import Enum, IntEnum, auto
 
@@ -78,6 +81,20 @@ logger = logging.getLogger(__name__)
 
 _NVSHMEM_QP_DEPTH_DEFAULT = 1024
 
+def check_deepep_package() -> str:
+    import importlib.metadata
+
+    try:
+        importlib.metadata.distribution("mxmesh")
+        return "mxmesh"
+    except importlib.metadata.PackageNotFoundError:
+        try:
+            importlib.metadata.distribution("deep_ep")
+            return "deep_ep"
+        except importlib.metadata.PackageNotFoundError as exc:
+            raise FileNotFoundError(
+                "Initializing DeepEP requires either the deep_ep or mxmesh package"
+            ) from exc
 
 def _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank: int) -> None:
     min_qp_depth = 2 * (num_max_dispatch_tokens_per_rank + 1)
@@ -89,13 +106,13 @@ def _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank: int) -> None:
     )
 
 
-def _is_mnnvl_fabric_supported() -> bool:
-    if not is_flashinfer_available():
-        return False
+# def _is_mnnvl_fabric_supported() -> bool:
+#     if not is_flashinfer_available():
+#         return False
 
-    from flashinfer.comm.mnnvl import is_mnnvl_fabric_supported
+#     from flashinfer.comm.mnnvl import is_mnnvl_fabric_supported
 
-    return is_mnnvl_fabric_supported(torch.cuda.current_device())
+#     return is_mnnvl_fabric_supported(torch.cuda.current_device())
 
 
 def _deepep_precompile_tp_barrier() -> None:
@@ -121,6 +138,8 @@ class DeepEPNormalDispatchOutput(NamedTuple):
     topk_ids: torch.Tensor
     topk_weights: torch.Tensor
     num_recv_tokens_per_expert: List[int]
+    reorder_topk_ids: Optional[torch.Tensor]
+    seg_indptr: Optional[torch.Tensor]
 
     @property
     def format(self) -> DispatchOutputFormat:
@@ -214,6 +233,16 @@ class DeepEPBuffer:
         if state.buffer is not None:
             return state.buffer
 
+        configured_max_num_experts = envs.SGLANG_DEEPEP_MAX_NUM_EXPERTS.get()
+        if configured_max_num_experts > 0:
+            if configured_max_num_experts < num_experts:
+                raise ValueError(
+                    "SGLANG_DEEPEP_MAX_NUM_EXPERTS must be greater than or "
+                    f"equal to the model's num_experts ({num_experts}), got "
+                    f"{configured_max_num_experts}."
+                )
+            num_experts = configured_max_num_experts
+
         state.hidden_size = hidden_size
         state.num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank
         state.num_experts = num_experts
@@ -281,12 +310,13 @@ class DeepEPBuffer:
                     f"Consider using --deepep-config to change the behavior."
                 )
 
-        use_mnnvl_fabric = _is_mnnvl_fabric_supported()
+        # use_mnnvl_fabric = _is_mnnvl_fabric_supported()
         buffer_kwargs = dict(
             low_latency_mode=deepep_mode.enable_low_latency(),
             num_qps_per_rank=num_qps_per_rank,
-            allow_mnnvl=use_mnnvl_fabric,
+            # allow_mnnvl=use_mnnvl_fabric,
         )
+        logger.error(f'## DeepEPBuffer {group.size()=} {num_nvl_bytes=} {num_rdma_bytes=} {num_qps_per_rank=} low_latency_mode={deepep_mode.enable_low_latency()}')
         # Use CU_MEM_HANDLE_TYPE_FABRIC on hardware that advertises MNNVL fabric
         # support, so cross-pod GB200/GB300 EP groups use
         # cuMemImportFromShareableHandle instead of the intra-node-only
@@ -297,11 +327,12 @@ class DeepEPBuffer:
         #   cu12x -> fzyzcjy/DeepEP, which has no use_fabric kwarg but already
         #            auto-enables fabric in C++ when supported, so we skip it:
         #            https://github.com/fzyzcjy/DeepEP/blob/814e508537c6ffc775d59f6f1b9ba43f3a65968c/csrc/deep_ep.cpp#L52
-        is_cu12 = get_cuda_version()[0] == 12
-        if not is_cu12 and use_mnnvl_fabric:
-            buffer_kwargs["use_fabric"] = True
+        # is_cu12 = get_cuda_version()[0] == 12
+        # if not is_cu12 and use_mnnvl_fabric:
+        #     buffer_kwargs["use_fabric"] = True
 
-        state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        if state.buffer is None:
+            state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
         return state.buffer
 
     @classmethod
@@ -376,20 +407,13 @@ class _DeepEPDispatcherImplBase:
         hidden_size: int,
         params_dtype: torch.dtype,
         deepep_mode: DeepEPMode,
-        runner_backend=None,
     ):
         if not use_deepep:
             raise ImportError(
-                "DeepEP is not available. Please install DeepEP package from "
+                "DeepEP is not installed. Please install DeepEP package from "
                 "https://github.com/deepseek-ai/deepep."
-                + (
-                    f" Original import error: {_deepep_import_error}"
-                    if _deepep_import_error is not None
-                    else ""
-                )
-            ) from _deepep_import_error
+            )
 
-        self.runner_backend = runner_backend
         self.group = group
         self.router_topk = router_topk
         self.permute_fusion = permute_fusion
@@ -417,6 +441,59 @@ class _DeepEPDispatcherImplBase:
 
         self.set_deepep_dispatcher_dtype()
 
+    def _deepep_permute(
+        self,
+        hidden_states: torch.Tensor,
+        topk_idx: torch.Tensor,
+        fp8_dtype: Optional[torch.dtype] = None,
+        use_fp8_w8a8: bool = False,
+        use_block_quant: bool = False,
+    ):
+        """
+        Copy from Megatron-Core token_dispatcher MoEFlexTokenDispatcher
+        https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/moe/token_dispatcher.py
+        """
+
+        reorder_topk_ids, self.src2dst, seg_indptr = deepep_run_moe_deep_preprocess(
+            topk_idx, self.num_local_experts
+        )
+        num_total_tokens = reorder_topk_ids.numel()
+        gateup_input = torch.empty(
+            (int(num_total_tokens), hidden_states.shape[1]),
+            device=hidden_states.device,
+            dtype=(
+                fp8_dtype
+                if (use_fp8_w8a8 and not use_block_quant)
+                else hidden_states.dtype
+            ),
+        )
+        # PreReorder
+        # deepep_permute_triton_kernel[(hidden_states.shape[0],)](
+        #     hidden_states,
+        #     gateup_input,
+        #     self.src2dst,
+        #     topk_idx,
+        #     None,
+        #     self.router_topk,
+        #     hidden_states.shape[1],
+        #     BLOCK_SIZE=512,
+        # )
+        # TOPK = triton.next_power_of_2(self.router_topk)
+        deepep_permute_triton_kernel_opt[(hidden_states.shape[0],)](
+            hidden_states,
+            gateup_input,
+            self.src2dst,
+            topk_idx,
+            None,
+            self.router_topk,
+            hidden_states.shape[1],
+            BLOCK_SIZE=512,
+            K=self.K,
+            num_warps = 8
+        )
+
+        return reorder_topk_ids, seg_indptr, gateup_input
+
     def dispatch_a(
         self,
         hidden_states: torch.Tensor,
@@ -440,17 +517,6 @@ class _DeepEPDispatcherImplBase:
 
     def _get_buffer(self):
         raise NotImplementedError
-
-    def prebuild_buffer(self) -> None:
-        # Leaves the dispatch mode unset; the first dispatch selects it.
-        DeepEPBuffer.get_deepep_buffer(
-            group=self.group,
-            hidden_size=self.hidden_size,
-            param_bytes=self.params_bytes,
-            deepep_mode=self.deepep_mode,
-            num_max_dispatch_tokens_per_rank=self.num_max_dispatch_tokens_per_rank,
-            num_experts=self.num_experts,
-        )
 
     def set_quant_config(self, quant_config: dict) -> None:
         self.quant_config = quant_config
@@ -565,6 +631,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         self.async_finish = async_finish
         self.src2dst = None
         self.quant_config = {}
+        self.K = triton.next_power_of_2(self.router_topk)
 
     def dispatch_a(
         self,
@@ -634,12 +701,32 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         else:
             hidden_states_scale = None
 
+        if get_moe_runner_backend().is_deep_gemm():
+            # This runner performs ep_scatter itself and combine already expects
+            # the unpermuted DeepEP frame. Keep activations and scales aligned.
+            reorder_topk_ids, seg_indptr = None, None
+        elif hidden_states.shape[0] > 0:
+            reorder_topk_ids, seg_indptr, hidden_states = self._deepep_permute(
+                hidden_states, topk_ids, fp8_dtype=hidden_states.dtype
+            )
+        else:
+            reorder_topk_ids = torch.empty(
+                (0,), device=hidden_states.device, dtype=torch.int64
+            )
+            seg_indptr = torch.zeros(
+                (self.num_local_experts + 1,),
+                device=hidden_states.device,
+                dtype=torch.int64,
+            )
+
         return DeepEPNormalDispatchOutput(
             hidden_states,
             hidden_states_scale,
             topk_ids,
             topk_weights,
             num_recv_tokens_per_expert,
+            reorder_topk_ids,
+            seg_indptr
         )
 
     def _dispatch_core(
@@ -687,7 +774,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             previous_event=previous_event,
             async_finish=self.async_finish,
             allocate_on_comm_stream=(previous_event is not None) and self.async_finish,
-            expert_alignment=128 if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM else 1,
+            expert_alignment=128 if (deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM or get_moe_runner_backend().is_deep_gemm()) else 1,
             config=DeepEPConfig.get_instance().normal_dispatch_config,
             **npu_quantization_opts,
         )
@@ -713,10 +800,34 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         topk_weights: torch.Tensor,
     ):
 
-        if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM or _use_aiter or _is_npu:
+        if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM or get_moe_runner_backend().is_deep_gemm() or _use_aiter or _is_npu:
             output = hidden_states
         else:
-            raise NotImplementedError()  # triton runner was supported but it's temporarily disabled
+            # raise NotImplementedError()  # triton runner was supported but it's temporarily disabled
+            if hidden_states.shape[0] > 0:
+                num_tokens = self.src2dst.shape[0] // self.router_topk
+                output = torch.empty(
+                    (num_tokens, hidden_states.shape[1]),
+                    device=hidden_states.device,
+                    dtype=hidden_states.dtype,
+                )
+                deepep_post_reorder_triton_kernel[(num_tokens,)](
+                    hidden_states,
+                    output,
+                    self.src2dst,
+                    topk_ids,
+                    topk_weights,
+                    self.router_topk,
+                    hidden_states.shape[1],
+                    routed_scaling_factor=1.0,
+                    BLOCK_SIZE=512,
+                )
+            else:
+                output = torch.zeros(
+                    (0, hidden_states.shape[1]),
+                    device=hidden_states.device,
+                    dtype=hidden_states.dtype,
+                )
 
         previous_event = Buffer.capture() if self.async_finish else None
         return output, previous_event
@@ -730,6 +841,15 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
     def _combine_core(self, x: torch.Tensor, previous_event):
         buffer = self._get_buffer()
+        if ("metax" in torch.__version__
+                and os.environ.get("SGLANG_METAX_MCCL_COMBINE") == "1"):
+            if buffer.runtime.get_num_rdma_ranks() != 1:
+                raise RuntimeError("MCCL combine adapter is intranode only")
+            from sglang.srt.layers.moe.token_dispatcher.maca_mccl_combine import combine
+            if previous_event is not None:
+                previous_event.current_stream_wait()
+            combined_x = combine(x, self.handle, self.group)
+            return combined_x, Buffer.capture()
         _deepep_precompile_tp_barrier()
         combined_x, _, event = buffer.combine(
             x,
@@ -759,6 +879,9 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
 
     def __init__(self, return_recv_hook: bool, **kwargs):
         super().__init__(**kwargs)
+        self.enable_mxmesh = False
+        if check_deepep_package() == "mxmesh":
+            self.enable_mxmesh = True
 
         """
         num_max_dispatch_tokens_per_rank: the actual batch size in the decoding engine should be less than 256
@@ -775,13 +898,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     ):
         buffer = self._get_buffer()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
-        if not (_is_npu and not _use_zbal):
-            # GPU DeepEP requires int64 expert ids. The NPU LL dispatch /
-            # combine kernels validate DT_INT32 natively, and their strategy
-            # layer already calls .int() — npu_moe_gating_top_k emits int32
-            # ids, so keep them as-is and skip the int32→int64→int32
-            # round-trip casts (3 aclnnInplaceCopy_Cast kernels per layer).
-            topk_ids = topk_ids.to(torch.int64)
+        topk_ids = topk_ids.to(torch.int64)
         expected_m = (
             hidden_states.shape[0] * buffer.group_size * topk_ids.shape[1]
             + self.num_experts
@@ -836,40 +953,66 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         self,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,
+       topk_weights: Optional[torch.Tensor]=None,
     ):
-        input_global_scale = self.quant_config.get("input_global_scale", None)
+        use_nvfp4 = use_fp8 = False
+        input_global_scale = None
+        # input_global_scale = self.quant_config.get("input_global_scale", None)
+
+        bf16_dispatch = self.quant_config.get("bf16_dispatch", False)
+        packed_int8_dispatch = self.quant_config.get(
+            "per_token_quant_int8_pack", False
+        )
+        if packed_int8_dispatch:
+            from sglang.kernels.ops.quantization.int8_kernel import (
+                per_token_quant_int8_pack,
+            )
+
+            hidden_states = per_token_quant_int8_pack(hidden_states)
+            bf16_dispatch = True
+        if input_global_scale is not None:
+            use_nvfp4 = True
+        else:
+            backend = get_moe_runner_backend()
+            # BF16 dispatch is needed when:
+            #   - quant_config requests BF16 dispatch explicitly
+            #   - flashinfer_cutedsl: kernel quantizes to NVFP4 internally
+            #   - NPU with SGLANG_DEEPEP_BF16_DISPATCH: INT8 input + BF16 weight GMM not supported
+            #   - deep_gemm with SGLANG_DEEPEP_BF16_DISPATCH: user requests BF16 dispatch
+            need_bf16_dispatch = (
+                bf16_dispatch
+                or backend.is_flashinfer_cutedsl()
+                or (_is_npu and envs.SGLANG_DEEPEP_BF16_DISPATCH.get())
+                or (backend.is_deep_gemm() and envs.SGLANG_DEEPEP_BF16_DISPATCH.get())
+            )
+            if not need_bf16_dispatch:
+                use_fp8 = True
 
         # round_scale / use_ue8m0 are FP8-DeepGEMM specific. Dropping use_ue8m0
         # makes DeepEP return fp32 column-major scales the e8m0 cast cannot view.
-        fp8_deepgemm_scale_opts = (
-            dict(
-                round_scale=deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-                and deep_gemm_wrapper.DEEPGEMM_BLACKWELL,
-                use_ue8m0=deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-                and deep_gemm_wrapper.DEEPGEMM_BLACKWELL,
-            )
-            if self.use_fp8
-            else dict()
-        )
+        # fp8_deepgemm_scale_opts = (
+        #     dict(
+        #         round_scale=deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        #         and deep_gemm_wrapper.DEEPGEMM_BLACKWELL,
+        #         use_ue8m0=deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        #         and deep_gemm_wrapper.DEEPGEMM_BLACKWELL,
+        #     )
+        #     if self.use_fp8
+        #     else dict()
+        # )
 
         buffer = self._get_buffer()
         _deepep_precompile_tp_barrier()
-        npu_mxfp_quantization_opts = self._get_npu_mxfp_quantization_kwargs(buffer)
+        # npu_mxfp_quantization_opts = self._get_npu_mxfp_quantization_kwargs(buffer)
         packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
             buffer.low_latency_dispatch(
                 hidden_states,
                 topk_ids,
-                self.num_max_dispatch_tokens_per_rank,
-                self.num_experts,
-                use_fp8=self.use_fp8,
-                **npu_mxfp_quantization_opts,
-                **(
-                    dict(topk_weights=topk_weights)
-                    if _is_npu and not _use_zbal
-                    else dict()
-                ),
-                **(dict(use_nvfp4=True) if self.use_nvfp4 else dict()),
+                **(dict(topk_weights=topk_weights) if self.enable_mxmesh else dict()),
+                num_max_dispatch_tokens_per_rank=self.num_max_dispatch_tokens_per_rank,
+                num_experts=self.num_experts,
+                use_fp8=use_fp8,
+                **(dict(use_nvfp4=True) if use_nvfp4 else dict()),
                 **(
                     dict(x_global_scale=input_global_scale)
                     if input_global_scale is not None
@@ -877,7 +1020,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 ),
                 async_finish=not self.return_recv_hook,
                 return_recv_hook=self.return_recv_hook,
-                **fp8_deepgemm_scale_opts,
+                # **fp8_deepgemm_scale_opts,
             )
         )
         return packed_recv_hidden, self.packed_recv_count, event, hook
@@ -1010,14 +1153,12 @@ class DeepEPDispatcher(BaseDispatcher):
         deepep_mode: DeepEPMode = DeepEPMode.AUTO,
         async_finish: bool = False,
         return_recv_hook: bool = False,
-        runner_backend=None,
     ):
         super().__init__()
 
         self.deepep_mode = deepep_mode
 
         common_kwargs = dict(
-            runner_backend=runner_backend,
             group=group,
             router_topk=router_topk,
             permute_fusion=permute_fusion,
@@ -1110,17 +1251,6 @@ class DeepEPDispatcher(BaseDispatcher):
         inner_state = self._combine_intermediate_state
         del self._combine_intermediate_state
         return self._get_impl().combine_b(*inner_state)
-
-    @property
-    def prebuild_pending(self) -> bool:
-        return DeepEPBuffer._state().buffer is None
-
-    def prebuild(self) -> None:
-        # Both impls size the process-wide buffer from the same deepep_mode.
-        if self.deepep_mode.enable_low_latency():
-            self._low_latency_dispatcher.prebuild_buffer()
-        else:
-            self._normal_dispatcher.prebuild_buffer()
 
     def _get_impl(self) -> _DeepEPDispatcherImplBase:
         is_extend_in_batch = get_is_extend_in_batch()

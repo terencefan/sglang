@@ -1,8 +1,8 @@
-"""MXFP4 routed-expert MoE method for Ascend 950.
+"""MXFP4 routed-expert MoE method for Ascend A5 (Ascend 950).
 
 DeepSeek-V4's FP4 expert checkpoint stores block-32 MXFP4 weights with E8M0
 scales. This module adapts those checkpoint weights to the shared Ascend MoE
-runner and Ascend 950 grouped-matmul kernels.
+runner and A5 grouped-matmul kernels.
 """
 
 from typing import TYPE_CHECKING
@@ -11,14 +11,10 @@ import torch
 
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A8MXFP4MoEMethod,
-)
-from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
-    build_ascend_quant_info,
-    create_ascend_moe_runner,
-    process_npu_fp4_expert_weights,
+    prepare_w4a8_mxfp_weight,
 )
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
-from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.utils import set_weight_attrs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import DispatchOutput
@@ -37,7 +33,7 @@ def _wrap_mxfp4_scale_weight_loader(weight_loader):
 
 
 class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
-    """DeepSeek-V4 routed experts on Ascend 950: W4A8 MXFP weights.
+    """DeepSeek-V4 routed experts on Ascend A5: W4A8 MXFP weights.
 
     The checkpoint-specific loading remains here while execution is delegated
     to the shared Ascend MoE runner.
@@ -52,12 +48,8 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
         # npu_grouped_matmul_swiglu_quant_v2 once it accepts swiglu_limit.
         # V4 sets swiglu_limit=10.0; the current fused op implements only
         # standard SwiGLU and would skip the required gate/up clamps.
-        self.w13_kernel = NPUW4A8MXFP4MoEMethod(
-            dynamic_quant_kwargs=None, weight_prefix="w13"
-        )
-        self.w2_kernel = NPUW4A8MXFP4MoEMethod(
-            dynamic_quant_kwargs=None, weight_prefix="w2"
-        )
+        self.w13_kernel = NPUW4A8MXFP4MoEMethod(dynamic_quant_kwargs=None)
+        self.w2_kernel = NPUW4A8MXFP4MoEMethod(dynamic_quant_kwargs=None)
         self.runner = None
 
     def create_weights(
@@ -128,6 +120,7 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_weight_scale, scale_attrs)
 
     def create_moe_runner(self, layer: torch.nn.Module, moe_runner_config):
+        from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
         from sglang.srt.layers.moe.utils import (
             MoeRunnerBackend,
             get_moe_runner_backend,
@@ -141,12 +134,10 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
                 f"NPU W4A8 MXFP4 requires the Ascend MoE runner, got {backend.value}"
             )
 
-        self.runner = create_ascend_moe_runner(
-            layer,
-            moe_runner_config,
-            w13_kernel=self.w13_kernel,
-            w2_kernel=self.w2_kernel,
-        )
+        layer.w13_kernel = self.w13_kernel
+        layer.w2_kernel = self.w2_kernel
+        moe_runner_config.layer = layer
+        self.runner = MoeRunner(backend, moe_runner_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
@@ -165,22 +156,37 @@ class NPUW4A8MXFP4FusedMoEMethod(FusedMoEMethodBase):
             )
 
         nz_format = NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
-        process_npu_fp4_expert_weights(layer, npu_format=nz_format)
-        layer.w13_weight_scale_inv = torch.nn.Parameter(
-            layer.w13_weight_scale_inv.data, requires_grad=False
+        layer.w13_weight.data, w13_scale = prepare_w4a8_mxfp_weight(
+            layer.w13_weight.data.view(torch.uint8),
+            layer.w13_weight_scale_inv.data,
+            npu_format=nz_format,
         )
-        layer.w2_weight_scale_inv = torch.nn.Parameter(
-            layer.w2_weight_scale_inv.data, requires_grad=False
+        layer.w2_weight.data, w2_scale = prepare_w4a8_mxfp_weight(
+            layer.w2_weight.data.view(torch.uint8),
+            layer.w2_weight_scale_inv.data,
+            npu_format=nz_format,
         )
+        layer.w13_weight_scale_inv = torch.nn.Parameter(w13_scale, requires_grad=False)
+        layer.w2_weight_scale_inv = torch.nn.Parameter(w2_scale, requires_grad=False)
 
         if hasattr(layer, "dispatcher"):
             layer.dispatcher.set_quant_config(
-                dict(self.w13_kernel.DISPATCHER_QUANT_CONFIG)
+                {
+                    "normal_dispatcher_output_dtype": "bf16",
+                    "low_latency_dispatcher_output_dtype": "mxfp8",
+                }
             )
 
     def apply(self, layer: torch.nn.Module, dispatch_output: "DispatchOutput"):
+        from sglang.srt.layers.moe.moe_runner.ascend import AscendQuantInfo
+
         if self.runner is None:
             raise RuntimeError("The NPU FP4 MoE runner has not been initialized")
 
-        quant_info = build_ascend_quant_info(layer)
+        quant_info = AscendQuantInfo(
+            w13_weight=layer.w13_weight,
+            w2_weight=layer.w2_weight,
+            w13_weight_scale=layer.w13_weight_scale_inv,
+            w2_weight_scale=layer.w2_weight_scale_inv,
+        )
         return self.runner.run(dispatch_output, quant_info)

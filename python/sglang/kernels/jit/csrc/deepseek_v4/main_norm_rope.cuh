@@ -10,7 +10,6 @@
 
 #include <sgl_kernel/deepseek_v4/fp8_utils.cuh>
 #include <sgl_kernel/deepseek_v4/kv_layout.cuh>
-#include <sgl_kernel/dsa/indexer_rope.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -36,6 +35,22 @@ SGL_DEVICE uint8_t quant_fp4_e2m1(float x) {
   idx += ax > 5.0f;
   if (x < 0.0f && idx != 0) idx |= 0x8;
   return idx;
+}
+
+// Clamp to the range representable by signed int8.
+SGL_DEVICE int8_t int8_clip(float val) {
+  namespace math = device::math;
+  return static_cast<int8_t>(
+      math::max(math::min(val, 127.0f), -128.0f));
+}
+
+// Pack two quantized values for the vectorized INT8 store.
+SGL_DEVICE char2 pack_int8(float x, float y) {
+  return char2{int8_clip(x), int8_clip(y)};
+}
+
+SGL_DEVICE char2 pack_int8_round(float x, float y) {
+  return char2{int8_clip(roundf(x)), int8_clip(roundf(y))};
 }
 
 // 8 warps per block: warp-per-(token, head) work-item dispatch (Q kernel).
@@ -81,8 +96,8 @@ struct FusedQNormRopeParams {
   float eps;
 };
 
-template <typename DType, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kUsePDL, bool kApplyNorm>
-Q_KERNEL void fused_q_norm_rope(const __grid_constant__ FusedQNormRopeParams params) {
+template <typename DType, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kUsePDL>
+Q_KERNEL void fused_q_norm_rope(const FusedQNormRopeParams params) {
   using namespace device;
 
   constexpr int64_t kMaxVecSize = 16 / sizeof(DType);
@@ -130,26 +145,24 @@ Q_KERNEL void fused_q_norm_rope(const __grid_constant__ FusedQNormRopeParams par
 
   const auto freq = mem_freq.load(params.freqs_cis + position * kRopeDim);
 
-  if constexpr (kApplyNorm) {
-    float sum_of_squares = 0.0f;
+  float sum_of_squares = 0.0f;
 #pragma unroll
-    for (int i = 0; i < kLocalSize; ++i) {
+  for (int i = 0; i < kLocalSize; ++i) {
 #pragma unroll
-      for (int j = 0; j < kVecSize; ++j) {
-        const auto x = cast<float>(input_vec[i][j]);
-        sum_of_squares += x * x;
-      }
+    for (int j = 0; j < kVecSize; ++j) {
+      const auto x = cast<float>(input_vec[i][j]);
+      sum_of_squares += x * x;
     }
-    sum_of_squares = warp::reduce_sum(sum_of_squares);
-    const auto norm_factor = math::rsqrt(sum_of_squares / kHeadDim + params.eps);
+  }
+  sum_of_squares = warp::reduce_sum(sum_of_squares);
+  const auto norm_factor = math::rsqrt(sum_of_squares / kHeadDim + params.eps);
 
 #pragma unroll
-    for (int i = 0; i < kLocalSize; ++i) {
+  for (int i = 0; i < kLocalSize; ++i) {
 #pragma unroll
-      for (int j = 0; j < kVecSize; ++j) {
-        const auto x = cast<float>(input_vec[i][j]);
-        input_vec[i][j] = cast<DType>(x * norm_factor);
-      }
+    for (int j = 0; j < kVecSize; ++j) {
+      const auto x = cast<float>(input_vec[i][j]);
+      input_vec[i][j] = cast<DType>(x * norm_factor);
     }
   }
 
@@ -175,34 +188,17 @@ Q_KERNEL void fused_q_norm_rope(const __grid_constant__ FusedQNormRopeParams par
   const auto elem = mem_elem.load(s_rope[warp_id]);
   const auto [x_real, x_imag] = cast<fp32x2_t>(elem);
   const auto [freq_real, freq_imag] = freq;
-#ifdef USE_ROCM
-  // gfx950 batched RoPE rounds the sine product, then one fma with the cosine. Only the
-  // kApplyNorm = false specialization replaces a kernel that rounded that way, so only it
-  // matches it; the norm path keeps the order it has always had.
-  constexpr bool kBatchedRopeOrder = !kApplyNorm;
-#else
-  constexpr bool kBatchedRopeOrder = false;
-#endif
-  fp32x2_t rotated;
-  if constexpr (kBatchedRopeOrder) {
-    rotated = {
-        fmaf(x_real, freq_real, -__fmul_rn(x_imag, freq_imag)),
-        fmaf(x_imag, freq_real, __fmul_rn(x_real, freq_imag)),
-    };
-  } else {
-    rotated = {
-        x_real * freq_real - x_imag * freq_imag,
-        x_real * freq_imag + x_imag * freq_real,
-    };
-  }
+  const fp32x2_t rotated = {
+      x_real * freq_real - x_imag * freq_imag,
+      x_real * freq_imag + x_imag * freq_real,
+  };
   mem_elem.store(output_ptr + (kHeadDim - kRopeDim), cast<DType2>(rotated));
 }
 
-// kApplyNorm = false only rotates the rope tail while copying Q into a (padded) output.
-template <typename DType, int64_t kHeadDim, int64_t kRopeDim, bool kApplyNorm, bool kUsePDL>
+template <typename DType, int64_t kHeadDim, int64_t kRopeDim, bool kUsePDL>
 struct FusedQNormRopeKernel {
   template <typename PosT>
-  static constexpr auto kernel = fused_q_norm_rope<DType, kHeadDim, kRopeDim, PosT, kUsePDL, kApplyNorm>;
+  static constexpr auto kernel = fused_q_norm_rope<DType, kHeadDim, kRopeDim, PosT, kUsePDL>;
 
   static void forward(
       const tvm::ffi::TensorView q_input,
@@ -215,7 +211,7 @@ struct FusedQNormRopeKernel {
     auto B = SymbolicSize{"batch_size"};
     auto H = SymbolicSize{"num_q_heads"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
 
     TensorMatcher({B, H, kHeadDim})  //
         .with_strides({-1, kHeadDim, 1})
@@ -272,7 +268,7 @@ struct FusedKNormRopeFlashMLAParams {
   const float* __restrict__ freqs_cis;  // (max_pos, kRopeDim) fp32
   const void* __restrict__ positions;   // (B,) PosT
   const int32_t* __restrict__ out_loc;  // (B,) int32 -> cache slot id
-  uint8_t* __restrict__ kvcache;        // (npages, kPageBytes) uint8
+  void* __restrict__ kvcache;           // packed KV cache storage
   // Row stride for `kv` in elements. Required because the upstream caller often
   // passes `qkv_a[..., q_lora_rank:]`, a non-contiguous slice whose stride[0]
   // equals `q_lora_rank + kHeadDim` rather than `kHeadDim`.
@@ -287,13 +283,9 @@ struct FusedKNormRopeFlashMLAParams {
   uint32_t num_q_heads = 0;
 };
 
-// The V4.1 K RoPE with its fma pinned, so the two K kernels below round it the same way.
-SGL_DEVICE fp32x2_t v41_rope_pair(float x_real, float x_imag, float freq_real, float freq_imag) {
-  return {fmaf(x_real, freq_real, -(x_imag * freq_imag)), fmaf(x_real, freq_imag, x_imag * freq_real)};
-}
-
 template <
     typename DType,
+    typename CacheDType,
     int64_t kHeadDim,
     int64_t kRopeDim,
     typename PosT,
@@ -301,12 +293,18 @@ template <
     deepseek_v4::KVLayout kLayout,
     bool kUsePDL,
     bool kRopeQ = false>
-K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeFlashMLAParams params) {
+K_KERNEL void fused_k_norm_rope_flashmla(const FusedKNormRopeFlashMLAParams params) {
   using namespace device;
 
   constexpr int64_t kVecSize = 2;
   constexpr uint32_t kRopeWarp = kFusedKNumWarps - 1;
   using Paged = deepseek_v4::PagedKV<kLayout, kPageBits>;
+  constexpr bool kUseFp8Cache = std::is_same_v<CacheDType, uint8_t>;
+  constexpr bool kUseInt8Cache = std::is_same_v<CacheDType, int8_t>;
+  constexpr int64_t kFp8PageBytes = host::div_ceil(584ll << kPageBits, 576) * 576;
+  constexpr int64_t kInt8PageBytes = host::div_ceil(608ll << kPageBits, 576) * 576;
+  static_assert(kUseFp8Cache || kUseInt8Cache, "CacheDType must be uint8_t or int8_t");
+  static_assert(kLayout == deepseek_v4::KVLayout::V4 || kUseFp8Cache, "V4.1 layouts require uint8_t storage");
   static_assert(kHeadDim == kFusedKBlockSize * kVecSize);
   static_assert(kRopeDim == kWarpThreads * kVecSize);
   static_assert(kHeadDim - kRopeDim == kRopeWarp * kWarpThreads * kVecSize);
@@ -341,7 +339,7 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
 #pragma unroll
     for (int i = 0; i < kVecSize; ++i) {
       const auto x = cast<float>(input_vec[i]);
-      sum_of_squares = fmaf(x, x, sum_of_squares);
+      sum_of_squares += x * x;
     }
     const auto warp_sum = warp::reduce_sum(sum_of_squares);
     if (lane_id == 0) partial_sums[warp_id] = warp_sum;
@@ -390,9 +388,8 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
   // here, not at the load, so the out_loc prefetch overlaps the norm above.
   if (out_loc < 0) return;
 
-  const auto row = Paged::row(params.kvcache, out_loc);
-
   if constexpr (kLayout != deepseek_v4::KVLayout::V4) {
+    const auto row = Paged::row(static_cast<uint8_t*>(params.kvcache), out_loc);
     // V4.1 layouts: every dim is quantized, one scale per 32 (fp8) or 16 (fp4) values. The
     // reference rotates in bf16, so round the normed values, rotate, round again, then quantize.
     using Packed = packed_t<DType>;
@@ -404,17 +401,22 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
       const auto x_imag = rounded.y;
       const auto freq_real = freq[0];
       const auto freq_imag = freq[1];
-      rounded = cast<fp32x2_t>(cast<Packed>(v41_rope_pair(x_real, x_imag, freq_real, freq_imag)));
+      rounded = cast<fp32x2_t>(
+          cast<Packed>(fp32x2_t{x_real * freq_real - x_imag * freq_imag, x_real * freq_imag + x_imag * freq_real}));
     }
     const float v[2] = {rounded.x, rounded.y};
     return deepseek_v4::v41::store_row<kLayout>(row.data, row.scale, tx, v);
   }
 
-  const auto value_ptr = row.data;
+  const int32_t page = out_loc >> kPageBits;
+  const int32_t offset = out_loc & ((1 << kPageBits) - 1);
 
   PDLTriggerSecondary<kUsePDL>();
 
-  // part 2: rope on warp 7 (BF16 store), per-warp UE8M0 quant + store on warps 0..6.
+  // part 2: BF16 RoPE, FP8/INT8 NOPE quantization and packed cache store.
+  constexpr int64_t kPackedPageBytes = kUseFp8Cache ? kFp8PageBytes : kInt8PageBytes;
+  const auto page_ptr = static_cast<uint8_t*>(params.kvcache) + page * kPackedPageBytes;
+  const auto value_ptr = page_ptr + offset * 576;
   if (warp_id == kRopeWarp) {
     const auto x_real = data[0];
     const auto x_imag = data[1];
@@ -425,7 +427,7 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
     const auto result = cast<bf16x2_t>(fp32x2_t{data[0], data[1]});
     const auto rope_ptr = value_ptr + 448;
     reinterpret_cast<bf16x2_t*>(rope_ptr)[lane_id] = result;
-  } else {
+  } else if constexpr (kUseFp8Cache) {
     const auto x = data[0];
     const auto y = data[1];
     const auto abs_max = warp::reduce_max(fmaxf(fabs(x), fabs(y)));
@@ -433,138 +435,24 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
     const auto scale_ue8m0 = cast_to_ue8m0(scale_raw);
     const auto inv_scale = inv_scale_ue8m0(scale_ue8m0);
     const auto result = pack_fp8(x * inv_scale, y * inv_scale);
-    const auto scale_ptr = row.scale;
+    const auto scale_ptr = page_ptr + (576 << kPageBits) + offset * 8;
     reinterpret_cast<fp8x2_e4m3_t*>(value_ptr)[tx] = result;
     if (lane_id == 0) static_cast<uint8_t*>(scale_ptr)[warp_id] = scale_ue8m0;
+  } else {
+    const auto x = data[0];
+    const auto y = data[1];
+    const auto abs_max = warp::reduce_max(fmaxf(fabs(x), fabs(y)));
+    const auto scale = fmaxf(1e-4f, abs_max) / 127.0f;
+    const auto result = pack_int8_round(x / scale, y / scale);
+    const auto scale_ptr = page_ptr + (576 << kPageBits) + offset * 32;
+    reinterpret_cast<char2*>(value_ptr)[tx] = result;
+    if (lane_id == 0) reinterpret_cast<float*>(scale_ptr)[warp_id] = scale;
   }
-}
-
-// The sum of squares is added in the order of `fused_k_norm_rope_flashmla` (its thread t is
-// pair t % 8 of lane t / 8 here), so both kernels write bitwise-equal rows.
-constexpr uint32_t kFusedKV41WarpsPerCTA = 4;
-// Below this many tokens the block-per-token kernel is as fast (decode, short prefill).
-constexpr uint32_t kFusedKV41MinTokens = 2048;
-
-// HIP's __shfl_xor_sync traps if a masked lane has returned, and a returned warp idles half a wave64
-SGL_DEVICE float shfl_xor_in_warp(float value, uint32_t lane_mask) {
-#ifndef USE_ROCM
-  return __shfl_xor_sync(0xffffffffu, value, lane_mask);
-#else
-  return __shfl_xor(value, lane_mask);
-#endif
 }
 
 template <
     typename DType,
-    int64_t kHeadDim,
-    int64_t kRopeDim,
-    typename PosT,
-    int32_t kPageBits,
-    deepseek_v4::KVLayout kLayout,
-    bool kUsePDL>
-__global__ __launch_bounds__(kFusedKV41WarpsPerCTA* device::kWarpThreads) void fused_k_norm_rope_flashmla_v41(
-    const __grid_constant__ FusedKNormRopeFlashMLAParams params) {
-  using namespace device;
-
-  constexpr uint32_t kPerLane = kHeadDim / kWarpThreads;
-  constexpr uint32_t kPairs = kPerLane / 2;
-  constexpr uint32_t kRopeLane = (kHeadDim - kRopeDim) / kPerLane;
-  static_assert(kLayout != deepseek_v4::KVLayout::V4);
-  static_assert(kHeadDim == 512 && kRopeDim == 64 && kFusedKBlockSize == kWarpThreads * kPairs);
-  using Paged = deepseek_v4::PagedKV<kLayout, kPageBits>;
-  using Packed = packed_t<DType>;
-  using Half = AlignedVector<DType, kPerLane / 2>;
-  using Freq = AlignedVector<float, 4>;
-
-  const auto lane_id = threadIdx.x % kWarpThreads;
-  const auto work_id = blockIdx.x * kFusedKV41WarpsPerCTA + threadIdx.x / kWarpThreads;
-  if (work_id >= params.batch_size) return;
-
-  const auto input_ptr = static_cast<const DType*>(params.kv) + work_id * params.kv_stride_batch;
-  const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[work_id]);
-
-  PDLWaitPrimary<kUsePDL>();
-  const auto out_loc = params.out_loc[work_id];
-
-  Half input_vec[2], weight_vec[2];
-  Freq freq[kPerLane / 4];
-#pragma unroll
-  for (uint32_t h = 0; h < 2; ++h) {
-    input_vec[h].load(input_ptr, 2 * lane_id + h);
-    weight_vec[h].load(params.kv_weight, 2 * lane_id + h);
-  }
-  if (lane_id >= kRopeLane) {
-    const auto freqs_cis = params.freqs_cis + position * kRopeDim + (lane_id - kRopeLane) * kPerLane;
-#pragma unroll
-    for (uint32_t f = 0; f < kPerLane / 4; ++f)
-      freq[f].load(freqs_cis, f);
-  }
-
-  float x[kPerLane], sums[kPairs];
-#pragma unroll
-  for (uint32_t i = 0; i < kPerLane; ++i)
-    x[i] = cast<float>(input_vec[i / (kPerLane / 2)][i % (kPerLane / 2)]);
-#pragma unroll
-  for (uint32_t p = 0; p < kPairs; ++p) {
-    float sum_of_squares = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      const auto v = x[2 * p + i];
-      sum_of_squares = fmaf(v, v, sum_of_squares);
-    }
-    sums[p] = sum_of_squares;
-  }
-  // The reference tree: in-warp masks 16, 8 (lane bits 1, 0 here), then 4, 2, 1 (the pair),
-  // then across its warps masks 4, 2, 1 (lane bits 4, 3, 2).
-#pragma unroll
-  for (uint32_t mask = 2; mask >= 1; mask >>= 1) {
-#pragma unroll
-    for (uint32_t p = 0; p < kPairs; ++p)
-      sums[p] += shfl_xor_in_warp(sums[p], mask);
-  }
-#pragma unroll
-  for (uint32_t half = kPairs / 2; half >= 1; half >>= 1) {
-#pragma unroll
-    for (uint32_t p = 0; p < half; ++p)
-      sums[p] += sums[p + half];
-  }
-  float sum_of_squares = sums[0];
-#pragma unroll
-  for (uint32_t mask = 16; mask >= 4; mask >>= 1)
-    sum_of_squares += shfl_xor_in_warp(sum_of_squares, mask);
-  const auto norm_factor = math::rsqrt(sum_of_squares / kHeadDim + params.eps);
-
-  // As in the reference: round the normed values, rotate the RoPE tail, round again.
-  float v[kPerLane];
-#pragma unroll
-  for (uint32_t p = 0; p < kPairs; ++p) {
-    float data[2];
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-      const auto w = cast<float>(weight_vec[(2 * p + i) / (kPerLane / 2)][(2 * p + i) % (kPerLane / 2)]);
-      data[i] = x[2 * p + i] * norm_factor * w;
-    }
-    auto rounded = cast<fp32x2_t>(cast<Packed>(fp32x2_t{data[0], data[1]}));
-    if (lane_id >= kRopeLane) {
-      const auto x_real = rounded.x;
-      const auto x_imag = rounded.y;
-      const auto freq_real = freq[p / 2][2 * (p % 2)];
-      const auto freq_imag = freq[p / 2][2 * (p % 2) + 1];
-      rounded = cast<fp32x2_t>(cast<Packed>(v41_rope_pair(x_real, x_imag, freq_real, freq_imag)));
-    }
-    v[2 * p] = rounded.x;
-    v[2 * p + 1] = rounded.y;
-  }
-
-  // Warp-uniform: one token per warp, so the store's lane reductions see a full warp.
-  if (out_loc < 0) return;
-  PDLTriggerSecondary<kUsePDL>();
-  const auto row = Paged::row(params.kvcache, out_loc);
-  deepseek_v4::v41::store_row<kLayout>(row.data, row.scale, lane_id, v);
-}
-
-template <
-    typename DType,
+    typename CacheDType,
     int64_t kHeadDim,
     int64_t kRopeDim,
     uint32_t kPageSize,
@@ -573,6 +461,14 @@ template <
 struct FusedKNormRopeFlashMLAKernel {
   static constexpr int32_t kLogPageSize = std::countr_zero(kPageSize);
   static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
+  static constexpr bool kUseFp8Cache = std::is_same_v<CacheDType, uint8_t>;
+  static constexpr bool kUseInt8Cache = std::is_same_v<CacheDType, int8_t>;
+  static constexpr int64_t kFp8PageBytes = host::div_ceil(584 * kPageSize, 576) * 576;
+  static constexpr int64_t kInt8PageBytes = host::div_ceil(608 * kPageSize, 576) * 576;
+  static constexpr int64_t kPageStride = kLayout == deepseek_v4::KVLayout::V4
+      ? (kUseInt8Cache ? kInt8PageBytes : kFp8PageBytes) : kPageBytes;
+  static_assert(kUseFp8Cache || kUseInt8Cache, "CacheDType must be uint8_t or int8_t");
+  static_assert(kLayout == deepseek_v4::KVLayout::V4 || kUseFp8Cache, "V4.1 layouts require uint8_t storage");
   static_assert(kLayout != deepseek_v4::KVLayout::V4 || kPageBytes == host::div_ceil(584 * kPageSize, 576) * 576);
   static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
   static_assert(1 << kLogPageSize == kPageSize);
@@ -580,10 +476,7 @@ struct FusedKNormRopeFlashMLAKernel {
 
   template <typename PosT, bool kRopeQ>
   static constexpr auto kernel =
-      fused_k_norm_rope_flashmla<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL, kRopeQ>;
-  template <typename PosT>
-  static constexpr auto kernel_v41 =
-      fused_k_norm_rope_flashmla_v41<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL>;
+      fused_k_norm_rope_flashmla<DType, CacheDType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL, kRopeQ>;
 
   static void forward(
       const tvm::ffi::TensorView kv,
@@ -624,7 +517,7 @@ struct FusedKNormRopeFlashMLAKernel {
 
     auto B = SymbolicSize{"batch_size"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
 
     TensorMatcher({B, kHeadDim})  //
         .with_strides({-1, 1})
@@ -649,8 +542,8 @@ struct FusedKNormRopeFlashMLAKernel {
         .with_device(device_)
         .verify(out_loc);
     TensorMatcher({-1, -1})  //
-        .with_strides({kPageBytes, 1})
-        .with_dtype<uint8_t>()
+        .with_strides({kPageStride, 1})
+        .with_dtype<CacheDType>()
         .with_device(device_)
         .verify(kvcache);
 
@@ -663,7 +556,7 @@ struct FusedKNormRopeFlashMLAKernel {
         .freqs_cis = static_cast<const float*>(freqs_cis.data_ptr()),
         .positions = positions.data_ptr(),
         .out_loc = static_cast<const int32_t*>(out_loc.data_ptr()),
-        .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
+        .kvcache = kvcache.data_ptr(),
         .kv_stride_batch = kv.stride(0),
         .batch_size = batch_size,
         .eps = eps,
@@ -682,15 +575,6 @@ struct FusedKNormRopeFlashMLAKernel {
       params.q_stride_head = q->stride(1);
       params.num_q_heads = static_cast<uint32_t>(H.unwrap());
     }
-    if constexpr (kLayout != deepseek_v4::KVLayout::V4 && !kRopeQ) {
-      if (batch_size >= kFusedKV41MinTokens) {
-        const auto k = pos_dtype.is_type<int32_t>() ? kernel_v41<int32_t> : kernel_v41<int64_t>;
-        LaunchKernel(
-            div_ceil(batch_size, kFusedKV41WarpsPerCTA), kFusedKV41WarpsPerCTA * device::kWarpThreads, device_.unwrap())
-            .enable_pdl(kUsePDL)(k, params);
-        return;
-      }
-    }
     const auto k_int32 = kernel<int32_t, kRopeQ>;
     const auto k_int64 = kernel<int64_t, kRopeQ>;
     const auto k = pos_dtype.is_type<int32_t>() ? k_int32 : k_int64;
@@ -700,12 +584,12 @@ struct FusedKNormRopeFlashMLAKernel {
 };
 
 // ============================================================================
-// Indexer Q kernel: warp-per-(token, head) RoPE + Hadamard + fp8 act-quant.
+// Indexer Q kernel: warp-per-(token, head) RoPE + Hadamard + quantization.
 // ============================================================================
 
 struct FusedQIndexerRopeHadamardQuantParams {
   const void* __restrict__ q_input;  // (B, num_heads, 128) DType
-  void* __restrict__ q_fp8;          // (B, num_heads, 128) fp8_e4m3
+  void* __restrict__ q_output;       // (B, num_heads, 128) fp8_e4m3 or int8
   // weights_out[b, h] = weight[b, h] * weight_scale * q_scale[b, h].
   // q_scale is computed internally and not exposed -- the only consumer of
   // it is `weights_out`.
@@ -723,16 +607,8 @@ struct FusedQIndexerRopeHadamardQuantParams {
   uint32_t num_heads;
 };
 
-// kNeoxStyle pairs dim d with d + 32 instead of adjacent dims (leading-dim rope only).
-template <
-    typename DType,
-    typename PosT,
-    bool kUsePDL,
-    bool kRopeFirst = false,
-    bool kHadamard = true,
-    bool kNeoxStyle = false>
-Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQIndexerRopeHadamardQuantParams params) {
-  static_assert(!kNeoxStyle || kRopeFirst, "NeoX rope is implemented for the leading-dim layout only");
+template <typename DType, typename OutDType, typename PosT, bool kUsePDL, bool kRopeFirst = false, bool kHadamard = true>
+Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const FusedQIndexerRopeHadamardQuantParams params) {
   using namespace device;
 
   constexpr int64_t kHeadDim = 128;
@@ -743,9 +619,12 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
   static_assert(kRopeDim == kWarpThreads * 2);
   static_assert(kRopeSize <= kWarpThreads);
 
+  constexpr bool kUseFp8Output = std::is_same_v<OutDType, fp8_e4m3_t>;
+  constexpr bool kUseInt8Output = std::is_same_v<OutDType, int8_t>;
+  static_assert(kUseFp8Output || kUseInt8Output, "OutDType must be fp8_e4m3_t or int8_t");
+
   using Storage = AlignedVector<DType, kVecSize>;
   using Float4 = AlignedVector<float, kVecSize>;
-  using OutStorage = AlignedVector<fp8x2_e4m3_t, 2>;  // 4 fp8 / lane
 
   const auto warp_id = threadIdx.x / kWarpThreads;
   const auto lane_id = threadIdx.x % kWarpThreads;
@@ -768,7 +647,7 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
   // is known (part 4).
 
   PDLWaitPrimary<kUsePDL>();
-  Float4 data, freq, freq_sin;
+  Float4 data, freq;
   const uint32_t head_id = work_id - batch_id * params.num_heads;
   const auto weight_val =
       cast<float>(static_cast<const DType*>(params.weight)[batch_id * params.weight_stride_batch + head_id]);
@@ -778,9 +657,7 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
     Storage input_vec;
     input_vec.load(input_ptr, lane_id);
     if (is_rope_lane) {
-      if constexpr (kNeoxStyle) {
-        dsa_indexer::load_neox_cos_sin<kRopeDim>(rope_cache, lane_id, freq, freq_sin);
-      } else if constexpr (kRopeFirst) {
+      if constexpr (kRopeFirst) {
         freq = load_rope_first_cos_sin<kRopeDim>(rope_cache, lane_id);
       } else {
         freq.load(rope_cache, lane_id - (kWarpThreads - kRopeSize));
@@ -792,10 +669,8 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
     }
   }
 
-  // part 2: rope
-  if constexpr (kNeoxStyle) {
-    dsa_indexer::apply_neox_rope<kRopeSize>(data, freq, freq_sin, lane_id, is_rope_lane);
-  } else if (is_rope_lane) {
+  // part 2: rope on rope lanes only (4 elems / lane = 2 (real, imag) pairs).
+  if (is_rope_lane) {
     const auto x_real = data[0];
     const auto x_imag = data[1];
     const auto y_real = data[2];
@@ -846,7 +721,7 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
       data[i] *= kHadamardScale;
   }
 
-  {
+  if constexpr (kUseFp8Output) {
     float local_max = math::abs(data[0]);
 #pragma unroll
     for (int i = 1; i < kVecSize; ++i) {
@@ -855,26 +730,49 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
     const auto abs_max = warp::reduce_max(local_max);
     const auto scale = fmaxf(1e-4f, abs_max) / math::FP8_E4M3_MAX;
     const auto inv_scale = 1.0f / scale;
+    using OutStorage = AlignedVector<fp8x2_e4m3_t, 2>;  // 4 fp8 / lane
     OutStorage result;
     result[0] = pack_fp8(data[0] * inv_scale, data[1] * inv_scale);
     result[1] = pack_fp8(data[2] * inv_scale, data[3] * inv_scale);
 
-    // q_fp8 row pointer: 128 fp8 / row = 32 OutStorage / row, one per lane.
-    auto out_row = static_cast<uint8_t*>(params.q_fp8) + work_id * kHeadDim;
+    // FP8 row pointer: 128 fp8 / row = 32 OutStorage / row, one per lane.
+    auto out_row = static_cast<uint8_t*>(params.q_output) + work_id * kHeadDim;
     result.store(out_row, lane_id);
-    params.weights_out[work_id] = weight_val * params.weight_scale * scale;
+    if (lane_id == 0) {
+      params.weights_out[work_id] = weight_val * params.weight_scale * scale;
+    }
+  } else {
+    float local_max = math::abs(data[0]);
+#pragma unroll
+    for (int i = 1; i < kVecSize; ++i) {
+      local_max = math::max(local_max, math::abs(data[i]));
+    }
+    const auto abs_max = warp::reduce_max(local_max);
+    const auto scale = fmaxf(1e-4f, abs_max) / 127.0f;
+    const auto inv_scale = 1.0f / scale;
+    using OutStorage = AlignedVector<char2, 2>;  // 4 int8 / lane
+    OutStorage result;
+    result[0] = pack_int8(data[0] * inv_scale, data[1] * inv_scale);
+    result[1] = pack_int8(data[2] * inv_scale, data[3] * inv_scale);
+
+    // INT8 row pointer: 128 int8 / row = 32 OutStorage / row, one per lane.
+    auto out_row = static_cast<uint8_t*>(params.q_output) + work_id * kHeadDim;
+    result.store(out_row, lane_id);
+    if (lane_id == 0) {
+      params.weights_out[work_id] = weight_val * params.weight_scale * scale;
+    }
   }
 }
 
-template <typename DType, bool kUsePDL, bool kRopeFirst = false, bool kHadamard = true, bool kNeoxStyle = false>
+template <typename DType, bool kUsePDL, typename OutDType = fp8_e4m3_t, bool kRopeFirst = false, bool kHadamard = true>
 struct FusedQIndexerRopeHadamardQuantKernel {
   template <typename PosT>
   static constexpr auto kernel =
-      fused_q_indexer_rope_hadamard_quant<DType, PosT, kUsePDL, kRopeFirst, kHadamard, kNeoxStyle>;
+      fused_q_indexer_rope_hadamard_quant<DType, OutDType, PosT, kUsePDL, kRopeFirst, kHadamard>;
 
   static void forward(
       const tvm::ffi::TensorView q_input,
-      const tvm::ffi::TensorView q_fp8,
+      const tvm::ffi::TensorView q_output,
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView weights_out,
       double weight_scale,
@@ -887,10 +785,10 @@ struct FusedQIndexerRopeHadamardQuantKernel {
     auto B = SymbolicSize{"batch_size"};
     auto H = SymbolicSize{"num_heads"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
 
     // Caller path is `wq_b(q_lora).view(-1, H, D)` -> contiguous; the kernel
-    // assumes a flat `(B*H, kHeadDim)` layout for both q_input and q_fp8.
+    // assumes a flat `(B*H, kHeadDim)` layout for both q_input and q_output.
     // Pin the head/innermost strides; assert the batch stride below.
     TensorMatcher({B, H, kHeadDim})  //
         .with_strides({-1, kHeadDim, 1})
@@ -899,9 +797,9 @@ struct FusedQIndexerRopeHadamardQuantKernel {
         .verify(q_input);
     TensorMatcher({B, H, kHeadDim})  //
         .with_strides({-1, kHeadDim, 1})
-        .with_dtype<fp8_e4m3_t>()
+        .with_dtype<OutDType>()
         .with_device(device_)
-        .verify(q_fp8);
+        .verify(q_output);
     TensorMatcher({B, H})  //
         .with_strides({-1, 1})
         .with_dtype<DType>()
@@ -933,13 +831,13 @@ struct FusedQIndexerRopeHadamardQuantKernel {
         "q_input must be contiguous (B, H, kHeadDim); got stride[0]=",
         q_input.stride(0));
     RuntimeCheck(
-        q_fp8.stride(0) == expected_batch_stride,
-        "q_fp8 must be contiguous (B, H, kHeadDim); got stride[0]=",
-        q_fp8.stride(0));
+        q_output.stride(0) == expected_batch_stride,
+        "q_output must be contiguous (B, H, kHeadDim); got stride[0]=",
+        q_output.stride(0));
 
     const auto params = FusedQIndexerRopeHadamardQuantParams{
         .q_input = q_input.data_ptr(),
-        .q_fp8 = q_fp8.data_ptr(),
+        .q_output = q_output.data_ptr(),
         .weight = weight.data_ptr(),
         .weights_out = static_cast<float*>(weights_out.data_ptr()),
         .weight_scale = static_cast<float>(weight_scale),
@@ -974,7 +872,7 @@ struct FusedQIndexerRopeHadamardFp4QuantParams {
 
 template <typename DType, typename PosT, bool kUsePDL>
 Q_KERNEL void
-fused_q_indexer_rope_hadamard_fp4_quant(const __grid_constant__ FusedQIndexerRopeHadamardFp4QuantParams params) {
+fused_q_indexer_rope_hadamard_fp4_quant(const FusedQIndexerRopeHadamardFp4QuantParams params) {
   using namespace device;
 
   constexpr int64_t kHeadDim = 128;
@@ -1111,7 +1009,7 @@ struct FusedQIndexerRopeHadamardFp4QuantKernel {
     auto B = SymbolicSize{"batch_size"};
     auto H = SymbolicSize{"num_heads"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
 
     TensorMatcher({B, H, kHeadDim})
         .with_strides({-1, kHeadDim, 1})

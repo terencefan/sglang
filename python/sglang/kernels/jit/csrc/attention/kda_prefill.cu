@@ -32,10 +32,8 @@
 //   h_per_chunk is an optional preallocated per-chunk state output.
 //
 // Build (torch cpp_extension JIT):
-//   -O3 -std=c++20 -gencode arch=compute_{100a,103a},code=sm_{100a,103a}
-//   (the device's arch) -use_fast_math -lineinfo, link -lcuda
-//   (cuTensorMapEncodeTiled). Only the tcgen05 cta_group::1 subset that sm_100a
-//   and sm_103a share is used, so both B200 and B300 run it.
+//   -O3 -std=c++20 -gencode arch=compute_103a,code=sm_103a -use_fast_math
+//   -lineinfo, link -lcuda (cuTensorMapEncodeTiled). sm_103a (GB300) only.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -1820,14 +1818,14 @@ __device__ static void chain_body(
 // eqlen NP == 1 fallback: whole chain from h0, no piece maps/flags (the
 // sl/sc maps are valid encodes over the workspace but never dereferenced)
 __global__ void __launch_bounds__(512) k2_chain_tc(
-    const __grid_constant__ CUtensorMap pneg_map,
-    const __grid_constant__ CUtensorMap kdt_map,
-    const __grid_constant__ CUtensorMap qd_map,
-    const __grid_constant__ CUtensorMap aqh_map,
-    const __grid_constant__ CUtensorMap aql_map,
-    const __grid_constant__ CUtensorMap sl_map,
-    const __grid_constant__ CUtensorMap sc_map,
-    const __grid_constant__ CUtensorMap u0f_map,
+    const   CUtensorMap pneg_map,
+    const   CUtensorMap kdt_map,
+    const   CUtensorMap qd_map,
+    const   CUtensorMap aqh_map,
+    const   CUtensorMap aql_map,
+    const   CUtensorMap sl_map,
+    const   CUtensorMap sc_map,
+    const   CUtensorMap u0f_map,
     const float* __restrict__ gC,
     const float* __restrict__ h0,
     int n_chunks,
@@ -1891,14 +1889,14 @@ __global__ void __launch_bounds__(512) kda_fused(
     bf16* __restrict__ pieceL,
     float* __restrict__ piecec,
     int NP,
-    const __grid_constant__ CUtensorMap pneg_map,
-    const __grid_constant__ CUtensorMap kdt_map,
-    const __grid_constant__ CUtensorMap qd_map,
-    const __grid_constant__ CUtensorMap aqh_map,
-    const __grid_constant__ CUtensorMap aql_map,
-    const __grid_constant__ CUtensorMap u0f_map,
-    const __grid_constant__ CUtensorMap sl_map,
-    const __grid_constant__ CUtensorMap sc_map,
+    const   CUtensorMap pneg_map,
+    const   CUtensorMap kdt_map,
+    const   CUtensorMap qd_map,
+    const   CUtensorMap aqh_map,
+    const   CUtensorMap aql_map,
+    const   CUtensorMap u0f_map,
+    const   CUtensorMap sl_map,
+    const   CUtensorMap sc_map,
     const float* __restrict__ h0,
     bf16* __restrict__ o,
     float* __restrict__ Sf,
@@ -2028,14 +2026,14 @@ __global__ void __launch_bounds__(512) kda_fused_vl(
     const VlPiece* __restrict__ pieces,
     int npt,
     int nc_tot,
-    const __grid_constant__ CUtensorMap pneg_map,
-    const __grid_constant__ CUtensorMap kdt_map,
-    const __grid_constant__ CUtensorMap qd_map,
-    const __grid_constant__ CUtensorMap aqh_map,
-    const __grid_constant__ CUtensorMap aql_map,
-    const __grid_constant__ CUtensorMap u0f_map,
-    const __grid_constant__ CUtensorMap sl_map,
-    const __grid_constant__ CUtensorMap sc_map,
+    const   CUtensorMap pneg_map,
+    const   CUtensorMap kdt_map,
+    const   CUtensorMap qd_map,
+    const   CUtensorMap aqh_map,
+    const   CUtensorMap aql_map,
+    const   CUtensorMap u0f_map,
+    const   CUtensorMap sl_map,
+    const   CUtensorMap sc_map,
     const float* __restrict__ h0,
     bf16* __restrict__ o,
     float* __restrict__ Sf,
@@ -2856,7 +2854,7 @@ __global__ void __launch_bounds__(512, 2) k1_tf_builder(
     const bf16* __restrict__ kk,
     const bf16* __restrict__ v,
     const bf16* __restrict__ glog,
-    const __grid_constant__ CUtensorMap glog_map,
+    const   CUtensorMap glog_map,
     const float* __restrict__ a_log,
     const float* __restrict__ dtb,
     float lb,
@@ -2912,7 +2910,7 @@ __global__ void __launch_bounds__(512, 2) k1_tf_builder_vl(
     const bf16* __restrict__ kk,
     const bf16* __restrict__ v,
     const bf16* __restrict__ glog,
-    const __grid_constant__ CUtensorMap glog_map,
+    const   CUtensorMap glog_map,
     const float* __restrict__ a_log,
     const float* __restrict__ dtb,
     float lb,
@@ -2994,12 +2992,12 @@ __global__ void __launch_bounds__(512, 2) k1_tf_builder_vl(
 // from h0 (nseg == 1 — no piece maps, no flags). seqs[s] is the whole-sequence
 // entry the host appends after the builder piece table.
 __global__ void __launch_bounds__(512) k2_chain_tc_vl(
-    const __grid_constant__ CUtensorMap pneg_map,
-    const __grid_constant__ CUtensorMap kdt_map,
-    const __grid_constant__ CUtensorMap qd_map,
-    const __grid_constant__ CUtensorMap aqh_map,
-    const __grid_constant__ CUtensorMap aql_map,
-    const __grid_constant__ CUtensorMap u0f_map,
+    const   CUtensorMap pneg_map,
+    const   CUtensorMap kdt_map,
+    const   CUtensorMap qd_map,
+    const   CUtensorMap aqh_map,
+    const   CUtensorMap aql_map,
+    const   CUtensorMap u0f_map,
     const float* __restrict__ gC,
     const float* __restrict__ h0,
     int H,
@@ -3181,7 +3179,7 @@ static CUtensorMap enc2dgb(void* ptr, uint64_t rows, uint64_t cols) {
 
 // Cached workspace, keyed by (device, T, nc_tot, H, npieces, N). The factor
 // tensors are torch allocations (caching allocator -> stream-safe reuse,
-// freed when the cache is cleared). The CUDA tensor maps encode over these tensors'
+// freed with the process). The CUDA tensor maps encode over these tensors'
 // data pointers, which are stable for the cache entry's lifetime — so the
 // maps are encoded ONCE here rather than per call (this IS the
 // (pointer, shape) tensor-map cache; a fresh encode is only host-cheap ~us,
@@ -3190,9 +3188,6 @@ static CUtensorMap enc2dgb(void* ptr, uint64_t rows, uint64_t cols) {
 // lower-triangular cells, the TMA-read upper cells must stay zero.
 // The gate map is the exception: g is a CALLER tensor, so its pointer is only
 // stable while the allocator hands back the same block. One-entry memo.
-// Serving sees a new (T, N) on almost every batch and an entry is ~400 MiB at
-// 16K tokens and 16 heads, so the cache is cleared at kMaxWorkspaces entries.
-constexpr size_t kMaxWorkspaces = 4;
 struct Workspace {
   torch::Tensor P, u0, kdec, qdec, aqk_h, aqk_l, gC, pieceL, piecec, pflags;
   torch::Tensor h0z;         // zeros initial state (lazy)
@@ -3325,12 +3320,11 @@ static Route pick_route(const std::vector<int64_t>& cu, int64_t T, int64_t H, bo
 
 static Workspace&
 get_workspace(const torch::Device& dev, int64_t T, int64_t nc, int64_t H, int64_t npieces, int64_t N) {
-  // guarded by the GIL (single writer)
+  // guarded by the GIL (single writer); entries live for the process
   static std::map<std::array<int64_t, 6>, Workspace> cache;
   const std::array<int64_t, 6> key{dev.index(), T, nc, H, npieces, N};
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
-  if (cache.size() >= kMaxWorkspaces) cache.clear();
   Workspace ws;
   const auto ob = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
   const auto of = torch::TensorOptions().dtype(torch::kFloat).device(dev);

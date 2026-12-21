@@ -8,16 +8,16 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
+
+from sglang.srt.utils.common import is_maca
 import torch.nn.functional as F
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
-    silu_and_mul_block_quant_two_group,
-)
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     act_and_mul_triton,
     invoke_fused_moe_kernel,
@@ -25,16 +25,13 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     support_tensor_descriptor,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
-from sglang.srt.layers.moe.utils import (
-    get_moe_padding_size,
-    get_moe_runner_backend,
-    route_dropped_experts_to_local,
-)
+from sglang.srt.layers.moe.utils import get_moe_padding_size, get_moe_runner_backend
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -46,6 +43,7 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 
 from .fused_moe_triton_config import get_config_dtype_str, try_get_optimal_moe_config
 from .moe_align_block_size import moe_align_block_size
@@ -70,9 +68,6 @@ if _is_cuda:
         gelu_tanh_and_mul,
         silu_and_mul,
         silu_and_mul_with_activation_rounding,
-    )
-    from sglang.kernels.ops.quantization.per_token_group_quant import (
-        per_token_group_quant,
     )
 elif _is_cpu and _is_cpu_amx_available:
     pass
@@ -135,32 +130,14 @@ def _validate_fused_swiglu_interleaved(
         )
 
 
-def _activation_row_filter(
-    *,
-    down_moe_use_tma: bool,
-    filter_expert: bool,
-    topk_ids: torch.Tensor,
-    expert_ids: torch.Tensor,
-    sorted_token_ids: torch.Tensor,
-    num_tokens_post_padded: torch.Tensor,
-    block_size_m: int,
-) -> Dict[str, Any]:
-    """Row filter for the CUDA JIT gated activations; empty computes every row."""
-    # HIP/XPU compute every row: the down kernel zeros filtered rows without
-    # reading their input.
-    if not _is_cuda or not (down_moe_use_tma or filter_expert):
-        return {}
-    if not down_moe_use_tma:
-        return dict(expert_ids=topk_ids.view(-1), expert_step=1)
-    # The TMA down buffer is sorted, block-padded and sized for the worst case;
-    # compute only the rows the down GEMM reads.
-    return dict(
-        expert_ids=expert_ids,
-        expert_step=block_size_m,
-        sorted_token_ids=sorted_token_ids,
-        num_tokens_post_padded=num_tokens_post_padded,
-        num_valid_tokens=topk_ids.numel(),
-    )
+enable_mctlass_fused_moe_python_api = is_maca() and (
+    os.getenv("ENABLE_MCTLASS_FUSED_MOE_PYTHON_API", "1") == "1"
+)
+
+if enable_mctlass_fused_moe_python_api:
+    from mctlassEx import FusedMoeGEMM
+
+    gemm = FusedMoeGEMM()
 
 
 def _use_moe_sum_reduce_torch_compile(num_tokens: int) -> bool:
@@ -182,6 +159,7 @@ def inplace_fused_experts(
     use_fp8_w8a8: bool = False,
     use_int8_w8a8: bool = False,
     use_int8_w8a16: bool = False,
+    use_int4_w4a8: bool = False,
     use_int4_w4a16: bool = False,
     per_channel_quant: bool = False,
     w1_scale: Optional[torch.Tensor] = None,
@@ -199,7 +177,7 @@ def inplace_fused_experts(
     gate_up_interleaved: bool = True,
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
-    w2_block_shape: Optional[List[int]] = None,
+    is_fp4_experts: bool = False,
 ) -> None:
     fused_experts_impl(
         hidden_states,
@@ -216,6 +194,7 @@ def inplace_fused_experts(
         use_fp8_w8a8,
         use_int8_w8a8,
         use_int8_w8a16,
+        use_int4_w4a8,
         use_int4_w4a16,
         per_channel_quant,
         w1_scale,
@@ -234,7 +213,7 @@ def inplace_fused_experts(
         gate_up_interleaved=gate_up_interleaved,
         a1_q=a1_q,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
-        w2_block_shape=w2_block_shape,
+        is_fp4_experts=is_fp4_experts,
     )
 
 
@@ -253,6 +232,7 @@ def outplace_fused_experts(
     use_fp8_w8a8: bool = False,
     use_int8_w8a8: bool = False,
     use_int8_w8a16: bool = False,
+    use_int4_w4a8: bool = False,
     use_int4_w4a16: bool = False,
     per_channel_quant: bool = False,
     w1_scale: Optional[torch.Tensor] = None,
@@ -271,8 +251,7 @@ def outplace_fused_experts(
     gate_up_interleaved: bool = True,
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
-    no_combine_keep_router_weight: bool = False,
-    w2_block_shape: Optional[List[int]] = None,
+    is_fp4_experts: bool = False,
 ) -> torch.Tensor:
     return fused_experts_impl(
         hidden_states,
@@ -289,6 +268,7 @@ def outplace_fused_experts(
         use_fp8_w8a8,
         use_int8_w8a8,
         use_int8_w8a16,
+        use_int4_w4a8,
         use_int4_w4a16,
         per_channel_quant,
         w1_scale,
@@ -307,8 +287,7 @@ def outplace_fused_experts(
         gate_up_interleaved=gate_up_interleaved,
         a1_q=a1_q,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
-        no_combine_keep_router_weight=no_combine_keep_router_weight,
-        w2_block_shape=w2_block_shape,
+        is_fp4_experts=is_fp4_experts,
     )
 
 
@@ -323,6 +302,7 @@ def fused_experts(
     use_fp8_w8a8: bool = False,
     use_int8_w8a8: bool = False,
     use_int8_w8a16: bool = False,
+    use_int4_w4a8: bool = False,
     use_int4_w4a16: bool = False,
     per_channel_quant: bool = False,
     w1_scale: Optional[torch.Tensor] = None,
@@ -334,7 +314,7 @@ def fused_experts(
     block_shape: Optional[List[int]] = None,
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
-    w2_block_shape: Optional[List[int]] = None,
+    is_fp4_experts: bool = False,
 ):
     topk_weights, topk_ids, _ = topk_output
     filter_expert = (
@@ -357,6 +337,7 @@ def fused_experts(
             use_fp8_w8a8,
             use_int8_w8a8,
             use_int8_w8a16,
+            use_int4_w4a8,
             use_int4_w4a16,
             per_channel_quant,
             w1_scale,
@@ -374,7 +355,7 @@ def fused_experts(
             gate_up_interleaved=moe_runner_config.gate_up_interleaved,
             a1_q=a1_q,
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
-            w2_block_shape=w2_block_shape,
+            is_fp4_experts=is_fp4_experts,
         )
         return hidden_states
     else:
@@ -392,6 +373,7 @@ def fused_experts(
             use_fp8_w8a8,
             use_int8_w8a8,
             use_int8_w8a16,
+            use_int4_w4a8,
             use_int4_w4a16,
             per_channel_quant,
             w1_scale,
@@ -410,8 +392,7 @@ def fused_experts(
             gate_up_interleaved=moe_runner_config.gate_up_interleaved,
             a1_q=a1_q,
             fuse_swiglu_interleaved=fuse_swiglu_interleaved,
-            no_combine_keep_router_weight=moe_runner_config.no_combine_keep_router_weight,
-            w2_block_shape=w2_block_shape,
+            is_fp4_experts=is_fp4_experts,
         )
 
 
@@ -462,10 +443,10 @@ def _prepare_fused_moe_run(
     use_fp8_w8a8: bool,
     use_int8_w8a8: bool,
     use_int8_w8a16: bool,
+    use_int4_w4a8: bool,
     use_int4_w4a16: bool,
     per_channel_quant: bool,
     block_shape: Optional[List[int]],
-    w2_block_shape: Optional[List[int]] = None,
 ):
     """Resolve config, down_config, TMA flag, and aligned expert routing ids.
 
@@ -482,6 +463,7 @@ def _prepare_fused_moe_run(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         dtype=hidden_states.dtype,
     )
@@ -504,24 +486,14 @@ def _prepare_fused_moe_run(
     # existing up config files do not contain this key, so existing users are
     # unaffected unless they re-tune with the updated script.
     up_tma_requested = config.pop("USE_TMA", False)
-    # Config lookup does not include hidden size; TMA needs aligned outer strides.
-    up_moe_use_tma = (
-        _moe_support_tma()
-        and up_tma_requested
-        and all(stride * w1.element_size() % 16 == 0 for stride in w1.stride()[:-1])
-    )
+    up_moe_use_tma = _moe_support_tma() and up_tma_requested
     if up_moe_use_tma:
         logger.warning_once(
             "Up MoE TMA is enabled (USE_TMA=true in the up-projection config). "
             "This requires a config produced by the updated tuning script. "
         )
-    if w2_block_shape is not None:
-        # The kernel applies one scale per K tile, so the down GEMM's tile must
-        # not span w2's finer K blocks.
-        down_config = dict(down_config or config)
-        down_config["BLOCK_SIZE_K"] = min(
-            down_config["BLOCK_SIZE_K"], w2_block_shape[1]
-        )
+    if down_config is not None:
+        down_config = dict(down_config)
     down_tma_requested = down_config is not None and down_config.pop("USE_TMA", False)
     down_moe_use_tma = _moe_support_tma() and down_tma_requested
     if down_moe_use_tma:
@@ -529,18 +501,12 @@ def _prepare_fused_moe_run(
             "Down MoE TMA is enabled (USE_TMA=true in the down-projection config)."
         )
 
-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids, config["BLOCK_SIZE_M"], E
-    )
 
     return (
         config,
         down_config,
         down_moe_use_tma,
         up_moe_use_tma,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
     )
 
 
@@ -550,9 +516,6 @@ def _fused_moe_kernel_sequence(
     w2: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
-    sorted_token_ids: torch.Tensor,
-    expert_ids: torch.Tensor,
-    num_tokens_post_padded: torch.Tensor,
     config: Dict[str, Any],
     down_config: Optional[Dict[str, Any]],
     down_moe_use_tma: bool,
@@ -563,6 +526,7 @@ def _fused_moe_kernel_sequence(
     use_fp8_w8a8: bool,
     use_int8_w8a8: bool,
     use_int8_w8a16: bool,
+    use_int4_w4a8: bool,
     use_int4_w4a16: bool,
     per_channel_quant: bool,
     w1_scale: Optional[torch.Tensor],
@@ -586,17 +550,18 @@ def _fused_moe_kernel_sequence(
     gate_up_interleaved: bool = True,
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
-    defer_sum: bool = False,
-    no_combine_keep_router_weight: bool = False,
-    w2_block_shape: Optional[List[int]] = None,
+    is_fp4_experts: bool = False,
+    use_fp4_w4a8: bool = False,
+    w13_scale_b: Optional[torch.Tensor] = None,
+    w13_scale_t: Optional[torch.Tensor] = None,
+    w2_scale_b: Optional[torch.Tensor] = None,
+    w2_scale_t: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run the MoE kernel/activation/kernel/combine sequence in a single shot.
 
     Inputs are already aligned and the block-size config is already resolved.
     Supports optional LoRA hooks that fire between the two kernels and before
-    combine. Returns ``out_hidden_states``. With ``defer_sum``, return the
-    routing-weighted ``[tokens, top_k, hidden]`` GEMM2 outputs instead; the
-    caller owns the expert sum, ``routed_scaling_factor`` and any TP reduction.
+    combine. Returns ``out_hidden_states``.
 
     ``a1_q`` (SGLANG_OPT_MOE_QUANT_ONCE): optional pre-quantized fp8 view of
     ``hidden_states`` for the gate-up GEMM (per-token-group ``block_shape[1]``
@@ -604,13 +569,20 @@ def _fused_moe_kernel_sequence(
     ``num_tokens`` due to 4-row padding). ``hidden_states`` stays bf16 and is
     still used for output dtype/shape and the inplace combine.
     """
-    if defer_sum:
-        assert not (no_combine or inplace or apply_router_weight_on_input)
-        assert hooks is None
-        assert not any((use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16))
+    if use_fp4_w4a8:
+        assert is_fp4_experts and block_shape == [128, 128]
+        assert (
+            enable_mctlass_fused_moe_python_api
+        ), "MXFP4 W4A8 requires the MCTlass Python API"
+        down_moe_use_tma = up_moe_use_tma = False
+
     num_tokens = hidden_states.shape[0]
     E, N, _ = w1.shape
     topk = topk_ids.shape[1]
+    if is_fp4_experts:
+        assert enable_mctlass_fused_moe_python_api
+        assert not (up_moe_use_tma or down_moe_use_tma)
+        assert b1 is None and b2 is None
     compute_type = tl.bfloat16 if hidden_states.dtype == torch.bfloat16 else tl.float16
 
     # LoRA hooks consume and update route-major intermediate buffers. The TMA
@@ -646,9 +618,6 @@ def _fused_moe_kernel_sequence(
         )
     elif inplace:
         out_hidden_states = hidden_states
-    elif defer_sum:
-        # GEMM2 writes the per-expert outputs to intermediate_cache3 instead.
-        out_hidden_states = None
     else:
         # Allocate the MoE output in the NCCL symmetric memory pool when symmetric
         # allocation is required, so the downstream all-reduce takes the low-latency
@@ -662,14 +631,15 @@ def _fused_moe_kernel_sequence(
     use_fused_moe_sum_all_reduce = (
         get_exec().moe.enable_fused_moe_sum_all_reduce
         and (not no_combine)
-        and (not defer_sum)
         and (topk > 2)
         and (not use_int8_w8a16)
         and (not use_int4_w4a16)
-        and (not (hooks and hooks.after_down is not None))
+        and (not is_fp4_experts)
+        and (not use_fp4_w4a8)
     )
 
     if fuse_swiglu_interleaved:
+        assert not is_fp4_experts
         _validate_fused_swiglu_interleaved(
             activation=activation,
             is_gated=is_gated,
@@ -697,6 +667,160 @@ def _fused_moe_kernel_sequence(
             dtype=hidden_states.dtype,
         )
 
+    down_config = down_config or config
+
+    stage1_config = dict(config["stage1"] if "stage1" in config else config)
+    stage2_config = dict(
+        down_config["stage2"] if "stage2" in down_config else down_config
+    )
+
+    if enable_mctlass_fused_moe_python_api:
+        if use_int8_w8a8:
+            # call mctlass gemm_kernel_mnk to calculate kernel_m
+            kernel_m = 0
+            kernel_m = gemm.get_kernel_m(
+                hidden_states.view(torch.int8),
+                w1,
+                intermediate_cache1,
+                w1.shape[0],
+                hidden_states.shape[0],
+                w1.shape[1],
+                hidden_states.shape[1],
+                topk_ids.shape[1],
+            )
+            assert kernel_m > 0, "cutlass_moe_w8a8 BLOCK_SIZE_M must greater than zero."
+            # override kernel_m to config["BLOCK_SIZE_M"]
+            stage1_config["BLOCK_SIZE_M"] = kernel_m
+            stage2_config["BLOCK_SIZE_M"] = kernel_m
+        elif use_fp8_w8a8:
+            hidden_states_fp8 = torch.empty_strided(
+                hidden_states.shape,
+                hidden_states.stride(),
+                dtype=torch.float8_e4m3fn,
+                device=hidden_states.device,
+            )
+            kernel_m_kwargs = {"use_fp8": True}
+            if block_shape is not None:
+                kernel_m_kwargs.update(
+                    is_blockwise=True,
+                    group_size=block_shape[0],
+                )
+            kernel_m = gemm.get_kernel_m(
+                hidden_states_fp8,
+                w1,
+                intermediate_cache1,
+                w1.shape[0],
+                hidden_states_fp8.shape[0],
+                w1.shape[1],
+                hidden_states_fp8.shape[1],
+                topk_ids.shape[1],
+                **kernel_m_kwargs,
+            )
+            assert kernel_m > 0, (
+                "fp8_w8a8 FusedMoeGEMM.get_kernel_m kernel_m must greater than zero."
+            )
+            # FusedMoeGEMM consumes the routing metadata in tiles of kernel_m rows.
+            # Keep moe_align_block_size and both GEMM stages on that same tile;
+            # otherwise DSpark CUDA-graph shapes can make the kernel read past the
+            # expert_ids/sorted_token_ids layout produced with the stale config.
+            stage1_config["BLOCK_SIZE_M"] = kernel_m
+            stage2_config["BLOCK_SIZE_M"] = kernel_m
+            del hidden_states_fp8
+        elif use_int4_w4a8:
+            K = w2.shape[1]
+            w1_view = w1.view(dtype=torch.quint4x2)
+            qcurr_hidden_states, _ = per_token_quant_int8(hidden_states)
+            kernel_m = gemm.get_kernel_m(
+                qcurr_hidden_states,
+                w1_view,
+                intermediate_cache1,
+                w1_view.size(0),
+                qcurr_hidden_states.size(0),
+                N,
+                K,
+                topk_ids.shape[1],
+                mul_weight=False,
+            )
+
+            assert kernel_m > 0, (
+                "cutlass_fused_moe_w4a8 BLOCK_SIZE_M must greater than zero."
+            )
+            # override kernel_m to config["BLOCK_SIZE_M"]
+            stage1_config["BLOCK_SIZE_M"] = kernel_m
+            stage2_config["BLOCK_SIZE_M"] = kernel_m
+        elif use_int4_w4a16:
+            assert w1_zp is None, "use_int4_w4a16 need w1_zp is None"
+            kernel_m = gemm.get_kernel_m(
+            hidden_states, w1.view(dtype=torch.quint4x2), intermediate_cache1, w1.shape[0], hidden_states.shape[0], w1.shape[1], hidden_states.shape[1], topk_ids.shape[1],  is_blockwise=True, group_size=32)
+            assert kernel_m > 0, ("cutlass_fused_moe_w4a16 BLOCK_SIZE_M must greater than zero.")
+            stage1_config["BLOCK_SIZE_M"] = kernel_m
+            stage2_config["BLOCK_SIZE_M"] = kernel_m
+        elif is_fp4_experts and use_fp4_w4a8:
+            hidden_states_fp8 = torch.empty_strided(
+                hidden_states.shape,
+                hidden_states.stride(),
+                dtype=torch.float8_e4m3fn,
+                device=hidden_states.device,
+            )
+            kernel_m = gemm.get_kernel_m(
+                hidden_states_fp8,
+                w1.view(dtype=torch.quint4x2),
+                intermediate_cache1,
+                w1.shape[0],
+                hidden_states_fp8.shape[0],
+                w1.shape[1],
+                hidden_states_fp8.shape[1],
+                topk_ids.shape[1],
+                is_blockwise=True,
+                group_size=block_shape[0],
+                is_b_e2m1fp4x2=True,
+                use_hier_scale=True,
+            )
+            assert kernel_m > 0, "FusedMoeGEMM.get_kernel_m kernel_m  must greater than zero."
+            stage1_config["BLOCK_SIZE_M"] = kernel_m
+            stage2_config["BLOCK_SIZE_M"] = kernel_m
+            del hidden_states_fp8
+        elif is_fp4_experts and not use_fp4_w4a8:
+            assert hidden_states.dtype == torch.bfloat16, "expected fp4_w4a16" 
+            kernel_m = gemm.get_kernel_m(hidden_states, w1.view(dtype=torch.quint4x2), intermediate_cache1, w1.shape[0], hidden_states.shape[0], w1.shape[1], hidden_states.shape[1],
+                                        topk_ids.shape[1], is_blockwise=True, group_size=32, is_scale_ue8m0=True, is_b_e2m1fp4x2=True)
+            assert kernel_m > 0, ("FusedMoeGEMM.get_kernel_m kernel_m  must greater than zero.")
+            stage1_config["BLOCK_SIZE_M"] = kernel_m
+            stage2_config["BLOCK_SIZE_M"] = kernel_m
+        elif (hidden_states.dtype == torch.bfloat16
+            and not any(
+                (
+                    use_fp8_w8a8,
+                    use_int8_w8a8,
+                    use_int8_w8a16,
+                    use_int4_w4a16,
+                    is_fp4_experts,
+                )
+            )
+            and b1 is None
+            and b2 is None
+            and not fuse_swiglu_interleaved
+        ):
+            kernel_m = gemm.get_kernel_m(
+                hidden_states,
+                w1,
+                intermediate_cache1,
+                w1.shape[0],
+                hidden_states.shape[0],
+                w1.shape[1],
+                hidden_states.shape[1],
+                topk_ids.shape[1],
+            )
+            assert (
+                kernel_m > 0
+            ), "cutlass_fused_moe_bf16 BLOCK_SIZE_M must greater than zero."
+            stage1_config["BLOCK_SIZE_M"] = kernel_m
+            stage2_config["BLOCK_SIZE_M"] = kernel_m
+
+    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+        topk_ids, stage1_config["BLOCK_SIZE_M"], E
+    )
+
     invoke_fused_moe_kernel(
         a1_q if a1_q is not None else hidden_states,
         w1,
@@ -712,11 +836,12 @@ def _fused_moe_kernel_sequence(
         num_tokens_post_padded,
         apply_router_weight_on_input,
         topk,
-        config,
+        stage1_config,
         compute_type=compute_type,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
@@ -724,6 +849,10 @@ def _fused_moe_kernel_sequence(
         b_use_tma=up_moe_use_tma,
         filter_expert=filter_expert,
         fuse_swiglu=fuse_swiglu_interleaved,
+        is_fp4_experts=is_fp4_experts,
+        use_fp4_w4a8=use_fp4_w4a8,
+        scale_b=w13_scale_b,
+        scale_t=w13_scale_t,
     )
 
     if hooks and hooks.after_gate_up:
@@ -738,44 +867,12 @@ def _fused_moe_kernel_sequence(
             topk_ids,
         )
 
-    use_native_fused_fp8_tail = (
-        not is_batch_invariant_mode_enabled()
-        and not fuse_swiglu_interleaved
-        and activation == "silu"
-        and is_gated
-        and gemm1_alpha is None
-        and _is_cuda
-        and hidden_states.dtype in (torch.bfloat16, torch.float16)
-        and use_fp8_w8a8
-        and block_shape is not None
-        and len(block_shape) == 2
-        and block_shape[1] == 128
-        and a2_scale is None
-        and swiglu_limit is None
-        and hooks is None
-        and 128 < N // 2 < 256
-        and (N // 2) % 16 == 0
-    )
     if not fuse_swiglu_interleaved:
-        intermediate_cache2 = (
-            None
-            if use_native_fused_fp8_tail
-            else torch.empty(
-                (total_tokens, N // 2),
-                device=hidden_states.device,
-                dtype=hidden_states.dtype,
-            )
+        intermediate_cache2 = torch.empty(
+            (total_tokens, N // 2),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
         )
-
-    row_filter = _activation_row_filter(
-        down_moe_use_tma=down_moe_use_tma,
-        filter_expert=filter_expert,
-        topk_ids=topk_ids,
-        expert_ids=expert_ids,
-        sorted_token_ids=sorted_token_ids,
-        num_tokens_post_padded=num_tokens_post_padded,
-        block_size_m=config["BLOCK_SIZE_M"],
-    )
 
     # Activation function with multiplication
     if fuse_swiglu_interleaved:
@@ -807,18 +904,6 @@ def _fused_moe_kernel_sequence(
                     gemm1_alpha,
                     gemm1_limit,
                 )
-        elif use_native_fused_fp8_tail:
-            intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
-                intermediate_cache1.view(-1, N),
-                block_shape[1],
-                expert_ids=(
-                    (expert_ids if down_moe_use_tma else topk_ids.view(-1))
-                    if filter_expert
-                    else None
-                ),
-                expert_step=config["BLOCK_SIZE_M"] if down_moe_use_tma else 1,
-                routed_limit=gemm1_limit,
-            )
         elif gemm1_limit is not None:
             intermediate_cache2 = _swiglu_silu_clamp_mul(
                 intermediate_cache1.view(-1, N), gemm1_limit
@@ -846,18 +931,33 @@ def _fused_moe_kernel_sequence(
                 swiglu_limit_for_silu_and_mul_clamp = swiglu_limit
 
             if not filter_expert:
-                if swiglu_limit_for_silu_and_mul_clamp is not None:
-                    from sglang.kernels.ops.activation.silu_and_mul_clamp import (
-                        silu_and_mul_clamp,
-                    )
+                if use_fp8_w8a8 and envs.MX_ENABLE_FUSE_ACT_FP8_QUANT.get():
+                    gate_up = intermediate_cache1.view(-1, N)
+                    M, N = gate_up.shape
+                    quant_group_size = 128
+                    groups = (N // 2) // quant_group_size
 
-                    silu_and_mul_clamp(
-                        intermediate_cache1.view(-1, N),
-                        intermediate_cache2,
+                    x_quant = torch.empty((M, N // 2), device=gate_up.device, dtype=torch.float8_e4m3fn)
+                    x_scale = torch.empty((M, groups), device=gate_up.device, dtype=torch.float32)
+
+                    torch.ops.sgl_kernel.fused_silu_mul_per_group_quant(
+                        x_quant,
+                        x_scale,
+                        gate_up,
                         swiglu_limit_for_silu_and_mul_clamp,
                     )
+                    intermediate_cache2 = (x_quant, x_scale)
                 else:
-                    silu_and_mul(intermediate_cache1.view(-1, N), intermediate_cache2)
+                    if swiglu_limit_for_silu_and_mul_clamp is not None:
+                        from sglang.kernels.ops.moe.dsv4 import silu_and_mul_clamp
+
+                        silu_and_mul_clamp(
+                            intermediate_cache1.view(-1, N),
+                            intermediate_cache2,
+                            swiglu_limit_for_silu_and_mul_clamp,
+                        )
+                    else:
+                        silu_and_mul(intermediate_cache1.view(-1, N), intermediate_cache2)
             else:
                 act_and_mul_triton(
                     intermediate_cache1.view(-1, N),
@@ -870,9 +970,17 @@ def _fused_moe_kernel_sequence(
                     swiglu_limit=swiglu_limit_for_triton,
                 )
         elif _is_cuda or _is_hip or _is_xpu:
-            silu_and_mul(
-                intermediate_cache1.view(-1, N), intermediate_cache2, **row_filter
-            )
+            if filter_expert and _is_cuda:
+                # HIP/XPU fall through to the unfiltered path: the down kernel
+                # zeros filtered rows without reading their input.
+                silu_and_mul(
+                    intermediate_cache1.view(-1, N),
+                    intermediate_cache2,
+                    expert_ids=(expert_ids if down_moe_use_tma else topk_ids.view(-1)),
+                    expert_step=(config["BLOCK_SIZE_M"] if down_moe_use_tma else 1),
+                )
+            else:
+                silu_and_mul(intermediate_cache1.view(-1, N), intermediate_cache2)
         elif _is_musa:
             intermediate_cache2 = _silu_and_mul_musa(intermediate_cache1.view(-1, N))
         else:
@@ -903,9 +1011,15 @@ def _fused_moe_kernel_sequence(
             activation_fn = (
                 gelu_tanh_and_mul if activation == "gelu_tanh" else gelu_and_mul
             )
-            activation_fn(
-                intermediate_cache1.view(-1, N), intermediate_cache2, **row_filter
-            )
+            if filter_expert and _is_cuda:
+                activation_fn(
+                    intermediate_cache1.view(-1, N),
+                    intermediate_cache2,
+                    expert_ids=(expert_ids if down_moe_use_tma else topk_ids.view(-1)),
+                    expert_step=(config["BLOCK_SIZE_M"] if down_moe_use_tma else 1),
+                )
+            else:
+                activation_fn(intermediate_cache1.view(-1, N), intermediate_cache2)
         else:
             if _has_vllm_ops:
                 getattr(vllm_ops, f"{activation}_and_mul")(
@@ -943,34 +1057,14 @@ def _fused_moe_kernel_sequence(
     # LoRA hooks force the second kernel to write to intermediate_cache3 so
     # hooks.after_down can inspect/modify it before reduction. Non-unit routed
     # scaling also needs the intermediate because the reduction applies it.
-    _use_intermediate = defer_sum or (
-        not no_combine
-        and (topk != 1 or hooks or routed_scaling_factor not in (None, 1.0))
+    _use_intermediate = not no_combine and (
+        topk != 1 or hooks or routed_scaling_factor not in (None, 1.0)
     )
 
     out_slice = None
     if use_fused_moe_sum_all_reduce:
         out_slice = out_hidden_states
         out_slice.zero_()
-
-    down_block_shape = w2_block_shape or block_shape
-    if (
-        _is_cuda
-        and down_moe_use_tma
-        and use_fp8_w8a8
-        and down_block_shape is not None
-        and a2_scale is None
-        and intermediate_cache2.shape[-1] != down_block_shape[1]
-    ):
-        # Same quant the down call would run, restricted to the rows the down
-        # GEMM reads; a single whole-row group keeps that call's per-token kernel.
-        intermediate_cache2, a2_scale = per_token_group_quant(
-            intermediate_cache2,
-            group_size=down_block_shape[1],
-            sorted_token_ids=sorted_token_ids,
-            num_tokens_post_padded=num_tokens_post_padded,
-            num_valid_tokens=topk_ids.numel(),
-        )
 
     invoke_fused_moe_kernel(
         intermediate_cache2,
@@ -993,22 +1087,26 @@ def _fused_moe_kernel_sequence(
         sorted_token_ids,
         expert_ids,
         num_tokens_post_padded,
-        not apply_router_weight_on_input
-        and (not no_combine or no_combine_keep_router_weight),
+        not apply_router_weight_on_input and not no_combine,
         1,
-        down_config or config,
+        stage2_config,
         compute_type=compute_type,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
-        block_shape=down_block_shape,
+        block_shape=block_shape,
         a_use_tma=down_moe_use_tma,
         b_use_tma=down_moe_use_tma,
         filter_expert=filter_expert,
         fuse_sum_all_reduce=use_fused_moe_sum_all_reduce,
         router_topk=topk,
+        is_fp4_experts=is_fp4_experts,
+        use_fp4_w4a8=use_fp4_w4a8,
+        scale_b=w2_scale_b,
+        scale_t=w2_scale_t,
     )
 
     if hooks and hooks.after_down:
@@ -1018,46 +1116,17 @@ def _fused_moe_kernel_sequence(
 
     del intermediate_cache2
 
-    if defer_sum:
-        # Keep routing multiplication inside GEMM2, including its BF16 output
-        # rounding. The consumer owns the FP32 sum and routed scaling.
-        return intermediate_cache3
-
-    return moe_combine_topk(
-        intermediate_cache3=intermediate_cache3,
-        out_hidden_states=out_hidden_states,
-        routed_scaling_factor=routed_scaling_factor,
-        no_combine=no_combine,
-        use_fused_moe_sum_all_reduce=use_fused_moe_sum_all_reduce,
-        out_slice=out_slice,
-        _use_intermediate=_use_intermediate,
-    )
-
-
-def moe_combine_topk(
-    intermediate_cache3: torch.Tensor,
-    out_hidden_states: torch.Tensor,
-    routed_scaling_factor: Optional[float],
-    no_combine: bool = False,
-    use_fused_moe_sum_all_reduce: bool = False,
-    out_slice: Optional[torch.Tensor] = None,
-    _use_intermediate: bool = True,
-) -> torch.Tensor:
-    """Sum the routed-weighted ``[num_tokens, topk, hidden]`` expert outputs into
-    ``out_hidden_states`` (the tail of ``_fused_moe_kernel_sequence``)."""
-    num_tokens, topk = intermediate_cache3.shape[:2]
-
     if routed_scaling_factor is None:
         routed_scaling_factor = 1.0
 
     if no_combine:
         pass
-    elif use_fused_moe_sum_all_reduce:
-        if routed_scaling_factor != 1.0 and not _use_aiter:
-            assert out_slice is not None
-            out_slice.mul_(routed_scaling_factor)
     elif _is_cuda or _is_musa:
-        if topk == 1 and routed_scaling_factor == 1.0 and not _use_intermediate:
+        if use_fused_moe_sum_all_reduce:
+            if routed_scaling_factor != 1.0:
+                assert out_slice is not None
+                out_slice.mul_(routed_scaling_factor)
+        elif topk == 1 and routed_scaling_factor == 1.0 and not _use_intermediate:
             pass  # we wrote directly into out_hidden_states
         elif topk == 2 and routed_scaling_factor == 1.0:
             torch.add(
@@ -1151,6 +1220,7 @@ def fused_experts_impl(
     use_fp8_w8a8: bool = False,
     use_int8_w8a8: bool = False,
     use_int8_w8a16: bool = False,
+    use_int4_w4a8: bool = False,
     use_int4_w4a16: bool = False,
     per_channel_quant: bool = False,
     w1_scale: Optional[torch.Tensor] = None,
@@ -1169,16 +1239,16 @@ def fused_experts_impl(
     gate_up_interleaved: bool = True,
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
-    defer_sum: bool = False,
-    no_combine_keep_router_weight: bool = False,
-    w2_block_shape: Optional[List[int]] = None,
+    is_fp4_experts: bool = False,
 ):
     padded_size = padding_size
     if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
         padded_size = 0
 
     # Check constraints.
-    if use_int4_w4a16:
+    if use_int4_w4a8:
+        assert hidden_states.size(1) // 8 == w1.size(2), "hidden size mismatch"
+    elif use_int4_w4a16 or is_fp4_experts:
         assert hidden_states.shape[1] // 2 == w1.shape[2], "Hidden size mismatch"
     else:
         assert hidden_states.shape[1] == w1.shape[2] - padded_size, (
@@ -1195,9 +1265,6 @@ def fused_experts_impl(
         down_config,
         down_moe_use_tma,
         up_moe_use_tma,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
     ) = _prepare_fused_moe_run(
         hidden_states,
         w1,
@@ -1206,10 +1273,10 @@ def fused_experts_impl(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         block_shape=block_shape,
-        w2_block_shape=w2_block_shape,
     )
 
     return _fused_moe_kernel_sequence(
@@ -1218,9 +1285,6 @@ def fused_experts_impl(
         w2,
         topk_weights,
         topk_ids,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
         config,
         down_config,
         down_moe_use_tma,
@@ -1230,6 +1294,7 @@ def fused_experts_impl(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         w1_scale=w1_scale,
@@ -1253,9 +1318,7 @@ def fused_experts_impl(
         gate_up_interleaved=gate_up_interleaved,
         a1_q=a1_q,
         fuse_swiglu_interleaved=fuse_swiglu_interleaved,
-        defer_sum=defer_sum,
-        no_combine_keep_router_weight=no_combine_keep_router_weight,
-        w2_block_shape=w2_block_shape,
+        is_fp4_experts=is_fp4_experts,
     )
 
 
@@ -1270,6 +1333,7 @@ def fused_moe(
     use_fp8_w8a8: bool = False,
     use_int8_w8a8: bool = False,
     use_int8_w8a16: bool = False,
+    use_int4_w4a8: bool = False,
     use_int4_w4a16: bool = False,
     per_channel_quant: bool = False,
     w1_scale: Optional[torch.Tensor] = None,
@@ -1321,9 +1385,6 @@ def fused_moe(
     """
     if _is_xpu and not get_moe_runner_backend().is_triton():
         topk_weight, topk_ids, _ = topk_output
-        topk_weight, topk_ids = route_dropped_experts_to_local(
-            topk_weights=topk_weight, topk_ids=topk_ids
-        )
         from sgl_kernel import fused_experts as sgl_fused_experts
 
         return sgl_fused_experts(
@@ -1363,6 +1424,7 @@ def fused_moe(
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
+        use_int4_w4a8=use_int4_w4a8,
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
         w1_scale=w1_scale,

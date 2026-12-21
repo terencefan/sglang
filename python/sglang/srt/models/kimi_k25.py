@@ -27,12 +27,15 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
-from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
+    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
-    pad_mm_tokens,
 )
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.schedule_batch import (
+    Modality,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV3ForCausalLM
@@ -43,12 +46,13 @@ from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
     run_dp_sharded_mrope_vision_model,
 )
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
+    get_parallel,
 )
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import add_prefix, is_cuda, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -620,6 +624,7 @@ class K2VLMultiModalProjector(nn.Module):
         return hidden_states
 
 
+@torch.inference_mode()
 def mm_projection_auto(
     mm_projector: torch.nn.Module,
     vt_output: Sequence[torch.Tensor],
@@ -627,11 +632,6 @@ def mm_projection_auto(
     """Project MoonViT's per-image outputs into one flattened (tokens, dim) feature."""
     projected = mm_projector(concat_or_single(vt_output, dim=0))
     return projected.reshape(-1, projected.shape[-1])
-
-
-def _fused_moe_text_config(hf_config):
-    """Return the nested fusable MoE config, or None for other branches."""
-    return None if hf_config.encoder_only else hf_config.text_config
 
 
 class KimiK25ForConditionalGeneration(nn.Module):
@@ -648,19 +648,11 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
-        text_config = _fused_moe_text_config(hf_config)
-        if text_config is None:
+        if hf_config.encoder_only:
             return None
         return DeepseekV3ForCausalLM.shared_experts_fusion_disable_reason(
-            text_config, quant_config
+            hf_config.text_config, quant_config
         )
-
-    @staticmethod
-    def num_fusable_shared_experts(hf_config) -> int:
-        text_config = _fused_moe_text_config(hf_config)
-        if text_config is None:
-            return 0
-        return DeepseekV3ForCausalLM.num_fusable_shared_experts(text_config)
 
     def __init__(
         self,
@@ -733,9 +725,14 @@ class KimiK25ForConditionalGeneration(nn.Module):
 
             CUDA IPC features are intentionally reconstructed after the image
             assignment.  Each image therefore crosses the tokenizer/scheduler
-            boundary once instead of once per TP rank. Unused ranks keep their
-            lease until request cleanup so cache eviction can re-run the encoder.
+            boundary once instead of once per TP rank.  The selected consumer
+            acknowledges the entire TP group so the bounded IPC pool remains
+            recyclable.
             """
+            # Match the configured TP consumer count captured when the
+            # tokenizer creates MmItemMemoryPool. A live attention subgroup
+            # size could leave acknowledgements missing and strand the lease.
+            ipc_consumer_count = max(get_parallel().tp_size, 1)
             device_index = device.index
             if device.type == "cuda" and device_index is None:
                 device_index = torch.cuda.current_device()
@@ -744,7 +741,9 @@ class KimiK25ForConditionalGeneration(nn.Module):
             for image_index in image_indices:
                 item = items[image_index]
                 if device.type == "cuda":
-                    item.reconstruct(device_index)
+                    item.reconstruct(
+                        device_index, ipc_consumer_count=ipc_consumer_count
+                    )
                 feature = item.feature
                 if not isinstance(feature, torch.Tensor):
                     raise TypeError(
@@ -779,7 +778,8 @@ class KimiK25ForConditionalGeneration(nn.Module):
         return mm_projection_auto(self.mm_projector, image_embeds)
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
-        return pad_mm_tokens(input_ids, mm_inputs)
+        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
+        return pattern.pad_input_tokens(input_ids, mm_inputs)
 
     @property
     def start_layer(self) -> int:
@@ -837,16 +837,17 @@ class KimiK25ForConditionalGeneration(nn.Module):
         get_embedding: bool = False,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
-        hidden_states = general_mm_embed_routine(
-            input_ids=input_ids,
-            forward_batch=forward_batch,
-            language_model=self.language_model,
-            data_embedding_funcs={
-                Modality.IMAGE: self.get_image_feature,
-            },
-            positions=positions,
-            pp_proxy_tensors=pp_proxy_tensors,
-        )
+        with get_attn_tp_context().maybe_input_scattered(forward_batch):
+            hidden_states = general_mm_embed_routine(
+                input_ids=input_ids,
+                forward_batch=forward_batch,
+                language_model=self.language_model,
+                data_embedding_funcs={
+                    Modality.IMAGE: self.get_image_feature,
+                },
+                positions=positions,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
 
         return hidden_states
 

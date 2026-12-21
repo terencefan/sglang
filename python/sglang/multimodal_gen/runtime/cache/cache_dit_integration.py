@@ -13,7 +13,6 @@ import torch
 import torch.distributed as dist
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
-    get_classifier_free_guidance_world_size,
     get_ring_parallel_world_size,
     get_tp_world_size,
     get_ulysses_parallel_world_size,
@@ -106,14 +105,15 @@ def _patch_cache_dit_similarity():
         tp_sp_group = getattr(self, "_sglang_tp_sp_group", None)
         target_group = tp_sp_group or sp_group or tp_group
 
-        # CFG/DP peers are independent; never fall back to the global group
+        # Averaging over a one-rank group returns the input, so skip the
+        # collective rather than pay for a round trip that cannot change it.
         if target_group is None or dist.get_world_size(target_group) == 1:
             return _original_similarity(
                 self,
                 t1,
                 t2,
                 threshold=threshold,
-                parallelized=False,
+                parallelized=parallelized,
                 prefix=prefix,
             )
 
@@ -171,7 +171,7 @@ def _build_parallelism_config(
     )
 
 
-def _mark_transformer_parallelized(transformer, config):
+def _mark_transformer_parallelized(transformer, config, sp_group, tp_group):
     if config is None:
         return
 
@@ -427,12 +427,6 @@ _CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, CustomBlockAdapterSpec] = {
         blocks_attr="blocks",
         forward_pattern=ForwardPattern.Pattern_3,
     ),
-    # The joint single-stream trunk; the per-modality mode blocks before it run
-    # depth-major over a ModuleDict, which a BlockAdapter cannot express.
-    "Flux3ImageDiT": CustomBlockAdapterSpec(
-        blocks_attr="single_blocks",
-        forward_pattern=ForwardPattern.Pattern_3,
-    ),
 }
 
 
@@ -442,29 +436,7 @@ def _build_custom_block_adapter(
 ) -> Optional[BlockAdapter]:
     """Build a manual BlockAdapter for a model absent from cache-dit's registry,
     or None if the class is unknown."""
-    # FSDP adds a runtime subclass; retain the native model's adapter contract.
-    model_name = next(
-        (
-            cls.__name__
-            for cls in type(transformer).__mro__
-            if cls.__name__ == "Kandinsky6Transformer3DModel"
-            or cls.__name__ in _CUSTOM_BLOCK_ADAPTER_SPECS
-        ),
-        None,
-    )
-    if model_name == "Kandinsky6Transformer3DModel":
-        # the second stream is evolving audio, not static text conditioning
-        return BlockAdapter(
-            transformer=transformer,
-            blocks=transformer.visual_transformer_blocks,
-            forward_pattern=(
-                ForwardPattern.Pattern_0
-                if transformer.config.is_multimodal
-                else ForwardPattern.Pattern_2
-            ),
-            has_separate_cfg=has_separate_cfg,
-        )
-    spec = _CUSTOM_BLOCK_ADAPTER_SPECS.get(model_name)
+    spec = _CUSTOM_BLOCK_ADAPTER_SPECS.get(transformer.__class__.__name__)
     if spec is None:
         return None
     blocks = getattr(transformer, spec.blocks_attr, None)
@@ -536,7 +508,6 @@ def enable_cache_on_transformer(
     sp_group: Optional[torch.distributed.ProcessGroup] = None,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
     has_separate_cfg: bool = False,
-    joint_cfg_decision: bool = False,
 ) -> torch.nn.Module:
     """Enable cache-dit on a transformer module, by wrapping the module with cache-dit
 
@@ -550,9 +521,6 @@ def enable_cache_on_transformer(
         has_separate_cfg: Whether the run issues separate conditional/unconditional
             passes per step (CFG). Used by custom adapters (ERNIE, Krea-2); a
             mismatch only disables caching, never corrupts output.
-        joint_cfg_decision: The model batches its CFG pair into one forward, so
-            one cache decision covers both; CFG-parallel ranks then decide
-            together instead of independently.
 
     """
     if not config.enabled:
@@ -640,12 +608,10 @@ def enable_cache_on_transformer(
         )
 
     parallelism_config = _build_parallelism_config(sp_group, tp_group)
-    if parallelism_config is not None or (
-        dist.is_initialized() and dist.get_world_size() > 1
-    ):
+    if parallelism_config is not None:
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config)
+    _mark_transformer_parallelized(transformer, parallelism_config, sp_group, tp_group)
 
     # Custom path: pass a pre-built BlockAdapter, bypassing the registry.
     # Standard path: let enable_cache discover the registered adapter.
@@ -680,12 +646,6 @@ def enable_cache_on_transformer(
 
             context_manager._sglang_tp_sp_group = tp_sp_group
 
-    if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
-        context_manager = getattr(transformer, "_context_manager", None)
-        if context_manager is not None:
-            # The DiT group spans the CFG ranks (and any TP ranks within them).
-            context_manager._sglang_tp_sp_group = get_dit_group()
-
     return transformer
 
 
@@ -697,7 +657,6 @@ def enable_cache_on_dual_transformer(
     model_name: str = "wan2.2",
     sp_group: Optional[torch.distributed.ProcessGroup] = None,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
-    has_separate_cfg: bool = True,
 ) -> tuple[torch.nn.Module, torch.nn.Module]:
     """Enable cache-dit on dual transformers using BlockAdapter.
 
@@ -853,8 +812,10 @@ def enable_cache_on_dual_transformer(
     if parallelism_config is not None:
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config)
-    _mark_transformer_parallelized(transformer_2, parallelism_config)
+    _mark_transformer_parallelized(transformer, parallelism_config, sp_group, tp_group)
+    _mark_transformer_parallelized(
+        transformer_2, parallelism_config, sp_group, tp_group
+    )
 
     transformer_blocks_attr, transformer_2_blocks_attr = adapter_spec.blocks_attr
     transformer_blocks = getattr(transformer, transformer_blocks_attr, None)
@@ -877,7 +838,7 @@ def enable_cache_on_dual_transformer(
             params_modifiers=[primary_modifier, secondary_modifier],
             check_forward_pattern=adapter_spec.check_forward_pattern,
             check_num_outputs=adapter_spec.check_num_outputs,
-            has_separate_cfg=adapter_spec.has_separate_cfg and has_separate_cfg,
+            has_separate_cfg=adapter_spec.has_separate_cfg,
         ),
         parallelism_config=None,
     )
@@ -904,23 +865,19 @@ def refresh_context_on_transformer(
     num_inference_steps: int,
     scm_preset: str | None = None,
     verbose: bool = False,
-    steps_computation_mask: Optional[List[int]] = None,
-    steps_computation_policy: str | None = None,
 ) -> None:
     """Refresh cache-dit context for transformer."""
-    if steps_computation_mask is None and scm_preset is not None:
+    steps_computation_mask = None
+    if scm_preset is not None:
         steps_computation_mask = cache_dit.steps_mask(
             mask_policy=scm_preset, total_steps=num_inference_steps
         )
-    policy = (
-        steps_computation_policy if steps_computation_policy is not None else scm_preset
-    )
     cache_dit.refresh_context(
         transformer,
         cache_config=DBCacheConfig().reset(
             num_inference_steps=num_inference_steps,
             steps_computation_mask=steps_computation_mask,
-            steps_computation_policy=policy,
+            steps_computation_policy=scm_preset,
         ),
         verbose=verbose,
     )

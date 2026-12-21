@@ -4,6 +4,7 @@ selects among them. Block counts, block keys, the block top-k (JIT / torch), and
 the torch top-k among chosen blocks."""
 
 from typing import Optional, Union
+import os
 
 import torch
 import torch.nn.functional as F
@@ -17,9 +18,143 @@ from sglang.kernels.jit.utils import (
     make_cpp_args,
 )
 
+from sglang.srt.environ import envs
+
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .topk import plan_topk_v2, topk_transform_paged_v2
 from .utils import make_name
+
+
+@triton.jit
+def _candidate_maxima_kernel(
+    SCORES,
+    LENS,
+    OUT,
+    WIDTH: tl.constexpr,
+    NBLOCKS: tl.constexpr,
+    SCORE_ROW: tl.constexpr,
+    LENS_STRIDE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    blocks = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    offsets = tl.arange(0, BLOCK_SIZE)
+    columns = blocks[:, None] * BLOCK_SIZE + offsets[None, :]
+    length = tl.load(LENS + row * LENS_STRIDE)
+    values = tl.load(
+        SCORES + row.to(tl.int64) * SCORE_ROW + columns,
+        mask=(columns < WIDTH) & (columns < length),
+        other=-float("inf"),
+    )
+    maxima = tl.max(values, axis=1)
+    maxima = tl.where(blocks == (length - 1) // BLOCK_SIZE, float("inf"), maxima)
+    # Empty rows have no newest block (Triton // truncates negative integers).
+    maxima = tl.where(length > 0, maxima, -float("inf"))
+    tl.store(OUT + row.to(tl.int64) * NBLOCKS + blocks, maxima, blocks < NBLOCKS)
+
+
+@triton.jit
+def _publish_candidate_keep_kernel(
+    INDICES,
+    VALUES,
+    IDS,
+    KEEP,
+    K: tl.constexpr,
+    NBLOCKS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    idx = tl.load(INDICES + row * K + col, col < K, other=0)
+    value = tl.load(VALUES + row * K + col, col < K, other=-float("inf"))
+    valid = (col < K) & (value > -float("inf"))
+    tl.store(IDS + row * K + col, tl.where(valid, idx, -1).to(tl.int32), col < K)
+    tl.store(KEEP + row * NBLOCKS + idx, True, valid)
+
+
+def select_candidate_block_mask(
+    scores: torch.Tensor, lens: torch.Tensor, topk_blocks: int, block_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select blocks and publish one bool per block, without a position mask."""
+    assert scores.ndim == 2 and scores.stride(1) == 1
+    assert block_size > 0 and (block_size & (block_size - 1)) == 0
+    rows, width = scores.shape
+    nblocks = triton.cdiv(width, block_size)
+    maxima = scores.new_empty((rows, nblocks))
+    if rows and nblocks:
+        _candidate_maxima_kernel[(rows, triton.cdiv(nblocks, 128))](
+            scores,
+            lens,
+            maxima,
+            width,
+            nblocks,
+            scores.stride(0),
+            lens.stride(0),
+            block_size,
+            128,
+            num_warps=4,
+        )
+    top = maxima.topk(min(topk_blocks, nblocks), dim=-1)
+    ids = torch.empty_like(top.indices, dtype=torch.int32)
+    keep = torch.zeros((rows, nblocks), dtype=torch.bool, device=scores.device)
+    k = ids.shape[1]
+    if rows and k:
+        _publish_candidate_keep_kernel[(rows,)](
+            top.indices,
+            top.values,
+            ids,
+            keep,
+            k,
+            nblocks,
+            triton.next_power_of_2(k),
+            num_warps=4,
+        )
+    return ids, keep
+
+
+@triton.jit
+def _mask_candidate_scores_kernel(
+    SCORES,
+    KEEP,
+    LENS,
+    WIDTH: tl.constexpr,
+    SCORE_ROW: tl.constexpr,
+    KEEP_ROW: tl.constexpr,
+    LENS_STRIDE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    length = tl.load(LENS + row * LENS_STRIDE)
+    active = (col < WIDTH) & (col < length)
+    keep = tl.load(KEEP + row * KEEP_ROW + col // BLOCK_SIZE, active, other=True)
+    # Retained logits are never read or rewritten. The native top-k ignores
+    # positions beyond length, so those also need no writes.
+    tl.store(SCORES + row * SCORE_ROW + col, -float("inf"), active & ~keep)
+
+
+def mask_candidate_scores_(
+    scores: torch.Tensor, keep: torch.Tensor, lens: torch.Tensor, block_size: int
+) -> None:
+    """Mask excluded blocks in place, with no score reads or full-sized copy."""
+    rows, width = scores.shape
+    assert scores.stride(1) == keep.stride(1) == 1
+    assert keep.shape[0] == rows and keep.shape[1] >= triton.cdiv(width, block_size)
+    if rows and width:
+        _mask_candidate_scores_kernel[(rows, triton.cdiv(width, 1024))](
+            scores,
+            keep,
+            lens,
+            width,
+            scores.stride(0),
+            keep.stride(0),
+            lens.stride(0),
+            block_size,
+            1024,
+            num_warps=4,
+        )
 
 
 @triton.jit
@@ -80,8 +215,8 @@ def candidate_row_lens(
 
 
 @cache_once
-def _jit_block_amax_module(in_dtype: torch.dtype, out_dtype: torch.dtype):
-    args = make_cpp_args(is_arch_support_pdl(), in_dtype, out_dtype)
+def _jit_block_amax_module():
+    args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
         make_name("block_amax"),
         *args,
@@ -105,17 +240,15 @@ def amax8_varlen(
     selected anyway); ``topk=0`` never skips. ``out`` is allocated as
     ``[rows, ceil(max_seqlen / 8)]`` when not given, ``max_seqlen`` defaulting to
     the width of ``scores``; every ``seq_lens[b]`` must fit in ``8 * out.shape[1]``.
-    ``scores`` and ``out`` are each fp32 or bf16 (``out`` defaults to fp32), the
-    rows of ``scores`` aligned to a block of 8 (stride a multiple of 8). Returns
-    ``out``.
+    fp32 only for now; ``scores`` rows must be 32-byte aligned (stride a multiple
+    of 8). Returns ``out``.
     """
     if out is None:
         num_tokens, max_len = scores.shape
         if max_seqlen == 0:
             max_seqlen = max_len
-        out = scores.new_empty(num_tokens, (max_seqlen + 7) // 8, dtype=torch.float32)
-    module = _jit_block_amax_module(scores.dtype, out.dtype)
-    module.amax8_varlen(scores, seq_lens, out, topk)
+        out = scores.new_empty(num_tokens, (max_seqlen + 7) // 8)
+    _jit_block_amax_module().amax8_varlen(scores, seq_lens, out, topk)
     return out
 
 
@@ -138,28 +271,125 @@ def amax_topk_blocks(
     plan = plan_topk_v2(nblocks)
     # block maxima, the newest block +inf; the top-k reads each row up to nblocks
     # only, so nothing past a row's keys is initialised (v2 needs stride % 4 == 0)
-    keys = logits.new_empty(
-        rows, -(-max_seq_len // (4 * block)) * 4, dtype=torch.float32
-    )
+    keys = logits.new_empty(rows, -(-max_seq_len // (4 * block)) * 4)
     amax8_varlen(logits, seq_lens, out=keys)
     blocks = torch.empty(rows, topk_blocks, dtype=torch.int32, device=logits.device)
     topk_transform_paged_v2(keys, nblocks, None, blocks, 1, plan)
     return blocks
 
 
-def candidate_block_mask(
-    blocks: torch.Tensor, width: int, block_size: int
-) -> torch.Tensor:
-    """Materialize a source's block IDs once for Hopper paged-score consumers."""
-    num_blocks = (width + block_size - 1) // block_size
-    keep = torch.zeros(
-        (*blocks.shape[:-1], num_blocks + 1), dtype=torch.bool, device=blocks.device
-    )
-    keep.scatter_(-1, blocks.to(torch.int64).masked_fill(blocks < 0, num_blocks), True)
-    return keep[..., :num_blocks].repeat_interleave(block_size, dim=-1)[..., :width]
+@triton.jit
+def _block_ids_maxima(
+    X, LENS, OUT,
+    WIDTH, NB,
+    XR, XC, OR,
+    SCALAR_LENS: tl.constexpr, LENGTH,
+    BS: tl.constexpr, REDUCE: tl.constexpr, TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    b = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    off = tl.arange(0, REDUCE)
+    col = b[:, None] * BS + off[None, :]
+    if SCALAR_LENS:
+        length = LENGTH
+    else:
+        length = tl.load(LENS + row)
+    v = tl.load(X + row * XR + col * XC,
+                (b[:, None] < NB) & (off[None, :] < BS)
+                & (col < WIDTH) & (col < length), -float("inf"))
+    v = tl.where(v == v, v, -float("inf"))
+    maximum = tl.max(v, 1)
+    maximum = tl.where((length > 0) & (b == (length - 1) // BS),
+                       float("inf"), maximum)
+    tl.store(OUT + row * OR + b, maximum, b < NB)
+
+
+@triton.jit
+def _block_ids_store(I, V, OUT, IR, VR,
+                     K, NB, TILE: tl.constexpr):
+    row = tl.program_id(0)
+    j = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    idx = tl.load(I + row * IR + j, j < K, -1)
+    value = tl.load(V + row * VR + j, j < K, -float("inf"))
+    valid = (idx >= 0) & (idx < NB) & (value > -float("inf"))
+    tl.store(OUT + row * K + j, tl.where(valid, idx, -1), j < K)
 
 
 def select_candidate_block_ids(
+    logits: torch.Tensor,
+    compress_lens: Union[torch.Tensor, int],
+    topk_blocks: int,
+    block_size: int,
+) -> torch.Tensor:
+    """Fused block maxima/mask, installed DeepSelect (or torch topk fallback), fused int32 output."""
+    fast_c550 = os.environ.get("SGLANG_C550_FAST_CANDIDATE_BLOCKS") == "1"
+    if not (fast_c550 or envs.MX_ENABLE_FUSE_CANDIDATE_BLOCKS.get()):
+        return _select_candidate_block_ids_torch(
+            logits, compress_lens, topk_blocks, block_size,
+        )
+    try:
+        import deep_select
+    except ImportError:
+        deep_select = None
+
+    rows, width = logits.shape
+    nb = triton.cdiv(width, block_size)
+    k = min(topk_blocks, nb)
+    out = torch.empty((rows, k), device=logits.device, dtype=torch.int32)
+    if rows == 0 or k == 0:
+        return out
+    scalar = isinstance(compress_lens, int)
+    lens = logits if scalar else compress_lens.reshape(-1).contiguous()
+    if not scalar:
+        if lens.numel() == 1:
+            lens = lens.expand(rows).contiguous()
+        elif lens.numel() != rows:
+            raise ValueError("compress_lens must contain one length per row")
+    if deep_select is not None:
+        alignment = deep_select.get_stride_requirement()[0]
+        stride = triton.cdiv(nb * logits.element_size(), alignment) * alignment
+        keys = torch.empty((rows, stride // logits.element_size()),
+                           device=logits.device, dtype=logits.dtype)[:, :nb]
+    else:
+        nb_pad = triton.cdiv(nb, 4) * 4
+        keys = torch.empty((rows, nb_pad), device=logits.device, dtype=logits.dtype)[:, :nb]
+    tile = 64 if deep_select is None else 32
+    _block_ids_maxima[(rows, triton.cdiv(nb, tile))](
+        logits, lens, keys, width, nb, *logits.stride(), keys.stride(0),
+        scalar, compress_lens if scalar else 0,
+        block_size, triton.next_power_of_2(block_size), tile,
+    )
+    if deep_select is not None and k <= 4096:
+        values, indices = deep_select.topk(
+            keys, k, indices_type=torch.int32,
+            sorted_index=False, return_value=True,
+        )
+        _block_ids_store[(rows, triton.cdiv(k, 256))](
+            indices, values, out, indices.stride(0), values.stride(0), k, nb, 256,
+        )
+        return out
+    if (
+        fast_c550
+        and k == 2048
+        and nb >= 2048
+        and keys.is_cuda
+        and not scalar
+    ):
+        try:
+            import sgl_kernel
+
+            block_lens = ((lens.to(torch.int32) + (block_size - 1)) // block_size).clamp(0, nb)
+            return sgl_kernel.fast_topk_v2(keys, block_lens, 2048)
+        except Exception:
+            pass
+    values, indices = keys.topk(k, dim=-1, sorted=False)
+    _block_ids_store[(rows, triton.cdiv(k, 256))](
+        indices, values, out, indices.stride(0), values.stride(0), k, nb, 256,
+    )
+    return out
+
+
+def _select_candidate_block_ids_torch(
     logits: torch.Tensor,
     compress_lens: Union[torch.Tensor, int],
     topk_blocks: int,
@@ -183,221 +413,97 @@ def select_candidate_block_ids(
 
 
 @triton.jit
-def _radix_select_candidate_ids(
-    ordered, blocks, OUTPUT, row, K: tl.constexpr, KEY_BITS: tl.constexpr
+def _gather_candidate_scores(
+    SCORES, LENS, BLOCKS, OUT,
+    SR, SC, LS,
+    BR, BC, OR,
+    WIDTH, N, BS: tl.constexpr,
+    TILE: tl.constexpr,
 ):
-    # Narrow the Kth key to one radix bucket per pass.
-    bins = tl.arange(0, 256)
-    prefix = tl.full((), 0, tl.uint32)
-    rank = K
-    for shift in tl.static_range(KEY_BITS - 8, -1, -8):
-        digit = ((ordered >> shift) & 255).to(tl.int32)
-        active = (ordered >> shift >> 8) == (prefix >> shift >> 8)
-        hist = tl.histogram(digit, 256, mask=active)
-        above = tl.cumsum(hist, axis=0, reverse=True) - hist
-        bucket = tl.max(tl.where(above + hist >= rank, bins, -1), axis=0)
-        rank -= tl.sum(tl.where(bins == bucket, above, 0), axis=0)
-        prefix |= bucket.to(tl.uint32) << shift
-    equal = ordered == prefix
-    equal_rank = tl.cumsum(equal.to(tl.int32), axis=0)
-    keep = (ordered > prefix) | (equal & (equal_rank <= rank))
-    # Zero and the all-ones key represent padding and NaN, respectively.
-    picked = keep & (ordered != 0) & (ordered != ((1 << KEY_BITS) - 1))
-    count = tl.cumsum(picked.to(tl.int32), axis=0)
-    total = tl.sum(picked.to(tl.int32), axis=0)
-    tl.store(OUTPUT + row * K + count - 1, blocks, picked)
-    tl.store(OUTPUT + row * K + blocks, -1, (blocks >= total) & (blocks < K))
+    row = tl.program_id(0)
+    j = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    block = tl.load(BLOCKS + row * BR + (j // BS) * BC, j < N * BS, -1)
+    pos = block * BS + j % BS
+    length = tl.load(LENS + row * LS)
+    valid = (j < N * BS) & (block >= 0) & (pos < WIDTH) & (pos < length)
+    value = tl.load(SCORES + row * SR + pos * SC, valid, -float("inf"))
+    # Filter NaNs in registers; no extra launch or global-memory pass.
+    value = tl.where(value == value, value, -float("inf"))
+    tl.store(OUT + row * OR + j, value, j < N * BS)
 
 
 @triton.jit
-def _ordered_candidate_keys(maxima, valid, has_nan, KEY_BITS: tl.constexpr):
-    bits = maxima.to(tl.uint32, bitcast=True)
-    ordered = tl.where(bits & 0x80000000 != 0, ~bits, bits | 0x80000000)
-    ordered = tl.where(has_nan, 0xFFFFFFFF, tl.where(valid, ordered, 0))
-    return ordered >> (32 - KEY_BITS)
-
-
-@triton.jit(do_not_specialize=["width", "row_stride"])
-def _reduce_candidate_keys_kernel(
-    LOGITS,
-    LENGTHS,
-    KEYS,
-    width,
-    row_stride,
-    length,
-    NUM_BLOCKS,
-    LENGTH_STRIDE: tl.constexpr,
-    HAS_LENGTHS: tl.constexpr,
-    KEY_BITS: tl.constexpr,
-    TILE: tl.constexpr,
+def _map_candidate_indices(
+    INDICES, VALUES, BLOCKS, OUT,
+    IR, VR, BR, BC,
+    K, KEFF, BS: tl.constexpr,
+    N, TILE: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    block = tl.program_id(1) * TILE + tl.arange(0, TILE)
-    cols = block[:, None] * 8 + tl.arange(0, 8)[None, :]
-    scores = tl.load(LOGITS + row * row_stride + cols, cols < width, -float("inf")).to(
-        tl.float32
-    )
-    maxima = tl.max(scores, axis=1)
-    has_nan = tl.max((scores != scores).to(tl.int32), axis=1) != 0
-    if HAS_LENGTHS:
-        length = tl.load(LENGTHS + row * LENGTH_STRIDE)
-    is_newest = (length > 0) & (block == (length - 1) // 8)
-    maxima = tl.where(is_newest, float("inf"), maxima)
-    has_nan &= ~is_newest
-    keys = _ordered_candidate_keys(
-        maxima, (maxima > -float("inf")) & ~has_nan, has_nan, KEY_BITS
-    )
-    tl.store(KEYS + row * NUM_BLOCKS + block, keys, block < NUM_BLOCKS)
-
-
-@triton.jit(do_not_specialize=["num_blocks"])
-def _select_reduced_candidate_keys_kernel(
-    KEYS,
-    OUTPUT,
-    num_blocks,
-    K: tl.constexpr,
-    TILE: tl.constexpr,
-    KEY_BITS: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    block = tl.arange(0, TILE)
-    keys = tl.load(KEYS + row * num_blocks + block, block < num_blocks, 0)
-    _radix_select_candidate_ids(keys.to(tl.uint32), block, OUTPUT, row, K, KEY_BITS)
-
-
-@triton.jit(do_not_specialize=["width", "row_stride"])
-def _select_candidate_block_ids_kernel(
-    LOGITS,
-    LENGTHS,
-    OUTPUT,
-    width,
-    row_stride,
-    length,
-    LENGTH_STRIDE: tl.constexpr,
-    HAS_LENGTHS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    K: tl.constexpr,
-    TILE: tl.constexpr,
-    SELECT_ALL: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    blocks = tl.arange(0, TILE)
-    cols = blocks[:, None] * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)[None, :]
-    scores = tl.load(LOGITS + row * row_stride + cols, cols < width, -float("inf")).to(
-        tl.float32
-    )
-    maxima = tl.max(scores, axis=1)
-    has_nan = tl.max((scores != scores).to(tl.int32), axis=1) != 0
-    if HAS_LENGTHS:
-        length = tl.load(LENGTHS + row * LENGTH_STRIDE)
-    newest = (length - 1) // BLOCK_SIZE
-    is_newest = (length > 0) & (blocks == newest)
-    maxima = tl.where(is_newest, float("inf"), maxima)
-    has_nan &= ~is_newest
-    valid = (blocks * BLOCK_SIZE < width) & (maxima > -float("inf")) & ~has_nan
-
-    if SELECT_ALL:
-        # Keep valid IDs at the front without sorting the block scores.
-        count = tl.cumsum(valid.to(tl.int32), axis=0)
-        total = tl.sum(valid.to(tl.int32), axis=0)
-        dest = tl.where(valid, count - 1, total + blocks - count)
-        selected = tl.where(valid, blocks, -1)
-        tl.store(OUTPUT + row * K + dest, selected, blocks < K)
-    else:
-        KEY_BITS: tl.constexpr = 16 if LOGITS.dtype.element_ty == tl.bfloat16 else 32
-        keys = _ordered_candidate_keys(maxima, valid, has_nan, KEY_BITS)
-        _radix_select_candidate_ids(keys, blocks, OUTPUT, row, K, KEY_BITS)
-
-
-def select_candidate_block_ids_triton(
-    logits: torch.Tensor,
-    compress_lens: Union[torch.Tensor, int],
-    topk_blocks: int,
-    block_size: int,
-) -> torch.Tensor:
-    """Per row the ids of the ``topk_blocks`` blocks with the largest score, the
-    block of position ``compress_lens - 1`` always kept: int32
-    ``[rows, min(topk_blocks, blocks)]``, unordered, ``-1`` past the finite blocks.
-    ``logits`` must be ``-inf`` past each row's causal length."""
-    width = logits.size(-1)
-    if (
-        logits.is_cuda
-        and torch.version.hip is None
-        and logits.ndim == 2
-        and logits.stride(1) == 1
-        and logits.dtype in (torch.float32, torch.bfloat16)
-        and block_size == 8
-        and 0 < width <= 131072
-        and (width <= 32768 or topk_blocks == 2048)
-        and (
-            isinstance(compress_lens, int)
-            or (
-                isinstance(compress_lens, torch.Tensor)
-                and compress_lens.device == logits.device
-                and compress_lens.dtype in (torch.int32, torch.int64)
-                and compress_lens.shape == (logits.shape[0], 1)
-            )
-        )
-    ):
-        rows = logits.shape[0]
-        num_blocks = triton.cdiv(width, block_size)
-        k = min(topk_blocks, num_blocks)
-        out = torch.empty((rows, k), dtype=torch.int32, device=logits.device)
-        if rows and k:
-            has_lengths = isinstance(compress_lens, torch.Tensor)
-            if k == 2048 and num_blocks > k:
-                # Parallelize the full-width read and keep only one key per block
-                # live during selection.
-                key_bits = 16 if logits.dtype == torch.bfloat16 else 32
-                keys = torch.empty(
-                    (rows, num_blocks),
-                    dtype=torch.uint16 if key_bits == 16 else torch.uint32,
-                    device=logits.device,
-                )
-                _reduce_candidate_keys_kernel[(rows, triton.cdiv(num_blocks, 256))](
-                    logits,
-                    compress_lens if has_lengths else None,
-                    keys,
-                    width,
-                    logits.stride(0),
-                    0 if has_lengths else compress_lens,
-                    num_blocks,
-                    compress_lens.stride(0) if has_lengths else 0,
-                    has_lengths,
-                    key_bits,
-                    256,
-                    num_warps=4,
-                )
-                _select_reduced_candidate_keys_kernel[(rows,)](
-                    keys,
-                    out,
-                    num_blocks,
-                    k,
-                    triton.next_power_of_2(num_blocks),
-                    key_bits,
-                    num_warps=16,
-                )
-                return out
-            _select_candidate_block_ids_kernel[(rows,)](
-                logits,
-                compress_lens if has_lengths else None,
-                out,
-                width,
-                logits.stride(0),
-                0 if has_lengths else compress_lens,
-                compress_lens.stride(0) if has_lengths else 0,
-                has_lengths,
-                block_size,
-                k,
-                triton.next_power_of_2(num_blocks),
-                k == num_blocks,
-                num_warps=8,
-            )
-        return out
-    return select_candidate_block_ids(logits, compress_lens, topk_blocks, block_size)
+    row = tl.program_id(0)
+    j = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    idx = tl.load(INDICES + row * IR + j, j < KEFF, 0)
+    value = tl.load(VALUES + row * VR + j, j < KEFF, -float("inf"))
+    valid = (j < KEFF) & (idx >= 0) & (idx < N * BS)
+    valid &= (value == value) & (value != -float("inf"))
+    safe_idx = tl.where(valid, idx, 0)
+    block = tl.load(BLOCKS + row * BR + (safe_idx // BS) * BC, valid, -1)
+    pos = block.to(tl.int64) * BS + idx % BS
+    pos = tl.where(valid & (block >= 0), pos, -1)
+    tl.store(OUT + row * K + j, pos, j < K)
 
 
 def topk_among_blocks(
+    scores: torch.Tensor,
+    lens: torch.Tensor,
+    blocks: torch.Tensor,
+    k: int,
+    block_size: int,
+) -> torch.Tensor:
+    """Select positions using fused gather/mapping when enabled."""
+    rows, width = scores.shape
+    n = blocks.shape[1]
+    fast_c550 = os.environ.get("SGLANG_C550_FAST_CANDIDATE_BLOCKS") == "1"
+    if not (fast_c550 or envs.MX_ENABLE_FUSE_CANDIDATE_BLOCKS.get()):
+        return _topk_among_blocks_torch(scores, lens, blocks, k, block_size)
+    if rows == 0 or width == 0 or n == 0 or k == 0:
+        return torch.full((rows, k), -1, dtype=torch.int64, device=scores.device)
+    # Align row strides for DeepSelect when present, otherwise compact [rows, candidate_width].
+    candidate_width = n * block_size
+    try:
+        import deep_select
+    except ImportError:
+        deep_select = None
+
+    if deep_select is not None:
+        alignment = deep_select.get_stride_requirement()[0] // scores.element_size()
+        stride = triton.cdiv(candidate_width, alignment) * alignment
+        flat = torch.empty((rows, stride), dtype=scores.dtype, device=scores.device)
+        flat = flat[:, :candidate_width]
+    else:
+        flat = torch.empty((rows, candidate_width), dtype=scores.dtype, device=scores.device)
+    _gather_candidate_scores[(rows, triton.cdiv(candidate_width, 256))](
+        scores, lens, blocks, flat,
+        *scores.stride(), lens.stride(0), *blocks.stride(), flat.stride(0),
+        width, n, block_size, 256,
+    )
+    keff = min(k, candidate_width)
+    if deep_select is not None and keff <= 4096:
+        values, indices = deep_select.topk(
+            flat, keff, indices_type=torch.int32,
+            sorted_index=False, return_value=True,
+        )
+    else:
+        values, indices = flat.topk(keff, dim=-1, sorted=False)
+    out = torch.empty((rows, k), dtype=torch.int64, device=scores.device)
+    _map_candidate_indices[(rows, triton.cdiv(k, 256))](
+        indices, values, blocks, out,
+        indices.stride(0), values.stride(0), *blocks.stride(),
+        k, keff, block_size, n, 256,
+    )
+    return out
+
+
+def _topk_among_blocks_torch(
     scores: torch.Tensor,
     lens: torch.Tensor,
     blocks: torch.Tensor,
@@ -425,23 +531,10 @@ def topk_among_blocks(
     room = lens[:, None] - blocks64 * block_size
     drop = (offsets[None, None, :] >= room[:, :, None]) | (blocks64 < 0)[:, :, None]
     candidates.masked_fill_(drop, -torch.inf)
-    return candidate_topk(candidates.flatten(1), blocks64, k, block_size)
-
-
-def candidate_topk(
-    scores: torch.Tensor,
-    blocks: torch.Tensor,
-    k: int,
-    block_size: int = CANDIDATE_BLOCK_SIZE,
-) -> torch.Tensor:
-    """Top-k masked candidate-column scores as request-local positions, -1 padded."""
-    if scores.shape[1] == 0:
-        return torch.full(
-            (scores.shape[0], k), -1, dtype=torch.int64, device=scores.device
-        )
-    top = scores.topk(min(k, scores.shape[1]), dim=-1, sorted=False)
+    flat = candidates.flatten(1)
+    top = flat.topk(min(k, flat.shape[1]), dim=-1, sorted=False)
     block_of_pick = top.indices // block_size
-    picked = blocks.to(torch.int64).gather(1, block_of_pick) * block_size + (
+    picked = blocks64.gather(1, block_of_pick) * block_size + (
         top.indices - block_of_pick * block_size
     )
     picked = picked.masked_fill(top.values == -torch.inf, -1)

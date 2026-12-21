@@ -2,15 +2,14 @@ from __future__ import annotations
 
 import functools
 from collections import OrderedDict
+import os
 from typing import Any, Dict, List, Optional
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.kernels.numerics import silu_approx_f32
 from sglang.kernels.ops.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
     scaled_fp8_quant,
@@ -24,7 +23,11 @@ from sglang.kernels.ops.quantization.int8_kernel import (
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import get_moe_padding_size
+from sglang.srt.utils.common import is_maca
 from sglang.srt.utils import (
+    cpu_has_amx_support,
+    get_bool_env_var,
+    is_cpu,
     is_cuda,
     is_hip,
     is_sm90_supported,
@@ -39,9 +42,25 @@ except:
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_is_maca = is_maca()
+_is_cpu_amx_available = cpu_has_amx_support()
+_is_cpu = is_cpu()
+_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+
+if _is_cuda:
+    pass
+elif _is_cpu and _is_cpu_amx_available:
+    pass
+elif _is_hip:
+    pass
 
 padding_size = get_moe_padding_size(_use_aiter)
+enable_mctlass_fused_moe_python_api = _is_maca and (os.getenv("ENABLE_MCTLASS_FUSED_MOE_PYTHON_API", "1") == "1")
+
+if enable_mctlass_fused_moe_python_api:
+    from mctlassEx import FusedMoeGEMM
+
+    gemm = FusedMoeGEMM()
 
 
 def support_tensor_descriptor():
@@ -127,6 +146,7 @@ def fused_moe_kernel_gptq_awq(
     use_int4_w4a16: tl.constexpr,
     use_int8_w8a16: tl.constexpr,
     even_Ks: tl.constexpr,
+    filter_expert: tl.constexpr,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -180,8 +200,10 @@ def fused_moe_kernel_gptq_awq(
     token_mask = offs_token < num_valid_tokens
 
     off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
-    if off_experts == -1:
-        # Padding and nonlocal routes both use -1, including without EP.
+    if filter_expert and off_experts == -1:
+        # -----------------------------------------------------------
+        # Write back zeros to the output when the expert is not
+        # in the current expert parallel rank.
         write_zeros_to_output(
             c_ptr,
             stride_cm,
@@ -247,7 +269,7 @@ def fused_moe_kernel_gptq_awq(
             mask=token_mask[:, None] & (offs_k[None, :] < K - k * BLOCK_SIZE_K),
             other=0.0,
         )
-        b = tl.load(b_ptrs, mask=k_mask, other=k_other)
+        b = tl.load(b_ptrs)
         if use_int4_w4a16:
             b = (b >> b_shifter) & 0xF
 
@@ -359,23 +381,23 @@ def fused_moe_kernel(
     MUL_ROUTED_WEIGHT: tl.constexpr,
     top_k: tl.constexpr,
     compute_type: tl.constexpr,
+    IS_MACA: tl.constexpr,
     use_fp8_w8a8: tl.constexpr,
     use_int8_w8a8: tl.constexpr,
     use_int8_w8a16: tl.constexpr,
     per_channel_quant: tl.constexpr,
     even_Ks: tl.constexpr,
     c_sorted: tl.constexpr,
+    filter_expert: tl.constexpr,
     swap_ab: tl.constexpr,
     FUSE_ADD_TO_OUTPUT: tl.constexpr,
     MASK_OUTPUT: tl.constexpr,
     FUSE_SUM_ALL_REDUCE: tl.constexpr,
+    LORA_PRESERVE_BASE: tl.constexpr,
     ROUTER_TOPK: tl.constexpr,
     FUSE_SWIGLU: tl.constexpr = False,
     USE_GDC: tl.constexpr = False,
     GDC_EARLY: tl.constexpr = False,
-    A_OUTPUT_SLICES: tl.constexpr = 1,
-    A_OUTPUT_SLICE_WIDTH: tl.constexpr = 0,
-    A_OUTPUT_SLICE_K: tl.constexpr = 0,
 ):
     """
     Implements the fused computation for a Mixture of Experts (MOE) using
@@ -414,14 +436,7 @@ def fused_moe_kernel(
     # This is done in a grouped ordering to promote L2 data reuse.
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
-    if A_OUTPUT_SLICES == 2:
-        # Gate/up outputs use separate rank halves of the same shrink result.
-        # Keep each N tile inside one half, including ragged output widths.
-        slice_width: tl.constexpr = A_OUTPUT_SLICE_WIDTH
-        num_pid_n_per_slice: tl.constexpr = tl.cdiv(slice_width, BLOCK_SIZE_N)
-        num_pid_n = 2 * num_pid_n_per_slice
-    else:
-        num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
     num_pid_in_group = GROUP_SIZE_M * num_pid_n
     group_id = pid // num_pid_in_group
     first_pid_m = group_id * GROUP_SIZE_M
@@ -446,14 +461,16 @@ def fused_moe_kernel(
     off_experts_i32 = tl.load(expert_ids_ptr + pid_m)
     off_experts = off_experts_i32.to(tl.int64)
 
-    if A_OUTPUT_SLICES == 2:
-        inactive_expert = off_experts < 0
-    else:
-        inactive_expert = off_experts == -1
-    if inactive_expert:
-        # The down GEMM never reads inactive sorted or half-width intermediates.
-        # Add/reduce outputs already hold their initial value and must stay intact.
-        if not (c_sorted or FUSE_SWIGLU or FUSE_ADD_TO_OUTPUT or FUSE_SUM_ALL_REDUCE):
+    if filter_expert and off_experts == -1:
+        if FUSE_SWIGLU:
+            # C is the half-width post-activation buffer here. Rows owned by a
+            # filtered expert are never read (the down-GEMM CTA for this block
+            # early-exits before loading A), and an N-wide zero store would run
+            # past the row end into a neighboring token's data.
+            return
+        if not FUSE_ADD_TO_OUTPUT and not (FUSE_SUM_ALL_REDUCE and LORA_PRESERVE_BASE):
+            # Write zeros only when this kernel owns the full output; the experimental LoRA
+            # add path (LORA_PRESERVE_BASE) keeps the base output from the prior MoE kernel.
             write_zeros_to_output(
                 c_ptr,
                 stride_cm,
@@ -468,15 +485,7 @@ def fused_moe_kernel(
             )
         return
 
-    if A_OUTPUT_SLICES == 2:
-        output_slice = pid_n // num_pid_n_per_slice
-        local_pid_n = pid_n % num_pid_n_per_slice
-        local_columns = local_pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(
-            tl.int64
-        )
-        offs_bn = local_columns % slice_width + output_slice * slice_width
-    else:
-        offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
+    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     if a_desc is not None:
         assert use_fp8_w8a8 and group_n > 0 and group_k > 0
@@ -485,8 +494,6 @@ def fused_moe_kernel(
         a_ptrs = a_ptr + (
             offs_token[:, None] // top_k * stride_am + offs_k[None, :] * stride_ak
         )
-        if A_OUTPUT_SLICES == 2:
-            a_ptrs += output_slice * A_OUTPUT_SLICE_K * stride_ak
 
     if b_desc is not None:
         start_offs_n = pid_n * BLOCK_SIZE_N
@@ -587,19 +594,28 @@ def fused_moe_kernel(
                 if swap_ab:
                     a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
                     a_scale, b_scale = b_scale, a_scale
-                if BLOCK_SIZE_N > group_n:
-                    accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
-                elif swap_ab:
-                    # After the swap, a_scale is the scalar weight block scale
-                    # and b_scale contains per-token scales along the last axis.
-                    accumulator += tl.dot(a, b) * (a_scale * b_scale[None, :])
+                if use_fp8_w8a8 and IS_MACA:
+                    # MetaX Triton does not support fp8e4nv as tl.dot's RHS.
+                    # FP8 values are exactly representable in BF16/FP16, so
+                    # promote both operands to the model compute type while
+                    # retaining the existing FP32 accumulation and scale math.
+                    dot_result = tl.dot(a.to(compute_type), b.to(compute_type))
                 else:
-                    accumulator += tl.dot(a, b) * (a_scale[:, None] * b_scale)
+                    dot_result = tl.dot(a, b)
+                if BLOCK_SIZE_N > group_n:
+                    accumulator += dot_result * a_scale[:, None] * b_scale[None, :]
+                else:
+                    accumulator += dot_result * (a_scale[:, None] * b_scale)
             else:
                 if use_fp8_w8a8:
                     if swap_ab:
                         a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
-                    accumulator = tl.dot(a, b, acc=accumulator)
+                    if IS_MACA:
+                        accumulator = tl.dot(
+                            a.to(compute_type), b.to(compute_type), acc=accumulator
+                        )
+                    else:
+                        accumulator = tl.dot(a, b, acc=accumulator)
                 else:
                     accumulator += tl.dot(a, b)
         else:
@@ -629,12 +645,7 @@ def fused_moe_kernel(
     accumulator = accumulator.to(compute_type)
     # -----------------------------------------------------------
     # Write back the block of the output
-    if A_OUTPUT_SLICES == 2:
-        offs_cn = local_columns + output_slice * slice_width
-        output_column_mask = local_columns < slice_width
-    else:
-        offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-        output_column_mask = offs_cn < N
+    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
 
     if FUSE_SWIGLU:
         # W13 rows were interleaved at load time, so gate/up of the same
@@ -643,8 +654,8 @@ def fused_moe_kernel(
         # half-width activation is stored, eliminating intermediate_cache1
         # and the standalone activation launch.
         #
-        # The fast-math SiLU is the bit-parity contract with the `silu_and_mul`
-        # this replaces, not an optimization: that kernel uses the fast-math
+        # The asm below is the bit-parity contract with the `silu_and_mul` this
+        # replaces, not an optimization: that kernel uses the fast-math
         # intrinsics `__fdividef(x, 1 + __expf(-x))`, while Triton's operators
         # lower to accurate expf and IEEE `div.rn`. The 1-2 ULP gap is enough to
         # flip the stored bf16 (8 mantissa bits) on many inputs. The final
@@ -654,7 +665,24 @@ def fused_moe_kernel(
         acc_pairs = tl.reshape(accumulator, (BLOCK_SIZE_M, BLOCK_SIZE_N // 2, 2))
         gate_b, up_b = tl.split(acc_pairs)
         gate_f = gate_b.to(tl.float32)
-        silu_f = silu_approx_f32(gate_f)
+        # __expf(-x) == ex2.approx(x * -log2(e)); folding the negation into
+        # the constant (0fBFB8AA3B == -log2(e)) flips the sign exactly.
+        exp_neg = tl.inline_asm_elementwise(
+            "{ mul.ftz.f32 $0, $1, 0fBFB8AA3B; ex2.approx.ftz.f32 $0, $0; }",
+            "=f,f",
+            [gate_f],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        silu_f = tl.inline_asm_elementwise(
+            "div.approx.ftz.f32 $0, $1, $2;",
+            "=f,f,f",
+            [gate_f, 1.0 + exp_neg],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
         out_act = (silu_f * up_b.to(tl.float32)).to(compute_type)
         offs_half = pid_n * (BLOCK_SIZE_N // 2) + tl.arange(0, BLOCK_SIZE_N // 2)
         if c_sorted:
@@ -674,7 +702,7 @@ def fused_moe_kernel(
         offs_token_out = offs_token // ROUTER_TOPK
         add_mask = tl.load(add_mask_ptr + offs_token_out, mask=token_mask, other=False)
         c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
-        c_mask = token_mask[:, None] & add_mask[:, None] & output_column_mask[None, :]
+        c_mask = token_mask[:, None] & add_mask[:, None] & (offs_cn[None, :] < N)
         existing = tl.load(c_ptrs, mask=c_mask, other=0.0)
         tl.store(c_ptrs, existing + accumulator, mask=c_mask)
     # ===== TO BE REFACTORED ====
@@ -802,6 +830,7 @@ def invoke_fused_moe_kernel(
     use_fp8_w8a8: bool,
     use_int8_w8a8: bool,
     use_int8_w8a16: bool,
+    use_int4_w4a8: bool,
     use_int4_w4a16: bool,
     per_channel_quant: bool,
     block_shape: Optional[List[int]] = None,
@@ -817,38 +846,19 @@ def invoke_fused_moe_kernel(
     mask_output: bool = False,
     lora_preserve_base: bool = False,
     fuse_swiglu: bool = False,
-    a_output_slices: int = 1,
+    is_fp4_experts: bool = False,
+    use_fp4_w4a8: bool = False,
+    scale_b: Optional[torch.Tensor] = None,
+    scale_t: Optional[torch.Tensor] = None,
 ) -> None:
-    """Skip inactive experts, including with filter_expert=False.
-
-    a_output_slices=2 pairs consecutive A rank halves with B/C output halves
-    on the unquantized add path, without splitting the shrink/expand launches.
-    """
     assert topk_weights.stride(1) == 1
     assert sorted_token_ids.stride(0) == 1
-    assert a_output_slices in (1, 2)
-    a_output_slice_width = 0
-    a_output_slice_k = 0
-    if a_output_slices == 2:
-        assert fuse_add_to_output
-        assert add_output_mask is not None
-        assert not mul_routed_weight
-        assert not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
-        assert not per_channel_quant and block_shape is None
-        assert not (a_use_tma or b_use_tma or fuse_swiglu or c_sorted)
-        assert not (
-            fuse_sum_all_reduce or mask_output or lora_preserve_base or no_combine
-        )
-        assert bias is None and A_scale is None and B_scale is None and B_zp is None
-        assert A.dtype in (torch.float16, torch.bfloat16)
-        assert B.dtype == C.dtype == A.dtype
-        assert compute_type == (tl.float16 if A.dtype == torch.float16 else tl.bfloat16)
-        assert A.ndim == 2 and B.ndim == 3
-        assert A.shape[1] == 2 * B.shape[2]
-        assert B.shape[1] > 0 and B.shape[1] % 2 == 0
-        assert C.shape[-1] == B.shape[1]
-        a_output_slice_width = B.shape[1] // 2
-        a_output_slice_k = B.shape[2]
+    mctlass_output_supported = (
+        bias is None and block_shape is None and C.is_contiguous()
+        and C.dtype == torch.bfloat16
+        and not (c_sorted or fuse_add_to_output or mask_output
+                 or lora_preserve_base or fuse_sum_all_reduce or fuse_swiglu)
+    )
 
     if fuse_swiglu:
         # The epilogue assumes an interleaved-gate/up bf16 up-GEMM writing a
@@ -867,12 +877,13 @@ def invoke_fused_moe_kernel(
     else:
         swap_ab = False
 
+    group_size = 0
     padded_size = 0
-    if use_fp8_w8a8:
+    if use_fp8_w8a8 or use_fp4_w4a8:
         assert B_scale is not None
         if block_shape is None:
             # activation tensor-wise fp8 quantization, dynamic or static
-            padded_size = 0 if _use_aiter else padding_size
+            padded_size = padding_size
             # activations apply per-token quantization when weights apply per-channel quantization by default
             A, A_scale = scaled_fp8_quant(
                 A, A_scale, use_per_token_if_dynamic=per_channel_quant
@@ -881,45 +892,44 @@ def invoke_fused_moe_kernel(
             # activation block-wise fp8 quantization
             assert len(block_shape) == 2
             block_n, block_k = block_shape[0], block_shape[1]
-            if A.dtype == torch.float8_e4m3fn:
+            group_size = block_n
+            if not isinstance(A, tuple) and A.dtype == torch.float8_e4m3fn:
                 # Pre-quantized activation (SGLANG_OPT_MOE_QUANT_ONCE): the
                 # caller already ran the per-token-group quant; A_scale holds
                 # the matching scales (row- or column-major, strides are
                 # passed to the kernel below).
                 assert A_scale is not None
-            else:
-                # A TP shard can end K in a partial scale group (e.g. 160 with group 128);
-                # quantize a zero-padded copy, the GEMM masks to B.shape[2] as the logical K.
-                pad_k = (-A.shape[-1]) % block_k
-                if pad_k:
-                    A = F.pad(A, (0, pad_k))
-                if _is_cuda:
-                    A, A_scale = sglang_per_token_group_quant_fp8(A, block_k)
+            elif _is_cuda:
+                if isinstance(A, tuple):
+                    A, A_scale = A
                 else:
-                    A, A_scale = per_token_group_quant_fp8(A, block_k)
+                    A, A_scale = sglang_per_token_group_quant_fp8(A, block_k)
+            else:
+                A, A_scale = per_token_group_quant_fp8(A, block_k)
             assert triton.cdiv(A.shape[-1], block_k) == A_scale.shape[-1]
-            assert triton.cdiv(B.shape[-2], block_n) == B_scale.shape[-2]
-            assert triton.cdiv(B.shape[-1], block_k) == B_scale.shape[-1]
-    elif use_int8_w8a8:
+            if not use_fp4_w4a8:
+                assert triton.cdiv(B.shape[-2], block_n) == B_scale.shape[-2]
+                assert triton.cdiv(B.shape[-1], block_k) == B_scale.shape[-1]
+    elif use_int8_w8a8 or use_int4_w4a8:
         assert B_scale is not None
         if block_shape is None:
             # activation channel-wise int8 quantization
-            assert per_channel_quant, (
-                "int8 quantization only supports channel-wise quantization except for block-wise quantization"
-            )
+            assert (
+                per_channel_quant
+            ), "int8 quantization only supports channel-wise quantization except for block-wise quantization"
             A, A_scale = per_token_quant_int8(A)
         else:
             # activation block-wise int8 quantization
             assert len(block_shape) == 2
             block_n, block_k = block_shape[0], block_shape[1]
-            if _is_cuda:
-                A, A_scale = sglang_per_token_group_quant_int8(A, block_k)
-            else:
-                A, A_scale = per_token_group_quant_int8(A, block_k)
+            # if _is_cuda:
+            #     A, A_scale = sglang_per_token_group_quant_int8(A, block_k)
+            # else:
+            A, A_scale = per_token_group_quant_int8(A, block_k)
             assert triton.cdiv(A.shape[-1], block_k) == A_scale.shape[-1]
             assert triton.cdiv(B.shape[-2], block_n) == B_scale.shape[-2]
             assert triton.cdiv(B.shape[-1], block_k) == B_scale.shape[-1]
-    elif use_int8_w8a16 or use_int4_w4a16:
+    elif use_int8_w8a16 or use_int4_w4a16 or is_fp4_experts:
         assert B_scale is not None
         assert block_shape is None or block_shape[0] == 0
     else:
@@ -928,11 +938,7 @@ def invoke_fused_moe_kernel(
 
     grid = lambda META: (
         triton.cdiv(sorted_token_ids.shape[0], META["BLOCK_SIZE_M"])
-        * (
-            triton.cdiv(B.shape[1], META["BLOCK_SIZE_N"])
-            if a_output_slices == 1
-            else 2 * triton.cdiv(a_output_slice_width, META["BLOCK_SIZE_N"])
-        ),
+        * triton.cdiv(B.shape[1], META["BLOCK_SIZE_N"]),
     )
 
     K = B.shape[2] - padded_size
@@ -963,149 +969,309 @@ def invoke_fused_moe_kernel(
         )
     # ===== END TO BE REFACTORED ====
 
-    if (
-        (use_int8_w8a16 or use_int4_w4a16)
-        and block_shape is not None
-        and block_shape[1] > 0
-    ):
-        assert not fuse_sum_all_reduce, (
-            "fuse_sum_all_reduce is not supported for GPTQ/AWQ kernels"
-        )
-        assert B_scale is not None and B_scale.ndim == 3
-        assert B_zp is None or B_zp.ndim == 3
-        assert bias is None
-        group_size = block_shape[1]
-        num_groups = triton.cdiv(A.shape[1], group_size)
-        if B_scale.shape[2] != num_groups:
-            raise ValueError(
-                f"Expected {num_groups} scale groups for K={A.shape[1]} "
-                f"and group_size={group_size}, got {B_scale.shape[2]}"
-            )
-        if B_zp is not None and B_zp.shape[2] != num_groups:
-            raise ValueError(
-                f"Expected {num_groups} zero-point groups for K={A.shape[1]} "
-                f"and group_size={group_size}, got {B_zp.shape[2]}"
-            )
-        fused_moe_kernel_gptq_awq[grid](
-            A,
-            B,
-            C,
-            B_scale,
-            B_zp,
-            topk_weights,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            B.shape[1],
-            A.shape[1],
-            sorted_token_ids.shape[0],
-            topk_ids.numel(),
-            A.stride(0),
-            A.stride(1),
-            B.stride(0),
-            B.stride(2),
-            B.stride(1),
-            C.stride(-2),
-            C.stride(-1),
-            B_scale.stride(0),
-            B_scale.stride(2),
-            B_scale.stride(1),
-            B_zp.stride(0) if B_zp is not None else 0,
-            B_zp.stride(2) if B_zp is not None else 0,
-            B_zp.stride(1) if B_zp is not None else 0,
-            group_size=group_size,
-            MUL_ROUTED_WEIGHT=mul_routed_weight,
-            top_k=top_k,
-            compute_type=compute_type,
-            has_zp=B_zp is not None,
-            use_int4_w4a16=use_int4_w4a16,
-            use_int8_w8a16=use_int8_w8a16,
-            # This kernel iterates over logical K, not the int4 packed width.
-            even_Ks=A.shape[1] % config["BLOCK_SIZE_K"] == 0,
-            **config,
-        )
+    if enable_mctlass_fused_moe_python_api:
+        if use_int8_w8a8:
 
-    else:
-        if a_use_tma or b_use_tma:
-            _set_triton_tma_allocator()
-
-        if a_use_tma:
-            a_desc = TensorDescriptor(
-                A, A.shape, A.stride(), [config["BLOCK_SIZE_M"], config["BLOCK_SIZE_K"]]
-            )
-        else:
-            a_desc = None
-        if b_use_tma:
-            # B is constant weights -> cache descriptor
-            b_desc = _get_b_tma_desc_cached(
+            C1 = C.view(-1, C.size(-1)).contiguous()
+            gemm(A.shape[0], B.shape[1], A.shape[1], B.shape[0], sorted_token_ids.shape[0], top_k, A, B, C1, A_scale, B_scale, None, topk_weights, sorted_token_ids, expert_ids, num_tokens_post_padded, mul_routed_weight, filter_expert = filter_expert)
+        elif use_fp8_w8a8:
+            C1 = C.view(-1, C.size(-1)).contiguous()
+            fp8_kwargs = {
+                "filter_expert": filter_expert,
+                "use_fp8": True,
+            }
+            if block_shape is not None:
+                A_scale = A_scale.T.contiguous()
+                B_scale = B_scale.transpose(1, 2).contiguous()
+                fp8_kwargs.update(
+                    is_blockwise=True,
+                    group_size=group_size,
+                    is_scale_a_1d=True,
+                    is_scale_b_1d=False,
+                    scale_a_layout="m-major",
+                    scale_b_layout="n-major",
+                )
+            gemm(
+                A.shape[0],
+                B.shape[1],
+                A.shape[1],
+                B.shape[0],
+                sorted_token_ids.shape[0],
+                top_k,
+                A,
                 B,
-                config["BLOCK_SIZE_N"],
-                config["BLOCK_SIZE_K"],
+                C1,
+                A_scale,
+                B_scale,
+                None,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                mul_routed_weight,
+                **fp8_kwargs,
+            )
+        elif use_int4_w4a8:
+            EM = sorted_token_ids.shape[0]
+            B = B.view(dtype=torch.quint4x2)
+            gemm(
+                A.size(0),
+                B.size(1),
+                A.size(1),
+                B.size(0),
+                EM,
+                top_k,
+                A,
+                B,
+                C,
+                A_scale,
+                B_scale,
+                None,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                mul_routed_weight,
+            )
+        elif use_int4_w4a16: 
+            assert block_shape is not None, "int4_w4a16 need block_shape is not None"
+            assert block_shape[1] > 0, "int4_w4a16 need block_shape[1] > 0"
+            assert B_zp is None, "int4_w4a16 need B_zp is None"
+            C1 = C.view(-1, C.size(-1)).contiguous()
+            gemm(
+                A.shape[0], B.shape[1], A.shape[1], B.shape[0], sorted_token_ids.shape[0], top_k, A, B.view(dtype=torch.quint4x2), C1, A_scale, B_scale, None,
+                topk_weights, sorted_token_ids, expert_ids, num_tokens_post_padded, mul_routed_weight, filter_expert = filter_expert,  is_blockwise=True, group_size=32, zp_b=B_zp)
+        elif is_fp4_experts and use_fp4_w4a8:
+            C1 = C.view(-1, C.size(-1)).contiguous()
+            A_scale = A_scale.T.contiguous()
+
+            gemm(
+                A.shape[0],
+                B.shape[1],
+                A.shape[1],
+                B.shape[0],
+                sorted_token_ids.shape[0],
+                top_k,
+                A,
+                B.view(dtype=torch.quint4x2),
+                C1,
+                A_scale,
+                scale_b,
+                None,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                mul_routed_weight,
+                is_blockwise=True,
+                group_size=128,
+                filter_expert=filter_expert,
+                use_fp8=True,
+                is_scale_a_1d=True,
+                is_scale_b_1d=False,
+                scale_a_layout="m-major",
+                scale_b_layout="n-major",
+                scale_t=scale_t,
+                is_b_e2m1fp4x2=True,
+                use_hier_scale=True,
+            )
+        elif is_fp4_experts and not use_fp4_w4a8:
+            assert A.dtype == torch.bfloat16, "expected fp4_w4a16" 
+            C1 = C.view(-1, C.size(-1)).contiguous()
+            gemm(
+                A.shape[0],
+                B.shape[1],
+                A.shape[1],
+                B.shape[0],
+                sorted_token_ids.shape[0],
+                top_k,
+                A,
+                B.view(dtype=torch.quint4x2),
+                C1,
+                A_scale,
+                B_scale,
+                None,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                mul_routed_weight,
+                is_blockwise=True,
+                group_size=32,
+                use_fp8=True,
+                is_scale_a_1d=True,
+                is_scale_b_1d=True,
+                scale_b_layout="n-major",
+                is_scale_ue8m0=True,
+                is_b_e2m1fp4x2=True,
+                filter_expert=filter_expert,
             )
         else:
-            b_desc = None
+            if (A.dtype == torch.bfloat16
+                and not any(
+                    (use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16)
+                )
+                and bias is None
+                and not c_sorted
+                and not fuse_add_to_output
+                and not mask_output
+                and not lora_preserve_base
+                and not fuse_sum_all_reduce
+                and not fuse_swiglu
+            ):
+                C1 = C.view(-1, C.size(-1)).contiguous()
+                gemm(
+                    A.shape[0],
+                    B.shape[1],
+                    A.shape[1],
+                    B.shape[0],
+                    sorted_token_ids.shape[0],
+                    top_k,
+                    A,
+                    B,
+                    C1,
+                    A_scale,
+                    B_scale,
+                    None,
+                    topk_weights,
+                    sorted_token_ids,
+                    expert_ids,
+                    num_tokens_post_padded,
+                    mul_routed_weight,
+                    filter_expert=filter_expert,
+                )
+            else:
+                assert False, "current gemm not support"
+    else:
+        if (
+            (use_int8_w8a16 or use_int4_w4a16)
+            and block_shape is not None
+            and block_shape[1] > 0
+        ):
+            assert not fuse_sum_all_reduce, (
+                "fuse_sum_all_reduce is not supported for GPTQ/AWQ kernels"
+            )
+            assert B_scale is not None and B_scale.ndim == 3
+            assert B_zp is None or B_zp.ndim == 3
+            assert bias is None
+            fused_moe_kernel_gptq_awq[grid](
+                A,
+                B,
+                C,
+                B_scale,
+                B_zp,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                B.shape[1],
+                A.shape[1],
+                sorted_token_ids.shape[0],
+                topk_ids.numel(),
+                A.stride(0),
+                A.stride(1),
+                B.stride(0),
+                B.stride(2),
+                B.stride(1),
+                C.stride(-2),
+                C.stride(-1),
+                B_scale.stride(0),
+                B_scale.stride(2),
+                B_scale.stride(1),
+                B_zp.stride(0) if B_zp is not None else 0,
+                B_zp.stride(2) if B_zp is not None else 0,
+                B_zp.stride(1) if B_zp is not None else 0,
+                group_size=block_shape[1],
+                MUL_ROUTED_WEIGHT=mul_routed_weight,
+                top_k=top_k,
+                compute_type=compute_type,
+                has_zp=B_zp is not None,
+                use_int4_w4a16=use_int4_w4a16,
+                use_int8_w8a16=use_int8_w8a16,
+                even_Ks=even_Ks,
+                filter_expert=filter_expert,
+                **config,
+            )
+        else:
+            if a_use_tma or b_use_tma:
+                _set_triton_tma_allocator()
 
-        pdl_kwargs = (
-            {"USE_GDC": True, "launch_pdl": True, "GDC_EARLY": A.shape[0] <= 512}
-            if is_arch_support_pdl()
-            else {}
-        )
-        fused_moe_kernel[grid](
-            A,
-            a_desc,
-            B,
-            b_desc,
-            bias,
-            C,
-            A_scale,
-            B_scale,
-            topk_weights,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            add_output_mask,
-            B.shape[1],
-            B.shape[2] - padded_size,
-            sorted_token_ids.shape[0],
-            topk_ids.numel(),
-            A.stride(0),
-            A.stride(1),
-            B.stride(0),
-            B.stride(2),
-            B.stride(1),
-            bias.stride(0) if bias is not None else 0,
-            bias.stride(1) if bias is not None else 0,
-            C.stride(-2),
-            C.stride(-1),
-            A_scale.stride(0) if A_scale is not None and A_scale.ndim == 2 else 0,
-            A_scale.stride(1) if A_scale is not None and A_scale.ndim == 2 else 0,
-            B_scale.stride(0) if B_scale is not None and B_scale.ndim >= 2 else 0,
-            B_scale.stride(2) if B_scale is not None and B_scale.ndim == 3 else 0,
-            B_scale.stride(1) if B_scale is not None and B_scale.ndim >= 2 else 0,
-            0 if block_shape is None else block_shape[0],
-            0 if block_shape is None else block_shape[1],
-            MUL_ROUTED_WEIGHT=mul_routed_weight,
-            top_k=top_k,
-            compute_type=compute_type,
-            use_fp8_w8a8=use_fp8_w8a8,
-            use_int8_w8a8=use_int8_w8a8,
-            use_int8_w8a16=use_int8_w8a16,
-            per_channel_quant=per_channel_quant,
-            even_Ks=even_Ks,
-            c_sorted=c_sorted,
-            swap_ab=swap_ab,
-            FUSE_ADD_TO_OUTPUT=fuse_add_to_output,
-            A_OUTPUT_SLICES=a_output_slices,
-            A_OUTPUT_SLICE_WIDTH=a_output_slice_width,
-            A_OUTPUT_SLICE_K=a_output_slice_k,
-            MASK_OUTPUT=mask_output,
-            FUSE_SUM_ALL_REDUCE=fuse_sum_all_reduce,
-            ROUTER_TOPK=router_topk,
-            FUSE_SWIGLU=fuse_swiglu,
-            **pdl_kwargs,
-            **config,
-        )
+            if a_use_tma:
+                a_desc = TensorDescriptor(
+                    A, A.shape, A.stride(), [config["BLOCK_SIZE_M"], config["BLOCK_SIZE_K"]]
+                )
+            else:
+                a_desc = None
+            if b_use_tma:
+                # B is constant weights -> cache descriptor
+                b_desc = _get_b_tma_desc_cached(
+                    B,
+                    config["BLOCK_SIZE_N"],
+                    config["BLOCK_SIZE_K"],
+                )
+            else:
+                b_desc = None
 
+            pdl_kwargs = (
+                {"USE_GDC": True, "launch_pdl": True, "GDC_EARLY": A.shape[0] <= 512}
+                if is_arch_support_pdl()
+                else {}
+            )
+            fused_moe_kernel[grid](
+                A,
+                a_desc,
+                B,
+                b_desc,
+                bias,
+                C,
+                A_scale,
+                B_scale,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                add_output_mask,
+                B.shape[1],
+                B.shape[2] - padded_size,
+                sorted_token_ids.shape[0],
+                topk_ids.numel(),
+                A.stride(0),
+                A.stride(1),
+                B.stride(0),
+                B.stride(2),
+                B.stride(1),
+                bias.stride(0) if bias is not None else 0,
+                bias.stride(1) if bias is not None else 0,
+                C.stride(-2),
+                C.stride(-1),
+                A_scale.stride(0) if A_scale is not None and A_scale.ndim == 2 else 0,
+                A_scale.stride(1) if A_scale is not None and A_scale.ndim == 2 else 0,
+                B_scale.stride(0) if B_scale is not None and B_scale.ndim >= 2 else 0,
+                B_scale.stride(2) if B_scale is not None and B_scale.ndim == 3 else 0,
+                B_scale.stride(1) if B_scale is not None and B_scale.ndim >= 2 else 0,
+                0 if block_shape is None else block_shape[0],
+                0 if block_shape is None else block_shape[1],
+                MUL_ROUTED_WEIGHT=mul_routed_weight,
+                top_k=top_k,
+                compute_type=compute_type,
+                IS_MACA=_is_maca,
+                use_fp8_w8a8=use_fp8_w8a8,
+                use_int8_w8a8=use_int8_w8a8,
+                use_int8_w8a16=use_int8_w8a16,
+                per_channel_quant=per_channel_quant,
+                even_Ks=even_Ks,
+                c_sorted=c_sorted,
+                filter_expert=filter_expert,
+                swap_ab=swap_ab,
+                FUSE_ADD_TO_OUTPUT=fuse_add_to_output,
+                MASK_OUTPUT=mask_output,
+                LORA_PRESERVE_BASE=lora_preserve_base,
+                FUSE_SUM_ALL_REDUCE=fuse_sum_all_reduce,
+                ROUTER_TOPK=router_topk,
+                FUSE_SWIGLU=fuse_swiglu,
+                **pdl_kwargs,
+                **config,
+            )
 
 @triton.jit
 def tanh(x):
@@ -1336,12 +1502,10 @@ def _fused_append_shared_experts_kernel(
     out_weights_ptr,
     N_BASE,  # runtime scalar
     scale_factor,  # runtime scalar
-    num_token_non_padded_ptr,  # 1-elem int tensor; only read when HAS_PADDING
     K: tl.constexpr,
     S: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_S: tl.constexpr,
-    HAS_PADDING: tl.constexpr,
 ):
     """
     for m in range(M):
@@ -1367,35 +1531,22 @@ def _fused_append_shared_experts_kernel(
     ids = tl.load(topk_ids_ptr + ids_row_ptr + offs_k, mask=mask_k)
     ws = tl.load(topk_weights_ptr + w_row_ptr + offs_k, mask=mask_k)
 
+    tl.store(out_ids_ptr + out_ids_row_ptr + offs_k, ids, mask=mask_k)
+    tl.store(out_weights_ptr + out_w_row_ptr + offs_k, ws, mask=mask_k)
+
     offs_s = tl.arange(0, BLOCK_S)
     mask_s = offs_s < S
 
     shared_ids = tl.cast(N_BASE + offs_s, ids.dtype)
     shared_ws = tl.full([BLOCK_S], scale_factor, dtype=ws.dtype)
 
-    if HAS_PADDING:
-        # Padded rows zero routed ids and all weights.
-        if pid >= tl.load(num_token_non_padded_ptr):
-            ids = tl.zeros([BLOCK_K], dtype=ids.dtype)
-            ws = tl.zeros([BLOCK_K], dtype=ws.dtype)
-            shared_ws = tl.zeros([BLOCK_S], dtype=ws.dtype)
-
-    tl.store(out_ids_ptr + out_ids_row_ptr + offs_k, ids, mask=mask_k)
-    tl.store(out_weights_ptr + out_w_row_ptr + offs_k, ws, mask=mask_k)
-
     tl.store(out_ids_ptr + out_ids_row_ptr + K + offs_s, shared_ids, mask=mask_s)
     tl.store(out_weights_ptr + out_w_row_ptr + K + offs_s, shared_ws, mask=mask_s)
 
 
 def fused_append_shared_experts(
-    topk_ids,
-    topk_weights,
-    num_fused_shared_experts,
-    scale_factor,
-    N=None,
-    num_token_non_padded=None,
+    topk_ids, topk_weights, num_fused_shared_experts, scale_factor, N=None
 ):
-    """Append shared experts and optionally materialize padded rows."""
     assert N is not None, "N (shared expert base id) must be provided"
     m, k = topk_ids.shape
     s = int(num_fused_shared_experts)
@@ -1407,8 +1558,6 @@ def fused_append_shared_experts(
         (m, k + s), dtype=topk_weights.dtype, device=topk_weights.device
     )
 
-    has_padding = num_token_non_padded is not None
-    ntnp_ptr = num_token_non_padded if has_padding else topk_ids
     _fused_append_shared_experts_kernel[(m,)](
         topk_ids,
         topk_weights,
@@ -1416,12 +1565,10 @@ def fused_append_shared_experts(
         out_weights,
         N_BASE=N,
         scale_factor=scale_factor,
-        num_token_non_padded_ptr=ntnp_ptr,
         K=k,
         S=s,
         BLOCK_K=triton.next_power_of_2(k),
         BLOCK_S=triton.next_power_of_2(s),
-        HAS_PADDING=has_padding,
         num_warps=1,
     )
     return out_ids, out_weights
@@ -1446,8 +1593,8 @@ def _fused_append_remap_shared_experts_deepep_kernel(
 ):
     """Append shared experts AND apply the DeepEP interleaved remap in one pass.
 
-    Equivalent to topk.remap_topk_for_per_rank_shared_slots() on the same
-    routed columns, but the remap math runs on the rows already
+    Equivalent to fused_append_shared_experts() immediately followed by
+    topk._remap_topk_for_deepep(), but the remap math runs on the rows already
     loaded into registers, so it costs a few ALU ops instead of ~6 extra eager
     kernel launches (div_floor / add / arange / fill / copy) per MoE layer.
 
@@ -1512,7 +1659,7 @@ def fused_append_remap_shared_experts_deepep(
 ):
     """Fused append + DeepEP remap (see kernel docstring).
 
-    Fused form of topk.remap_topk_for_per_rank_shared_slots() for
+    Replaces the fused_append_shared_experts() + _remap_topk_for_deepep() pair on
     the aiter/DeepEP-class path. Host computes the scalar remap params so the
     kernel stays branch-free.
     """

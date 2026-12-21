@@ -100,7 +100,6 @@ def parse_junit_xml_for_case_results(xml_path: str) -> dict[str, str]:
 
 
 def _run_pytest_attempt(cmd: list[str]) -> tuple[int, str]:
-    sys.stdout.flush()
     process = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -146,14 +145,12 @@ def _extract_short_test_summary(full_output: str) -> list[str]:
     for line in full_output.splitlines():
         stripped = line.strip()
         if "short test summary info" in stripped:
-            summary_lines = []
             in_summary = True
             continue
         if not in_summary:
             continue
         if stripped.startswith("="):
-            in_summary = False
-            continue
+            break
         if not stripped or stripped.startswith("!"):
             continue
         summary_lines.append(stripped)
@@ -167,19 +164,6 @@ def _extract_failure_tail(full_output: str, max_lines: int = 20) -> list[str]:
 
     lines = [line.rstrip() for line in full_output.splitlines() if line.strip()]
     return lines[-max_lines:]
-
-
-def _read_failure_reasons(xml_path: str | None) -> list[str]:
-    if xml_path is None or not Path(xml_path).exists():
-        return []
-
-    reasons = []
-    for testcase in ET.parse(xml_path).getroot().iter("testcase"):
-        for failure in (*testcase.findall("failure"), *testcase.findall("error")):
-            name = f"{testcase.get('classname', '')}::{testcase.get('name', '')}"
-            message = failure.get("message") or failure.text or ""
-            reasons.append(f"{name}\n{message}".rstrip())
-    return reasons
 
 
 def _summary_has_retryable_failure(summary_lines: list[str]) -> bool:
@@ -281,7 +265,6 @@ def run_pytest(
     filter_expr: str | None = None,
     junit_xml_path: str | None = None,
     exitfirst: bool = False,
-    failure_summary: list[str] | None = None,
 ) -> tuple[int, list[str], dict[str, str]]:
     if not files:
         print("No files to run.")
@@ -351,20 +334,24 @@ def run_pytest(
         if returncode == 0:
             if is_retry:
                 print(f"Recovered retryable failures on attempt {i + 1}.")
-            break
+            _print_attempt_tail_summary(attempt_reports, len(files))
+            return (0, list(all_executed_cases), all_case_results)
         if returncode == 5:
             print(
                 "No tests collected (exit code 5). This is expected when filters "
                 "deselect all tests in a partition. Treating as success."
             )
-            break
+            _print_attempt_tail_summary(attempt_reports, len(files))
+            return (0, list(all_executed_cases), all_case_results)
 
         if not retryable:
-            break
+            _print_attempt_tail_summary(attempt_reports, len(files))
+            return (returncode, list(all_executed_cases), all_case_results)
 
         if i == max_retries:
             print(f"Max retry exceeded ({max_retries})")
-            break
+            _print_attempt_tail_summary(attempt_reports, len(files))
+            return (returncode, list(all_executed_cases), all_case_results)
 
         if retry_deadline is not None:
             remaining = retry_deadline - time.time()
@@ -378,7 +365,8 @@ def run_pytest(
                     "Preserving the failing result instead of starting another attempt.",
                     flush=True,
                 )
-                break
+                _print_attempt_tail_summary(attempt_reports, len(files))
+                return (returncode, list(all_executed_cases), all_case_results)
 
         print(
             f"Retryable failure detected on attempt {i + 1}. "
@@ -386,12 +374,8 @@ def run_pytest(
         )
 
     _print_attempt_tail_summary(attempt_reports, len(files))
-    if failure_summary is not None and returncode not in (0, 5):
-        failure_summary.extend(
-            _read_failure_reasons(junit_xml_path) or attempt_reports[-1]["failure_tail"]
-        )
     return (
-        0 if returncode == 5 else returncode,
+        attempt_reports[-1]["returncode"],
         list(all_executed_cases),
         all_case_results,
     )

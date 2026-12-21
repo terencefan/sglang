@@ -36,7 +36,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.hf_transformers import get_rope_config
+from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.dp_attention import (
@@ -44,15 +44,14 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.layer_boundary import (
-    append_stages,
     declare_attn,
     declare_ffn,
-    is_dense_ffn_fully_dp,
+    enable_moe_dense_fully_dp,
+    make_stages,
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
-    LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
@@ -60,25 +59,22 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
-    get_moe_runner_backend,
+    reduce_moe_output,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
-from sglang.srt.layers.moe.topk import TopK, is_routed_scaling_factor_fused_in_topk
+from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     filter_moe_weight_param_global_expert,
-    get_num_fused_shared_experts,
+    is_shared_experts_fusion_disabled,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.unquant import precompile_sm107_splitk_tactics
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer
-from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -91,15 +87,19 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.utils import WeightsMapper, apply_qk_norm
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
+    add_prefix,
     cpu_has_amx_support,
     get_bool_env_var,
     get_device_sm,
     is_cpu,
     is_cuda,
     is_hip,
+    is_non_idle_and_non_empty,
     is_npu,
     log_info_on_rank0,
+    make_layers,
 )
+from sglang.srt.utils.hf_transformers_utils import get_rope_config
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
@@ -149,7 +149,7 @@ def should_apply_glm_nextn_moe_ptpc(
 
 
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
+    from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 
     from sglang.srt.hardware_backend.npu.utils import (
         process_shared_expert,
@@ -166,11 +166,11 @@ class Glm4MoeMLP(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         reduce_results: bool = True,
         prefix: str = "",
-        *,
-        parallel_group: LinearParallelGroup = "tp",
+        tp_rank: Optional[int] = None,
+        tp_size: Optional[int] = None,
     ) -> None:
         super().__init__()
-        self.is_replicated = parallel_group == "replicated"
+        self.tp_size = tp_size
 
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
@@ -178,7 +178,8 @@ class Glm4MoeMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("gate_up_proj", prefix),
-            parallel_group=parallel_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
         self.down_proj = RowParallelLinear(
             intermediate_size,
@@ -187,7 +188,8 @@ class Glm4MoeMLP(nn.Module):
             quant_config=quant_config,
             reduce_results=reduce_results,
             prefix=add_prefix("down_proj", prefix),
-            parallel_group=parallel_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
         )
         if hidden_act != "silu":
             raise ValueError(
@@ -200,7 +202,7 @@ class Glm4MoeMLP(nn.Module):
         x,
         forward_batch=None,
     ):
-        if self.is_replicated and x.shape[0] == 0:
+        if (self.tp_size == 1) and x.shape[0] == 0:
             return x
 
         gate_up, _ = self.gate_up_proj(x)
@@ -233,6 +235,7 @@ class Glm4MoeAttention(nn.Module):
         self.hidden_size = hidden_size
         self.start_layer = start_layer
 
+        attn_tp_rank = get_parallel().attn_tp_rank
         attn_tp_size = get_parallel().attn_tp_size
 
         self.total_num_heads = num_heads
@@ -255,6 +258,7 @@ class Glm4MoeAttention(nn.Module):
         self.rope_theta = rope_theta
         self.use_qk_norm = use_qk_norm
         self.max_position_embeddings = max_position_embeddings
+        self.tp_rank = get_parallel().tp_rank
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size,
@@ -263,7 +267,8 @@ class Glm4MoeAttention(nn.Module):
             self.total_num_kv_heads,
             bias=attention_bias,
             quant_config=quant_config,
-            parallel_group="attn_tp",
+            tp_rank=attn_tp_rank,
+            tp_size=attn_tp_size,
             prefix=add_prefix("qkv_proj", prefix),
         )
 
@@ -272,7 +277,8 @@ class Glm4MoeAttention(nn.Module):
             hidden_size,
             bias=False,
             quant_config=quant_config,
-            parallel_group="attn_tp",
+            tp_rank=attn_tp_rank,
+            tp_size=attn_tp_size,
             reduce_results=False,
             prefix=add_prefix("o_proj", prefix),
         )
@@ -298,6 +304,18 @@ class Glm4MoeAttention(nn.Module):
             self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
             self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.alt_stream = alt_stream
+
+    def op_prepare(self, state):
+        state.attn_intermediate_state = self.forward_prepare(
+            positions=state.positions,
+            hidden_states=state.pop("hidden_states_after_comm_pre_attn"),
+            forward_batch=state.forward_batch,
+        )
+
+    def op_core(self, state):
+        state.hidden_states_after_attn = self.forward_core(
+            state.pop("attn_intermediate_state")
+        )
 
     def forward_prepare(
         self,
@@ -413,9 +431,12 @@ class Glm4MoeSparseMoeBlock(nn.Module):
         nn.Module.__init__(self)
         self.top_k = config.num_experts_per_tok
         self.tp_size = get_parallel().tp_size
+        self.moe_ep_size = get_parallel().moe_ep_size
         self.routed_scaling_factor = config.routed_scaling_factor
         self.n_shared_experts = config.n_shared_experts
-        self.num_fused_shared_experts = get_num_fused_shared_experts()
+        self.num_fused_shared_experts = (
+            0 if is_shared_experts_fusion_disabled() else config.n_shared_experts
+        )
 
         self.config = config
         self.layer_id = layer_id
@@ -449,7 +470,7 @@ class Glm4MoeSparseMoeBlock(nn.Module):
         )
 
         self.topk = TopK(
-            top_k=self.top_k,
+            top_k=self.top_k + self.num_fused_shared_experts,
             layer_id=self.layer_id,
             renormalize=config.norm_topk_prob,
             use_grouped_topk=True,
@@ -457,14 +478,11 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             topk_group=config.topk_group,
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
+            num_fused_shared_experts=self.num_fused_shared_experts,
             apply_routed_scaling_factor_on_output=getattr(
                 self.experts, "should_fuse_routed_scaling_factor_in_topk", False
             ),
             fused_shared_experts_scaling_factor=1,
-        )
-        self.topk.bind_runner_backend(
-            self.experts.runner_backend,
-            routing_method_type=self.experts.routing_method_type,
         )
 
         self.shared_experts_is_int8 = False
@@ -480,17 +498,18 @@ class Glm4MoeSparseMoeBlock(nn.Module):
                 quant_config=quant_config,
                 reduce_results=False,
                 prefix=add_prefix("shared_experts", prefix),
-                parallel_group="replicated"
-                if get_moe_a2a_backend().is_deepep()
-                or get_moe_a2a_backend().is_ascend_ops()
-                or get_moe_a2a_backend().is_mooncake()
-                or get_moe_a2a_backend().is_nixl()
-                or get_moe_a2a_backend().is_mori()
-                or get_moe_a2a_backend().is_ascend_fuseep()
-                or get_moe_a2a_backend().is_flashinfer()
-                or get_moe_a2a_backend().is_flashinfer_megamoe()
-                or should_use_flashinfer_cutlass_moe_fp4_allgather()
-                else "tp",
+                **(
+                    dict(tp_rank=0, tp_size=1)
+                    if get_moe_a2a_backend().is_deepep()
+                    or get_moe_a2a_backend().is_mooncake()
+                    or get_moe_a2a_backend().is_nixl()
+                    or get_moe_a2a_backend().is_mori()
+                    or get_moe_a2a_backend().is_ascend_fuseep()
+                    or get_moe_a2a_backend().is_flashinfer()
+                    or get_moe_a2a_backend().is_flashinfer_megamoe()
+                    or should_use_flashinfer_cutlass_moe_fp4_allgather()
+                    else {}
+                ),
             )
             is_packed_weight = (
                 hasattr(self.shared_experts.gate_up_proj.quant_method, "quant_config")
@@ -549,7 +568,6 @@ class Glm4MoeSparseMoeBlock(nn.Module):
 
         self._enable_a2a_moe = (
             get_moe_a2a_backend().is_deepep()
-            or get_moe_a2a_backend().is_ascend_ops()
             or get_moe_a2a_backend().is_mooncake()
             or get_moe_a2a_backend().is_nixl()
             or get_moe_a2a_backend().is_mori()
@@ -604,6 +622,7 @@ class Glm4MoeSparseMoeBlock(nn.Module):
 
         current_stream.wait_stream(self.alt_stream)
         final_hidden_states += shared_output
+        final_hidden_states = reduce_moe_output(final_hidden_states)
         return final_hidden_states
 
     def forward_normal(
@@ -629,6 +648,7 @@ class Glm4MoeSparseMoeBlock(nn.Module):
                 final_hidden_states_out = torch.empty_like(final_hidden_states)
             torch.add(final_hidden_states, shared_output, out=final_hidden_states_out)
             final_hidden_states = final_hidden_states_out
+        final_hidden_states = reduce_moe_output(final_hidden_states)
         return final_hidden_states
 
     def forward_deepep(
@@ -656,6 +676,10 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             topk_output = self.topk(
                 hidden_states,
                 router_logits,
+                num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+                expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
+                    layer_id=self.layer_id,
+                ),
             )
         else:
             topk_output = self.topk.empty_topk_output(hidden_states.device)
@@ -667,16 +691,16 @@ class Glm4MoeSparseMoeBlock(nn.Module):
         if enable_npu_dual_stream:
             wait_share_stream()
 
-        fused_in_topk = is_routed_scaling_factor_fused_in_topk(self.topk.topk_config)
         if shared_output is not None:
             x = shared_output
-            if fused_in_topk:
+            if self.experts.should_fuse_routed_scaling_factor_in_topk:
                 x.add_(final_hidden_states)
             else:
                 x.add_(final_hidden_states, alpha=self.routed_scaling_factor)
             final_hidden_states = x
-        elif not fused_in_topk:
-            final_hidden_states *= self.routed_scaling_factor
+        else:
+            if not self.experts.should_fuse_routed_scaling_factor_in_topk:
+                final_hidden_states *= self.routed_scaling_factor
 
         return final_hidden_states
 
@@ -685,6 +709,82 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             return self.shared_experts(hidden_states)
         else:
             return None
+
+    def op_gate(self, state):
+        if is_non_idle_and_non_empty(
+            state.forward_batch.forward_mode, state.hidden_states_mlp_input
+        ):
+            # router_logits: (num_tokens, n_experts)
+            state.router_logits = self.gate(state.hidden_states_mlp_input)
+        else:
+            state.router_logits = None
+
+    def op_select_experts(self, state):
+        router_logits = state.pop("router_logits")
+        hidden_states = state.hidden_states_mlp_input
+
+        if router_logits is not None:
+            with get_global_expert_distribution_recorder().with_current_layer(
+                self.layer_id
+            ):
+                state.topk_output = self.topk(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    num_token_non_padded=state.forward_batch.moe_num_token_non_padded(),
+                    expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
+                        layer_id=self.layer_id,
+                    ),
+                )
+        else:
+            state.topk_output = self.topk.empty_topk_output(hidden_states.device)
+
+    def op_dispatch_a(self, state):
+        if self.ep_size > 1:
+            self.experts.dispatcher.dispatch_a(
+                hidden_states=state.hidden_states_mlp_input,
+                topk_output=state.pop("topk_output"),
+                tbo_subbatch_index=state.get("tbo_subbatch_index"),
+            )
+
+    def op_dispatch_b(self, state):
+        if self.ep_size > 1:
+            with get_global_expert_distribution_recorder().with_current_layer(
+                self.layer_id
+            ):
+                state.dispatch_output = self.experts.dispatcher.dispatch_b(
+                    tbo_subbatch_index=state.get("tbo_subbatch_index"),
+                )
+
+    def op_experts(self, state):
+        state.combine_input = self.experts.run_moe_core(
+            dispatch_output=state.dispatch_output,
+        )
+
+    def op_combine_a(self, state):
+        if self.ep_size > 1:
+            self.experts.dispatcher.combine_a(
+                combine_input=state.pop("combine_input"),
+                tbo_subbatch_index=state.get("tbo_subbatch_index"),
+            )
+            state.pop("dispatch_output")
+
+    def op_combine_b(self, state):
+        if self.ep_size > 1:
+            state.hidden_states_after_combine = self.experts.dispatcher.combine_b(
+                tbo_subbatch_index=state.get("tbo_subbatch_index"),
+            )
+
+    def op_output(self, state):
+        final_hidden_states = state.pop("hidden_states_after_combine")
+
+        if (shared_output := state.pop("shared_output")) is not None:
+            x = shared_output
+            x.add_(final_hidden_states, alpha=self.routed_scaling_factor)
+            final_hidden_states = x
+        else:
+            final_hidden_states *= self.routed_scaling_factor
+
+        state.hidden_states_mlp_output = final_hidden_states
 
 
 class Glm4MoeDecoderLayer(nn.Module):
@@ -734,8 +834,9 @@ class Glm4MoeDecoderLayer(nn.Module):
             alt_stream=alt_stream,
         )
 
-        attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn)
-        self.is_layer_sparse = ffn.sparse
+        self.is_layer_sparse = self._is_layer_sparse(layer_id, is_nextn=is_nextn)
+        is_previous_layer_sparse = self._is_layer_sparse(layer_id - 1, is_nextn=False)
+        is_next_layer_sparse = self._is_layer_sparse(layer_id + 1, is_nextn=False)
 
         if self.is_layer_sparse:
             self.mlp = Glm4MoeSparseMoeBlock(
@@ -746,15 +847,18 @@ class Glm4MoeDecoderLayer(nn.Module):
                 alt_stream=alt_stream,
             )
         else:
-            mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
+            if enable_moe_dense_fully_dp():
+                mlp_tp_rank, mlp_tp_size = 0, 1
+            else:
+                mlp_tp_rank, mlp_tp_size = None, None
             self.mlp = Glm4MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix),
-                parallel_group=mlp_parallel_group,
-                reduce_results=False,
+                tp_rank=mlp_tp_rank,
+                tp_size=mlp_tp_size,
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -762,9 +866,21 @@ class Glm4MoeDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
-        self.attn_boundary, self.ffn_boundary = append_stages(
-            (attn, self.input_layernorm),
-            (ffn, self.post_attention_layernorm),
+        self.attn_boundary, self.ffn_boundary = make_stages(
+            (declare_attn(), self.input_layernorm),
+            (
+                declare_ffn(
+                    sparse=self.is_layer_sparse,
+                    next_sparse=is_next_layer_sparse,
+                ),
+                self.post_attention_layernorm,
+            ),
+            previous=declare_ffn(
+                sparse=is_previous_layer_sparse, next_sparse=self.is_layer_sparse
+            )
+            if layer_id != 0
+            else None,
+            terminal=layer_id == (1 if is_nextn else config.num_hidden_layers) - 1,
         )
 
         # Detect if QKV uses aiter FP8 per-token quant so we can fuse
@@ -812,29 +928,10 @@ class Glm4MoeDecoderLayer(nn.Module):
             self.self_attn.qkv_proj, "attn"
         )
 
-    @classmethod
-    def stage_facts(
-        cls, config: PretrainedConfig, layer_id: int, is_nextn: bool = False
-    ):
-        """The stages the layer at ``layer_id`` declares, from the config: the
-        model's shared declaration function (see make_layers)."""
-        return (
-            declare_attn(),
-            declare_ffn(
-                sparse=cls._is_layer_sparse(config, layer_id, is_nextn=is_nextn),
-                next_layer_sparse=cls._is_layer_sparse(
-                    config, layer_id + 1, is_nextn=False
-                ),
-            ),
-        )
-
-    @staticmethod
-    def _is_layer_sparse(
-        config: PretrainedConfig, layer_id: int, is_nextn: bool
-    ) -> bool:
+    def _is_layer_sparse(self, layer_id: int, is_nextn: bool) -> bool:
         return is_nextn or (
-            config.n_routed_experts is not None
-            and layer_id >= config.first_k_dense_replace
+            self.config.n_routed_experts is not None
+            and layer_id >= self.config.first_k_dense_replace
         )
 
     def forward(
@@ -849,7 +946,7 @@ class Glm4MoeDecoderLayer(nn.Module):
             hidden_states,
             forward_batch,
             quant_format=self.attn_quant_format,
-            capture=capture_output,
+            capture_output=capture_output,
         )
 
         hidden_states = self.self_attn(
@@ -861,10 +958,59 @@ class Glm4MoeDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
-        hidden_states = self.mlp(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        with self.ffn_boundary.exit(forward_batch) as ffn_exit:
+            hidden_states = self.mlp(hidden_states, forward_batch)
+        hidden_states = ffn_exit.finish(hidden_states)
 
         return hidden_states
+
+    def op_comm_prepare_attn(
+        self,
+        state,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        tbo_subbatch_index: Optional[int] = None,
+    ):
+        state.hidden_states_after_comm_pre_attn = self.attn_boundary.prepare(
+            hidden_states, forward_batch
+        )
+        state.update(
+            dict(
+                forward_batch=forward_batch,
+                positions=positions,
+                tbo_subbatch_index=tbo_subbatch_index,
+            )
+        )
+
+    def op_comm_prepare_mlp(self, state):
+        hidden_states = self.attn_boundary.finish(
+            state.pop("hidden_states_after_attn"), state.forward_batch
+        )
+        state.hidden_states_mlp_input = self.ffn_boundary.prepare(
+            hidden_states, state.forward_batch
+        )
+
+    def op_comm_postprocess_layer(self, state):
+        hidden_states = self.ffn_boundary.postprocess(
+            state.pop("hidden_states_mlp_output"), state.forward_batch
+        )
+
+        output = dict(
+            positions=state.positions,
+            hidden_states=hidden_states,
+            forward_batch=state.forward_batch,
+            tbo_subbatch_index=state.tbo_subbatch_index,
+        )
+
+        state.clear(
+            expect_keys={
+                "positions",
+                "forward_batch",
+                "tbo_subbatch_index",
+            }
+        )
+        return output
 
 
 class Glm4MoeModel(nn.Module):
@@ -895,7 +1041,7 @@ class Glm4MoeModel(nn.Module):
             self.pp_group.rank_in_group,
             self.pp_group.world_size,
         )
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
+        self.layers, self.start_layer, self.end_layer = make_layers(
             config.num_hidden_layers,
             lambda idx, prefix: Glm4MoeDecoderLayer(
                 layer_id=idx,
@@ -905,8 +1051,9 @@ class Glm4MoeModel(nn.Module):
                 prefix=prefix,
                 alt_stream=self.alt_stream,
             ),
+            pp_rank=self.pp_group.rank_in_group,
+            pp_size=self.pp_group.world_size,
             prefix=add_prefix("layers", prefix),
-            stage_facts=lambda idx: Glm4MoeDecoderLayer.stage_facts(config, idx),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(self.embed_dim, eps=config.rms_norm_eps)
@@ -976,7 +1123,7 @@ class Glm4MoeModel(nn.Module):
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
-                hidden_states = residual_batch.final_norm(
+                hidden_states = residual_batch.norm(
                     hidden_states, forward_batch, self.norm
                 )
         if len(aux_hidden_states) == 0:
@@ -994,9 +1141,10 @@ class Glm4MoeForCausalLM(nn.Module):
         nn.Module.__init__(self)
         self.pp_group = get_parallel().pp_group
         self.config = config
+        self.tp_size = get_parallel().tp_size
         self.quant_config = quant_config
-        # The weight loader reads this after the build.
-        self.num_fused_shared_experts = get_num_fused_shared_experts()
+        self.num_fused_shared_experts = 0
+        self.determine_num_fused_shared_experts()
         self.model = Glm4MoeModel(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -1033,10 +1181,11 @@ class Glm4MoeForCausalLM(nn.Module):
             return "GLM-4.5 W4AFP8 model uses different quant method for routed experts and shared experts."
         return None
 
-    @classmethod
-    def num_fusable_shared_experts(cls, hf_config) -> int:
-        """Shared experts fused as routed slots when fusion is on."""
-        return hf_config.n_shared_experts or 0
+    def determine_num_fused_shared_experts(self):
+        # The decision was installed by the loader; this only reads it.
+        self.num_fused_shared_experts = (
+            0 if is_shared_experts_fusion_disabled() else self.config.n_shared_experts
+        )
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
@@ -1288,22 +1437,8 @@ class Glm4MoeForCausalLM(nn.Module):
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
     fused_shared_experts_architecture = "GlmMoeDsaForCausalLM"
 
-    @classmethod
-    def num_fusable_shared_experts(cls, hf_config) -> int:
-        # The GLM target Gluon kernels consume the rank-local appended shared
-        # expert directly. Keep the generic DeepSeek Gluon+EP guard scoped to
-        # models whose kernels have not implemented that ABI.
-        return hf_config.n_shared_experts or 0
-
-    def precompile_kernels_after_loading(self) -> None:
-        if precompile_sm107_splitk_tactics():
-            logger.info("Precompiled SM107 BF16 split-K GEMM tactics for GLM-5")
-
 
 class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
-    # ModelConfig rewrites a GLM draft's architecture to this class's own name,
-    # so the inherited DeepSeek name would never match what the gate compares.
-    fused_shared_experts_architecture = "GlmMoeDsaForCausalLMNextN"
     # GLM-5.2's MTP layer index differs from DeepSeek's (61), so the inherited
     # substr mapping would wrongly rewrite GLM's real layer-61 weights.
     # exclude_layers remapping for the MTP layer is handled explicitly in
@@ -1311,23 +1446,6 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
     hf_to_sglang_mapper = WeightsMapper()
 
     _NEXTN_SPEC_WEIGHT_NAMES = ("shared_head.norm", "eh_proj", "enorm", "hnorm")
-
-    @classmethod
-    def num_fusable_shared_experts(cls, hf_config) -> int:
-        # The Gluon draft kernel keeps the BF16 shared expert native. Pin the
-        # model-level loader decision as well as the layer-level decision so
-        # the checkpoint remap cannot append it to the routed expert bank.
-        if get_moe_runner_backend().is_gluon():
-            return 0
-        return super().num_fusable_shared_experts(hf_config)
-
-    @classmethod
-    def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
-        # The PTPC cast only rewrites routed experts, so the shared expert never
-        # matches the FP8 per-channel slot it would be fused into.
-        if should_apply_glm_nextn_moe_ptpc(quant_config, hf_config.num_hidden_layers):
-            return "GLM NextN PTPC does not support shared experts fusion."
-        return super().shared_experts_fusion_disable_reason(hf_config, quant_config)
 
     @classmethod
     def _map_mtp_ckpt_name(cls, name: str, layer_prefix: str) -> str:
@@ -1417,22 +1535,16 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
         if not mtp_excluded:
             return quant_config
 
-        apply_ptpc = should_apply_glm_nextn_moe_ptpc(
-            quant_config, config.num_hidden_layers
-        )
-        routed_experts_prefix = "model.decoder.mlp.experts."
         names = set(quant_config.exclude_layers)
         for name in mtp_excluded:
-            mapped = self._map_mtp_ckpt_name(name, layer_prefix)
-            # Keep checkpoint excludes for the loader, but let the converted
-            # runtime experts use the PTPC scheme below.
-            if apply_ptpc and mapped.startswith(routed_experts_prefix):
-                continue
-            names.add(mapped)
+            names.add(self._map_mtp_ckpt_name(name, layer_prefix))
 
-        # Match the runtime scheme to the weight-loader cast; otherwise keep
-        # the checkpoint's BF16 routed experts excluded.
-        if apply_ptpc:
+        # Fused routed experts are queried by the coarse module prefix
+        # "model.decoder.mlp.experts", which expanded per-expert leaf excludes
+        # do not match. So that module needs its own entry: bf16 as in the
+        # checkpoint, or the scheme matching the on-load PTPC-FP8 cast.
+        # Same gate as the weight-loader cast (Quark-excluded = bf16 in ckpt).
+        if should_apply_glm_nextn_moe_ptpc(quant_config, config.num_hidden_layers):
             mtp_layer_quant_config = quant_config.quant_config.setdefault(
                 "layer_quant_config", {}
             )

@@ -22,18 +22,11 @@ from sglang.srt.distributed import (
     GroupCoordinator,
     attention_tensor_model_parallel_all_reduce,
     attention_tensor_model_parallel_quant_all_reduce,
-    tensor_model_parallel_all_reduce,
-    tensor_model_parallel_quant_all_reduce,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
-from sglang.srt.layers.cp.utils import (
-    cp_gather_full_sequence_states,
-    cp_shard_hidden_states,
-)
 from sglang.srt.layers.dp_attention import (
-    attn_cp_reduce_scatter_tensor,
     attn_tp_all_gather_into_tensor,
     attn_tp_reduce_scatter_tensor,
     dp_gather_partial,
@@ -48,20 +41,20 @@ from sglang.srt.layers.dp_attention import (
     moe_cp_all_gather_into_tensor,
 )
 from sglang.srt.layers.layer_boundary.adapters.attention import (
-    attn_tp_gather,
-    attn_tp_slice,
+    _redistribute_from_attn_tp_shards,
+    _redistribute_to_attn_tp_shards,
+)
+from sglang.srt.layers.layer_boundary.adapters.context_parallel import (
+    dsa_cp_reduce_scatter_hidden_states,
 )
 from sglang.srt.layers.layer_boundary.layout import (
     Layout,
-    SumGroup,
     TokenAxis,
     _cp_shard_token_rows,
-    _sum_group,
     moe_cp_gathered_rows,
 )
-from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
-from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
-from sglang.srt.layers.moe.utils import sum_post_experts_output
+from sglang.srt.layers.layer_boundary.residual import StageUpdate
+from sglang.srt.layers.layer_boundary.residual.add_norm import ADD
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_exec, get_parallel
 
@@ -96,27 +89,10 @@ def tp_slice(hidden_states, residual):
     return hidden_states, residual
 
 
-class GatheredInput:
-    """A stage input its read already gathered over attention TP, which the
-    entry's gather then passes on as it is."""
-
-    __slots__ = ("value",)
-
-    def __init__(self, value: torch.Tensor):
-        self.value = value
-
-
-def attn_tp_gather_input(
+def gather_attention_tp(
     hidden_states: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
     forward_batch: ForwardBatch,
-    gather: Optional[Callable] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-    """Gather a stage input from this rank's attention-TP slice of the rows,
-    trying the stage's ``gather`` first for a single tensor (see
-    attn_tp_gather_with); an input its read already gathered (GatheredInput)
-    passes through."""
-    if isinstance(hidden_states, GatheredInput):
-        return hidden_states.value
     parallel = get_parallel()
     if isinstance(hidden_states, tuple):
         gathered_hidden_states = []
@@ -140,10 +116,10 @@ def attn_tp_gather_input(
             gathered_hidden_states.append(output)
         return tuple(gathered_hidden_states)
 
-    return attn_tp_gather_with(hidden_states, gather)
+    return _redistribute_from_attn_tp_shards(hidden_states)
 
 
-def attn_tp_reduce_scatter(
+def _reduce_and_redistribute_output_to_attn_tp_shards(
     hidden_states: torch.Tensor,
 ) -> torch.Tensor:
     parallel = get_parallel()
@@ -154,17 +130,7 @@ def attn_tp_reduce_scatter(
     return local_hidden_states
 
 
-def attn_cp_interleave_reduce_scatter(hidden_states: torch.Tensor):
-    """Sum rank-major output onto each rank's equal, padded interleave shard."""
-    cp_size = get_parallel().attn_cp_size
-    cp_rank = get_parallel().attn_cp_rank
-    input_hidden_states = hidden_states
-    hidden_states = hidden_states.tensor_split(cp_size)[cp_rank]
-    attn_cp_reduce_scatter_tensor(hidden_states, input_hidden_states)
-    return hidden_states
-
-
-def moe_cp_gather(
+def _redistribute_input_to_moe_cp(
     hidden_states: torch.Tensor, rows: List[int], moe_cp_size: int
 ) -> torch.Tensor:
     # Zigzag split can produce unequal token counts across CP ranks
@@ -184,29 +150,7 @@ def moe_cp_gather(
     return output
 
 
-def cp_gather_in_token_order(
-    hidden_states: torch.Tensor, forward_batch: ForwardBatch
-) -> torch.Tensor:
-    """This rank's CP shard to the whole sequence in token order, without the
-    shards' padding."""
-    return cp_gather_full_sequence_states(hidden_states, forward_batch)
-
-
-def cp_take_back_in_token_order(
-    hidden_states: torch.Tensor,
-    residual: torch.Tensor,
-    forward_batch: ForwardBatch,
-    *,
-    group: Optional[SumGroup],
-):
-    """The whole sequence in token order back to this rank's CP shard,
-    completing the sum it owes over ``group`` first."""
-    if group is not None:
-        hidden_states = _sum_group(group).all_reduce(hidden_states)
-    return cp_shard_hidden_states(hidden_states, forward_batch), residual
-
-
-def attn_tp_all_reduce(
+def _mlp_input_reduce_output(
     hidden_states: torch.Tensor, forward_batch: ForwardBatch, may_quantize: bool = True
 ) -> torch.Tensor:
     if (
@@ -218,35 +162,7 @@ def attn_tp_all_reduce(
     return attention_tensor_model_parallel_all_reduce(hidden_states)
 
 
-def sum_output(
-    hidden_states: torch.Tensor,
-    group: SumGroup,
-    forward_batch: ForwardBatch,
-    *,
-    may_quantize: bool,
-) -> torch.Tensor:
-    """Complete the sum an output owes over ``group`` on the rows it is on."""
-    parallel = get_parallel()
-    if group is SumGroup.ATTN_TP:
-        if parallel.attn_tp_size == 1:
-            return hidden_states
-        return attn_tp_all_reduce(hidden_states, forward_batch, may_quantize)
-    if group is SumGroup.TP:
-        if parallel.tp_size == 1:
-            return hidden_states
-        if (
-            may_quantize
-            and not forward_batch.forward_mode.is_decode_or_idle()
-            and get_exec().comm.enable_quant_communications
-        ):
-            return tensor_model_parallel_quant_all_reduce(hidden_states)
-        return tensor_model_parallel_all_reduce(hidden_states)
-    if group is SumGroup.MOE_OUTPUT:
-        return sum_post_experts_output(hidden_states)
-    raise ValueError(f"unsupported output sum group: {group!r}")
-
-
-def dp_gather(
+def _redistribute_input_to_dp(
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[List[int]] = None,
@@ -258,7 +174,7 @@ def dp_gather(
     return global_hidden_states
 
 
-def dp_gather_sum(
+def _reduce_and_redistribute_output_to_dp(
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[List[int]] = None,
@@ -282,18 +198,30 @@ def move_rows(
     gathered, cut = rows.sharded - to.sharded, to.sharded - rows.sharded
     if (gathered and cut) or TokenAxis.ATTN_CP in gathered | cut:
         raise NotImplementedError(f"{rows=} {to=}")
-    if TokenAxis.ATTN_TP in gathered:
-        hidden_states = attn_tp_gather(hidden_states)
+    if TokenAxis.ATTN_TP_SCATTER in gathered:
+        hidden_states = _redistribute_from_attn_tp_shards(hidden_states)
     if TokenAxis.ATTN_DP in gathered:
-        hidden_states = dp_gather(hidden_states, forward_batch)
+        hidden_states = _redistribute_input_to_dp(hidden_states, forward_batch)
     if TokenAxis.ATTN_DP in cut:
-        hidden_states = to_dp_local(_dp_scatter_step, forward_batch, hidden_states)
-    if TokenAxis.ATTN_TP in cut:
+        hidden_states = _to_local_tokens(
+            _redistribute_output, forward_batch, hidden_states
+        )
+    if TokenAxis.ATTN_TP_SCATTER in cut:
         parallel = get_parallel()
         hidden_states = hidden_states.tensor_split(parallel.attn_tp_size)[
             parallel.attn_tp_rank
         ]
     return hidden_states
+
+
+def _tp_all_gather_scattered_rows(
+    hidden_states: torch.Tensor, forward_batch: ForwardBatch
+) -> torch.Tensor:
+    # Input-scattered attention keeps the same number of tokens on every TP rank.
+    total_tokens = forward_batch.input_ids.shape[0]
+    output = hidden_states.new_empty((total_tokens, hidden_states.shape[-1]))
+    get_parallel().tp_group.all_gather_into_tensor(output, hidden_states)
+    return output
 
 
 def _dp_scatter_group() -> GroupCoordinator:
@@ -303,7 +231,7 @@ def _dp_scatter_group() -> GroupCoordinator:
     return parallel.attn_tp_group
 
 
-def dp_reduce_scatterv(
+def _reduce_and_redistribute_output_varlen(
     local_hidden_states: torch.Tensor,
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
@@ -315,7 +243,7 @@ def dp_reduce_scatterv(
     )
 
 
-def dp_reduce_scatter(
+def _reduce_and_redistribute_output_max_len(
     local_hidden_states: torch.Tensor,
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
@@ -323,7 +251,7 @@ def dp_reduce_scatter(
     dp_reduce_scatter_tensor(local_hidden_states, hidden_states)
 
 
-def _dp_scatter_step(
+def _redistribute_output(
     local_hidden_states: torch.Tensor,
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch,
@@ -331,7 +259,9 @@ def _dp_scatter_step(
     dp_scatter(local_hidden_states, hidden_states, forward_batch)
 
 
-def moe_cp_take_back(hidden_states: torch.Tensor, rows: List[int]) -> torch.Tensor:
+def _redistribute_output_from_moe_cp(
+    hidden_states: torch.Tensor, rows: List[int]
+) -> torch.Tensor:
     moe_cp_rank = get_moe_cp_rank()
     # The allgather was padded to max_tokens_per_rank (equal chunks).
     # Extract this rank's actual (non-padded) tokens from its chunk.
@@ -342,7 +272,7 @@ def moe_cp_take_back(hidden_states: torch.Tensor, rows: List[int]) -> torch.Tens
     ).contiguous()
 
 
-def to_dp_local(
+def _to_local_tokens(
     step: Callable[[torch.Tensor, torch.Tensor, ForwardBatch], None],
     forward_batch: ForwardBatch,
     hidden_states: torch.Tensor,
@@ -352,50 +282,43 @@ def to_dp_local(
     return local_hidden_states
 
 
-def all_reduce_to_dp_local(
+def _all_reduce_then_to_local_tokens(
     group: GroupCoordinator, forward_batch: ForwardBatch, hidden_states: torch.Tensor
 ) -> torch.Tensor:
-    return to_dp_local(_dp_scatter_step, forward_batch, group.all_reduce(hidden_states))
+    return _to_local_tokens(
+        _redistribute_output, forward_batch, group.all_reduce(hidden_states)
+    )
 
 
-def keep_output(
+def identity_output(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     forward_batch: ForwardBatch,
+    **kwargs,
 ):
     return hidden_states, residual
 
 
-def update_attn_tp_gather_output(
+def update_and_gather(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     forward_batch: ForwardBatch,
-    update: ResidualUpdate = PLAIN_ADD,
-    gather: Optional[Callable] = None,
+    update: StageUpdate = ADD,
+    **kwargs,
 ):
-    """Write the output into the residual on this rank's slice, then gather it
-    over attention TP (see attn_tp_gather_with)."""
     hidden_states = update.update(hidden_states, residual)
-    return attn_tp_gather_with(hidden_states, gather), None
+    return _redistribute_from_attn_tp_shards(hidden_states), None
 
 
-def attn_tp_gather_with(
-    hidden_states: torch.Tensor, gather: Optional[Callable]
-) -> torch.Tensor:
-    """Gather this rank's attention-TP slice of the rows into all of them: in
-    the stage's own ``gather`` when it takes the batch, else the boundary's."""
-    gathered = gather(hidden_states) if gather is not None else None
-    return attn_tp_gather(hidden_states) if gathered is None else gathered
-
-
-def residual_slice_output(
+def output_on_residual_shard(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     forward_batch: ForwardBatch,
     *,
     sums: bool,
     gathers_back: bool,
-    update: ResidualUpdate,
+    update: StageUpdate,
+    **kwargs,
 ):
     """Bring the FFN output onto the slice of the rows the residual is on:
     a reduce-scatter that also completes its sum when ``sums``, else this
@@ -416,19 +339,20 @@ def residual_slice_output(
     return hidden_states, None
 
 
-def attn_tp_slice_output(
+def scatter_output(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     forward_batch: ForwardBatch,
 ):
     assert residual is None, "not yet handled residual!=None"
-    return attn_tp_slice(hidden_states), None
+    return _redistribute_to_attn_tp_shards(hidden_states), None
 
 
-def attn_cp_take_back_output(
+def take_back_attention_cp_shard(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     forward_batch: ForwardBatch,
+    **kwargs,
 ):
     """DSA and MLA CP: this rank's shard of a complete output gathered in
     equal shards over the attention-CP group."""
@@ -437,20 +361,22 @@ def attn_cp_take_back_output(
     return shard, residual
 
 
-def attn_cp_reduce_scatter_output(
+def reduce_scatter_over_cp(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     forward_batch: ForwardBatch,
+    **kwargs,
 ):
     """DSA and MLA CP: sum the FFN output over the attention-CP group and
     keep this rank's shard."""
-    return attn_cp_interleave_reduce_scatter(hidden_states), residual
+    return dsa_cp_reduce_scatter_hidden_states(hidden_states), residual
 
 
-def dp_cp_take_back_output(
+def take_back_cp_shard(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     forward_batch: ForwardBatch,
+    **kwargs,
 ):
     """This rank's CP shard of the rows the DP gather put in its DP group's
     slot, at the shard's padded length with the padding zeroed."""
@@ -467,26 +393,31 @@ def dp_cp_take_back_output(
     return local_hidden_states, residual
 
 
-def moe_cp_take_back_output(
+def scatter_moe_cp_output(
     hidden_states: torch.Tensor,
     residual: torch.Tensor,
     forward_batch: ForwardBatch,
+    **kwargs,
 ):
     """Return a MoE output computed on the MoE-CP-gathered rows to this rank's attention rows.
 
-    Once the exit has completed the MoE output's sum, all ranks in the moe_cp
-    group hold the full MoE result for all cp_per_moe token chunks. We simply
-    slice out this rank's CP-local portion.
+    After moe_tensor_model_parallel_all_reduce (which runs unconditionally since
+    mlp_reduce_scatter=False for this path), all ranks in the moe_cp group hold the
+    full MoE result for all cp_per_moe token chunks. We simply slice out this rank's
+    CP-local portion.
 
     If DP>1, further scatter back to the local DP slice.
     """
     # Only scatter back during prefill; decode was never allgathered so no-op.
-    # CP extend has non-zero tokens per rank, and decode skips this path.
+    # Safe w.r.t. empty tensors: same reasoning as _mlp_input_gather_moe_cp
+    # — CP extend always has non-zero tokens per rank, and decode skips this path.
     rows = moe_cp_gathered_rows(forward_batch)
     if rows is not None:
-        hidden_states = moe_cp_take_back(hidden_states, rows)
+        hidden_states = _redistribute_output_from_moe_cp(hidden_states, rows)
 
     if get_parallel().attn_dp_size > 1:
-        hidden_states = to_dp_local(_dp_scatter_step, forward_batch, hidden_states)
+        hidden_states = _to_local_tokens(
+            _redistribute_output, forward_batch, hidden_states
+        )
 
     return hidden_states, residual

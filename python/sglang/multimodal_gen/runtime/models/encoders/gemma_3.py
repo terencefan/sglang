@@ -27,7 +27,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 )
 from sglang.multimodal_gen.runtime.models.encoders.base import (
     EncoderTensorParallelMixin,
-    get_attention_head_partition,
 )
 from sglang.multimodal_gen.runtime.utils.common import add_prefix
 from sglang.srt.models.siglip import SiglipVisionModel
@@ -37,36 +36,6 @@ logger = logging.getLogger(__name__)
 
 def get_attention_sliding_window_size(config):
     return config.sliding_window - 1
-
-
-def _load_with_shard_id(
-    weight_loader, param, loaded_weight: torch.Tensor, shard_id
-) -> None:
-    """Try the supplied shard ID, then its equivalent q/k/v or integer form."""
-    try:
-        weight_loader(param, loaded_weight, shard_id)
-        return
-    except (AssertionError, TypeError):
-        pass
-
-    if isinstance(shard_id, str):
-        mapping = {"q": 0, "k": 1, "v": 2}
-        if shard_id in mapping:
-            weight_loader(param, loaded_weight, mapping[shard_id])
-            return
-        if shard_id.isdigit():
-            weight_loader(param, loaded_weight, int(shard_id))
-            return
-    elif isinstance(shard_id, int):
-        mapping = {0: "q", 1: "k", 2: "v"}
-        if shard_id in mapping:
-            weight_loader(param, loaded_weight, mapping[shard_id])
-            return
-
-    raise TypeError(
-        f"Unsupported shard_id={shard_id!r} for weight_loader={weight_loader} "
-        f"(param={getattr(param, 'name', '<param>')})."
-    )
 
 
 class Gemma3RMSNorm(nn.Module):
@@ -147,10 +116,14 @@ class Gemma3Attention(nn.Module):
         self.hidden_size = hidden_size
         tp_size = get_tp_world_size()
         self.total_num_heads = num_heads
+        assert self.total_num_heads % tp_size == 0
+        self.num_heads = self.total_num_heads // tp_size
         self.total_num_kv_heads = num_kv_heads
-        self.num_heads, self.num_kv_heads = get_attention_head_partition(
-            num_heads, num_kv_heads, tp_size
-        )
+        if self.total_num_kv_heads >= tp_size:
+            assert self.total_num_kv_heads % tp_size == 0
+        else:
+            assert tp_size % self.total_num_kv_heads == 0
+        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
 
         self.head_dim = getattr(
             config.text_config, "head_dim", self.hidden_size // self.total_num_heads
@@ -251,6 +224,17 @@ class Gemma3Attention(nn.Module):
             rope_scaling=rope_scaling,
             is_neox_style=True,
         )
+
+        # Local Attention not support attention mask, we use global attention instead.
+        # self.attn = LocalAttention(
+        #     self.num_heads,
+        #     self.head_dim,
+        #     self.num_kv_heads,
+        #     softmax_scale=self.scaling,
+        #     causal=True,
+        #     supported_attention_backends=config._supported_attention_backends,
+        #     window_size=self.window_size,
+        # )
 
         # Gemma3 adds normalization for q and k
         self.q_norm = Gemma3RMSNorm(
@@ -443,6 +427,21 @@ class Gemma3DecoderLayer(nn.Module):
         return hidden_states, None
 
 
+class Gemma3TextScaledWordEmbedding(nn.Embedding):
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        padding_idx: int,
+        embed_scale: Optional[float] = 1.0,
+    ):
+        super().__init__(num_embeddings, embedding_dim, padding_idx)
+        self.embed_scale = embed_scale
+
+    def forward(self, input_ids: torch.Tensor):
+        return super().forward(input_ids) * self.embed_scale
+
+
 class Gemma3MultiModalProjector(nn.Module):
     """Projector for Gemma3 multimodal."""
 
@@ -594,6 +593,43 @@ class Gemma3TextModel(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
+        def _load_with_shard_id(
+            weight_loader, param, loaded_weight: torch.Tensor, shard_id
+        ) -> None:
+            """Call param.weight_loader with best-effort shard_id normalization.
+
+            Different fused-QKV implementations expect different shard_id types:
+            - Some expect strings: "q"/"k"/"v"
+            - Some expect integer indices: 0/1/2
+            We try the provided shard_id first, then fall back between str/int forms.
+            """
+            try:
+                weight_loader(param, loaded_weight, shard_id)
+                return
+            except (AssertionError, TypeError):
+                pass
+
+            # Fall back between common representations.
+            if isinstance(shard_id, str):
+                mapping = {"q": 0, "k": 1, "v": 2}
+                if shard_id in mapping:
+                    weight_loader(param, loaded_weight, mapping[shard_id])
+                    return
+                if shard_id.isdigit():
+                    weight_loader(param, loaded_weight, int(shard_id))
+                    return
+            elif isinstance(shard_id, int):
+                mapping = {0: "q", 1: "k", 2: "v"}
+                if shard_id in mapping:
+                    weight_loader(param, loaded_weight, mapping[shard_id])
+                    return
+
+            # Re-raise with a clearer message.
+            raise TypeError(
+                f"Unsupported shard_id={shard_id!r} for weight_loader={weight_loader} "
+                f"(param={getattr(param, 'name', '<param>')})."
+            )
+
         stacked_params_mapping = getattr(
             getattr(self.config, "arch_config", object()),
             "stacked_params_mapping",
@@ -671,16 +707,19 @@ class Gemma3ForConditionalGeneration(
         self.quant_config = quant_config
         self.text_config = config.text_config
 
-        # Vision Tower
-        self.vision_tower = SiglipVisionModel(
-            config=config.vision_config,
-            qkv_backend="sdpa",
-            quant_config=quant_config,
-            prefix=add_prefix("vision_tower", prefix),
+        # Diffusion uses Gemma3 as a text encoder. Avoid constructing the
+        # unused vision tower unless image understanding is requested.
+        self.enable_image_understanding = getattr(
+            config, "enable_image_understanding", True
         )
-
-        # Projector
-        self.multi_modal_projector = Gemma3MultiModalProjector(config)
+        if self.enable_image_understanding:
+            self.vision_tower = SiglipVisionModel(
+                config=config.vision_config,
+                qkv_backend="sdpa",
+                quant_config=quant_config,
+                prefix=add_prefix("vision_tower", prefix),
+            )
+            self.multi_modal_projector = Gemma3MultiModalProjector(config)
 
         # Text Model
         self.language_model = Gemma3TextModel(config)
@@ -698,7 +737,7 @@ class Gemma3ForConditionalGeneration(
         n_image_tokens = int(special_image_mask.sum().item())
         special_image_mask = special_image_mask.unsqueeze(-1).expand_as(inputs_embeds)
         n_image_features = int(image_features.shape[0] * image_features.shape[1])
-        if n_image_tokens != n_image_features:
+        if inputs_embeds[special_image_mask].numel() != image_features.numel():
             raise ValueError(
                 f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
             )
@@ -725,6 +764,11 @@ class Gemma3ForConditionalGeneration(
         inputs_embeds = self.language_model.get_input_embeddings(llm_input_ids)
 
         if pixel_values is not None:
+            if not self.enable_image_understanding:
+                raise ValueError(
+                    "pixel_values were provided, but Gemma3 vision tower is disabled. "
+                    "Set enable_image_understanding=True for multimodal Gemma3 usage."
+                )
             if pixel_values.dim() == 5:
                 pixel_values = pixel_values.reshape(
                     -1,
@@ -760,8 +804,45 @@ class Gemma3ForConditionalGeneration(
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters())
 
+        def _load_with_shard_id(
+            weight_loader, param, loaded_weight: torch.Tensor, shard_id
+        ) -> None:
+            """Call param.weight_loader with best-effort shard_id normalization.
+
+            Different fused-QKV implementations expect different shard_id types:
+            - Some expect strings: "q"/"k"/"v"
+            - Some expect integer indices: 0/1/2
+            We try the provided shard_id first, then fall back between str/int forms.
+            """
+            try:
+                weight_loader(param, loaded_weight, shard_id)
+                return
+            except (AssertionError, TypeError):
+                pass
+
+            # Fall back between common representations.
+            if isinstance(shard_id, str):
+                mapping = {"q": 0, "k": 1, "v": 2}
+                if shard_id in mapping:
+                    weight_loader(param, loaded_weight, mapping[shard_id])
+                    return
+                if shard_id.isdigit():
+                    weight_loader(param, loaded_weight, int(shard_id))
+                    return
+            elif isinstance(shard_id, int):
+                mapping = {0: "q", 1: "k", 2: "v"}
+                if shard_id in mapping:
+                    weight_loader(param, loaded_weight, mapping[shard_id])
+                    return
+
+            raise TypeError(
+                f"Unsupported shard_id={shard_id!r} for weight_loader={weight_loader} "
+                f"(param={getattr(param, 'name', '<param>')})."
+            )
+
         # Separate weights
         language_model_weights: list[tuple[str, torch.Tensor]] = []
+        other_weights: list[tuple[str, torch.Tensor]] = []
 
         for name, loaded_weight in weights:
             # Handle prefix mapping if needed
@@ -897,11 +978,27 @@ class Gemma3ForConditionalGeneration(
 
                 language_model_weights.append((suffix, loaded_weight))
 
+            else:
+                # Fallback for other weights (maybe direct lm_head if not nested?)
+                other_weights.append((name, loaded_weight))
+
         if language_model_weights:
             lm_loaded = self.language_model.load_weights(language_model_weights)
             loaded_params.update({f"language_model.{n}" for n in lm_loaded})
 
         return loaded_params
+
+    def get_attention_sliding_window_size(self):
+        if self.text_config is not None and hasattr(
+            self.text_config, "get_attention_sliding_window_size"
+        ):
+            return self.text_config.get_attention_sliding_window_size()
+        sliding_window = getattr(self.text_config, "sliding_window", None)
+        if sliding_window is None:
+            sliding_window = getattr(self.config, "sliding_window", None)
+        if sliding_window is None:
+            return None
+        return int(sliding_window) - 1
 
 
 EntryClass = Gemma3ForConditionalGeneration

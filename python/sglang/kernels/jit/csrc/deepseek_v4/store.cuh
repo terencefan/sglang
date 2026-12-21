@@ -44,7 +44,7 @@ struct FusedStoreCacheV41Param {
 };
 
 template <typename Float, typename IndicesT, uint32_t kPageBits, bool kUsePDL>
-__global__ void fused_store_flashmla_cache(const __grid_constant__ FusedStoreCacheParam param) {
+__global__ void fused_store_flashmla_cache(const  FusedStoreCacheParam param) {
   using namespace device;
 
   using Paged = deepseek_v4::PagedKV<deepseek_v4::KVLayout::V4, kPageBits>;
@@ -84,7 +84,7 @@ __global__ void fused_store_flashmla_cache(const __grid_constant__ FusedStoreCac
 /// Elements per thread of the V4.1 store (`512 / vec` threads per token): 4 for fp8 rows, 2 for
 /// fp4, whose per-element IEEE divisions spread better over more threads (measured on B200, bs 1..512).
 constexpr uint32_t v41_store_vec_size(deepseek_v4::KVLayout layout) {
-  return deepseek_v4::kv_encoding(layout) == deepseek_v4::KVLayout::V41 ? 4 : 2;
+  return layout == deepseek_v4::KVLayout::V41 ? 4 : 2;
 }
 
 template <
@@ -144,7 +144,7 @@ __global__ void fused_store_flashmla_cache_v41(const __grid_constant__ FusedStor
 }
 
 template <typename Float, typename IndicesT, uint32_t kPageBits, bool kUsePDL>
-__global__ void fused_store_indexer_cache(const __grid_constant__ FusedStoreCacheParam param) {
+__global__ void fused_store_indexer_cache(const  FusedStoreCacheParam param) {
   using namespace device;
 
   /// NOTE: 132 = 128 + 4
@@ -227,7 +227,7 @@ struct FusedStoreCacheFlashMLAKernel {
 
     auto N = SymbolicSize{"num_tokens"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
     TensorMatcher({N, 512})  // input
         .with_dtype<Float>()
         .with_device(device_)
@@ -287,7 +287,7 @@ struct FusedStoreCacheIndexerKernel {
 
     auto N = SymbolicSize{"num_tokens"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
     TensorMatcher({N, 128})  // input
         .with_dtype<Float>()
         .with_device(device_)

@@ -32,7 +32,6 @@ using RouteQuantTraitT = QuantTrait<
     fp8_e4m3_t,
     /*kGroupSize=*/32,
     /*kUe8m0=*/true,
-    /*kPackedScale=*/true,
     /*kRowMajor=*/true,
     /*kAligned=*/true,
     /*kFuseSiluAndMul=*/false>;
@@ -44,7 +43,7 @@ inline constexpr uint32_t kQuantHidden_ = kQuantGroupsPerRow_ * RouteQuantTrait:
 
 template <bool kUsePDL, typename TScore, typename TX>
 __global__ __launch_bounds__(LargeRouterRadixTrait::kBlockSize)  //
-    void route_quant_fused_kernel(const __grid_constant__ RouteQuantFusedParams params) {
+    void route_quant_fused_kernel(const   RouteQuantFusedParams params) {
   const auto M = static_cast<uint32_t>(params.route.M);
   if (blockIdx.x < M) {
     __shared__ typename LargeRouterRadixTrait::Smem smem;
@@ -83,7 +82,7 @@ struct RouteQuantFusedKernel {
     auto N_ = SymbolicSize{"num_experts"};
     auto K_ = SymbolicSize{"topk"};
     auto device = SymbolicDevice{};
-    device.set_options<kDLGPU>();
+    device.set_options<kDLCUDA>();
 
     auto score_dtype = SymbolicDType{};
     TensorMatcher({M_, N_})

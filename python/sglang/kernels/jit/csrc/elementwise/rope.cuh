@@ -114,7 +114,7 @@ template <
     typename QDType,
     typename IdType,
     uint32_t kWorkThreads>
-__global__ void fused_rope_kernel(const __grid_constant__ FusedRopeParams params) {
+__global__ void fused_rope_kernel(const FusedRopeParams params) {
   using namespace device;
 
   constexpr int64_t kCosSinStrideBytes = kRopeDim * sizeof(float);
@@ -174,7 +174,7 @@ template <
     typename QDType,
     typename IdType,
     uint32_t kWorkThreads>
-__global__ void fused_rope_store_kernel(const __grid_constant__ FusedRopeStoreParams params) {
+__global__ void fused_rope_store_kernel(const FusedRopeStoreParams params) {
   using namespace device;
 
   constexpr int64_t kCosSinStrideBytes = kRopeDim * sizeof(float);
@@ -280,7 +280,7 @@ struct FusedRopeKernel {
     auto device = SymbolicDevice{};
     auto id_type = SymbolicDType{};
     D.set_value(kRopeDim);
-    device.set_options<kDLGPU>();
+    device.set_options<kDLCUDA>();
     TensorMatcher({N, Q, D})  // q input
         .with_strides({Dq, Dd, 1})
         .with_dtype<QDType>()
@@ -377,7 +377,7 @@ struct FusedRopeKernel {
     auto device = SymbolicDevice{};
     auto id_type = SymbolicDType{};
     D.set_value(kRopeDim);
-    device.set_options<kDLGPU>();
+    device.set_options<kDLCUDA>();
 
     TensorMatcher({N, Q, D})  // q input
         .with_strides({Dq, Dd, 1})

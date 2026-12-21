@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import functools
 from typing import Any, Callable, Dict, List, Sequence, TypeVar
 
@@ -19,21 +18,11 @@ def should_run_full_tests() -> bool:
 
 
 def get_ci_test_range(full_range: List[Any], ci_range: List[Any]) -> List[Any]:
-    from sglang.srt.environ import envs
+    from sglang.utils import is_in_ci
 
     if should_run_full_tests():
         return full_range
-    return ci_range if envs.SGLANG_IS_IN_CI.get() else full_range
-
-
-_NO_GUARD = contextlib.nullcontext()
-
-
-def device_guard(t: torch.Tensor) -> contextlib.AbstractContextManager:
-    """``torch.cuda.device(t.device)``, skipped when ``t`` is already on the current device."""
-    if t.get_device() == torch.cuda.current_device():
-        return _NO_GUARD
-    return torch.cuda.device(t.device)
+    return ci_range if is_in_ci() else full_range
 
 
 def cache_once(fn: F) -> F:
@@ -62,24 +51,18 @@ def empty_sentinel(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     return torch.empty(0, dtype=dtype, device=device)
 
 
+@cache_once
 def is_hip_runtime() -> bool:
-    from sglang.kernels.spec import PlatformInfo
-
-    return PlatformInfo.detect().is_hip
-
-
-def is_musa_runtime() -> bool:
-    from sglang.kernels.spec import PlatformInfo
-
-    return PlatformInfo.detect().is_musa
+    return bool(torch.version.hip)
 
 
 @cache_once
-def is_sail_runtime() -> bool:
-    # T-HEAD SAIL device names carry the "ZW" tag; keep the check aligned with
-    # sglang.srt.utils.is_sail so all layers agree on what "running on SAIL" means.
-    return bool(torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name())
+def is_musa_runtime() -> bool:
+    return getattr(torch.version, "musa", None) is not None
 
+@cache_once
+def is_maca_runtime() -> bool:
+    return "metax" in torch.__version__
 
 _REGISTERED_CLASSES: Dict[type, type] = {}
 

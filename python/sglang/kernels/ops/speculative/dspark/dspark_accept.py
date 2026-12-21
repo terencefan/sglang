@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from functools import partial
 from typing import Optional
 
 import msgspec
@@ -8,38 +7,20 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.sampling import argmax as sampling_argmax
-from sglang.kernels.ops.speculative.dflash import (
-    compute_dflash_correct_drafts_and_bonus,
-)
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
-from sglang.srt.sampling.sampling_batch_info import need_truncated_sampling
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
-    build_speculative_verify_target_probs,
+    build_dflash_verify_target_probs,
+    compute_dflash_correct_drafts_and_bonus,
 )
-from sglang.srt.utils import is_hip, is_npu
-
-try:
-    from sglang.kernels.ops.speculative.dspark.dspark_accept_split import (
-        chain_speculative_sampling_split,
-    )
-except ImportError:  # pragma: no cover - a tree without the split kernels
-    chain_speculative_sampling_split = None
-_SPLIT_ACCEPT = (
-    is_hip()
-    and chain_speculative_sampling_split is not None
-    and envs.SGLANG_ROCM_DSPARK_SPLIT_ACCEPT.get()
-)
+from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
 
 if _is_npu:
-    from sgl_kernel_npu.operators.speculative import (
-        chain_speculative_sampling as chain_speculative_sampling_triton,
-    )
+    from sgl_kernel_npu.sample import chain_speculative_sampling_triton
 else:
     from sglang.kernels.ops.speculative.reject_sampling import (
         chain_speculative_sampling_triton,
@@ -67,7 +48,6 @@ class AcceptSampling:
         gamma: int,
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
-        block_verification: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling(
             candidates=candidates,
@@ -78,7 +58,6 @@ class AcceptSampling:
             gamma=gamma,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
-            block_verification=block_verification,
         )
 
     @classmethod
@@ -93,7 +72,6 @@ class AcceptSampling:
         gamma: int,
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
-        block_verification: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_sampling_triton(
             candidates=candidates,
@@ -104,7 +82,6 @@ class AcceptSampling:
             gamma=gamma,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
-            block_verification=block_verification,
         )
 
 
@@ -118,62 +95,17 @@ def _accept_sampling_core(
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
-    block_verification: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    plain = not need_truncated_sampling(sampling_info)
-    if (
-        _SPLIT_ACCEPT
-        and plain
-        and not block_verification
-        and not _is_npu
-        and target_logits.is_cuda
-    ):
-        # the vocabulary split over CTAs (one CTA a request walks 202k twice otherwise:
-        # ~340 us a step at any batch size); the softmax is folded in
-        (
-            retrieve_index,
-            _retrieve_next_token,
-            _retrieve_next_sibling,
-            predicts,
-            accept_index,
-            accept_token_num,
-        ) = _get_or_create_chain_verify_buffers(
-            bs=bs,
-            draft_token_num=verify_num_draft_tokens,
-            device=device,
-        )
-        chain_speculative_sampling_split(
-            predicts=predicts,
-            accept_index=accept_index,
-            accept_token_num=accept_token_num,
-            candidates=candidates,
-            retrive_index=retrieve_index,
-            uniform_samples=torch.rand((bs, gamma), dtype=torch.float32, device=device),
-            uniform_samples_for_final_sampling=torch.rand(
-                (bs,), dtype=torch.float32, device=device
-            ),
-            target_logits=target_logits,
-            temperatures=sampling_info.temperatures,
-            draft_probs=draft_probs,
-        )
-        correct_len = accept_token_num
-        if cutoff_verify_lens is not None:
-            correct_len, cap_trim_lens = CapCorrectLen.execute(
-                correct_len=correct_len, verify_lens=cutoff_verify_lens
-            )
-        else:
-            cap_trim_lens = torch.zeros_like(correct_len)
-        return correct_len, cap_trim_lens, accept_index, predicts
-    if plain:
+    if not sampling_info.need_top_k_sampling and not sampling_info.need_top_p_sampling:
         target_probs = SoftmaxTemp.execute(
             logits=target_logits,
             temperatures=sampling_info.temperatures,
             rows_per_request=verify_num_draft_tokens,
         ).view(bs, verify_num_draft_tokens, -1)
     else:
-        target_probs = build_speculative_verify_target_probs(
+        target_probs = build_dflash_verify_target_probs(
             next_token_logits=target_logits,
             sampling_info=sampling_info,
             draft_token_num=verify_num_draft_tokens,
@@ -200,11 +132,7 @@ def _accept_sampling_core(
         (bs, uniform_width), dtype=torch.float32, device=device
     )
     uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
-    sampling_fn = chain_speculative_sampling_triton
-    if block_verification:
-        # Startup validation rejects NPU, whose sampler has no block mode.
-        sampling_fn = partial(sampling_fn, block_verification=True)
-    sampling_fn(
+    chain_speculative_sampling_triton(
         predicts=predicts,
         accept_index=accept_index,
         accept_token_num=accept_token_num,
@@ -240,7 +168,6 @@ def accept_sampling(
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
-    block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -253,7 +180,6 @@ def accept_sampling(
         gamma=gamma,
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
-        block_verification=block_verification,
     )
     row_ids = torch.arange(bs, dtype=torch.long, device=device)
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
@@ -310,7 +236,6 @@ def accept_sampling_triton(
     gamma: int,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
-    block_verification: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         candidates=candidates,
@@ -321,11 +246,550 @@ def accept_sampling_triton(
         gamma=gamma,
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
-        block_verification=block_verification,
     )
     bonus = gather_two_level_bonus_triton(
         accept_index=accept_index, predicts=predicts, correct_len=correct_len
     )
+    return correct_len, bonus, cap_trim_lens
+
+
+@triton.jit
+def _logits_lse_partial_kernel(
+    target_logits_ptr,
+    draft_logits_ptr,
+    target_temp_ptr,
+    draft_temp_ptr,
+    tile_max_ptr,
+    tile_sum_ptr,
+    vocab,
+    target_rows,
+    verify_stride,
+    gamma,
+    stride_tl_r,
+    stride_dl_r,
+    n_tiles,
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    vmask = offs < vocab
+
+    is_target = row < target_rows
+    if is_target:
+        req = row // verify_stride
+        temp = tl.load(target_temp_ptr + req).to(tl.float32)
+        raw = tl.load(
+            target_logits_ptr + row.to(tl.int64) * stride_tl_r + offs,
+            mask=vmask,
+            other=-float("inf"),
+        ).to(tl.float32)
+    else:
+        d_row = row - target_rows
+        req = d_row // gamma
+        temp = tl.load(draft_temp_ptr + req).to(tl.float32)
+        raw = tl.load(
+            draft_logits_ptr + d_row.to(tl.int64) * stride_dl_r + offs,
+            mask=vmask,
+            other=-float("inf"),
+        ).to(tl.float32)
+
+    x = tl.where(vmask, raw / temp, -float("inf"))
+    nan = vmask & (x != x)
+    has_nan = tl.sum(nan.to(tl.int32), axis=0) > 0
+    t_max = tl.max(tl.where(vmask & (~nan), x, -float("inf")), axis=0)
+    has_inf = t_max == float("inf")
+    x_finite = (x > -float("inf")) & (x < float("inf"))
+    e = tl.where(
+        x_finite,
+        tl.exp(tl.where(x_finite, x - t_max, -float("inf"))),
+        0.0,
+    )
+    t_sum = tl.sum(e, axis=0)
+    bad = has_nan | has_inf
+    out_max = tl.where(bad, float("nan"), t_max)
+    out_sum = tl.where(bad, float("nan"), t_sum)
+    out_idx = row * n_tiles + tile
+    tl.store(tile_max_ptr + out_idx, out_max)
+    tl.store(tile_sum_ptr + out_idx, out_sum)
+
+
+@triton.jit
+def _logits_lse_reduce_kernel(
+    tile_max_ptr,
+    tile_sum_ptr,
+    row_max_ptr,
+    row_sum_ptr,
+    n_tiles,
+    BLOCK_TILES: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_TILES)
+    mask = offs < n_tiles
+    t_max = tl.load(
+        tile_max_ptr + row * n_tiles + offs, mask=mask, other=-float("inf")
+    )
+    t_sum = tl.load(tile_sum_ptr + row * n_tiles + offs, mask=mask, other=0.0)
+    any_nan = (
+        tl.sum(
+            (mask & ((t_max != t_max) | (t_sum != t_sum))).to(tl.int32), axis=0
+        )
+        > 0
+    )
+    g_max = tl.max(tl.where(mask & (t_max == t_max), t_max, -float("inf")), axis=0)
+    bad = any_nan | (g_max == -float("inf")) | (g_max == float("inf"))
+    finite_tile = mask & (t_max > -float("inf")) & (t_max < float("inf"))
+    rescaled = tl.where(
+        finite_tile,
+        t_sum * tl.exp(tl.where(finite_tile, t_max - g_max, -float("inf"))),
+        0.0,
+    )
+    g_sum = tl.sum(rescaled, axis=0)
+    tl.store(row_max_ptr + row, tl.where(bad, float("nan"), g_max))
+    tl.store(row_sum_ptr + row, tl.where(bad, float("nan"), g_sum))
+
+
+@triton.jit
+def _logits_chain_verify_kernel(
+    candidates_ptr,
+    target_logits_ptr,
+    draft_logits_ptr,
+    target_temp_ptr,
+    draft_temp_ptr,
+    row_max_ptr,
+    row_sum_ptr,
+    uniform_ptr,
+    cutoff_ptr,
+    raw_accept_ptr,
+    correct_len_ptr,
+    cap_trim_ptr,
+    target_rows,
+    stride_cand_b,
+    stride_cand_s,
+    stride_tl_r,
+    stride_dl_r,
+    stride_uni_b,
+    stride_uni_s,
+    NUM_SLOTS: tl.constexpr,
+    GAMMA: tl.constexpr,
+    HAS_CUTOFF: tl.constexpr,
+):
+    b = tl.program_id(0)
+    t_temp = tl.load(target_temp_ptr + b).to(tl.float32)
+    d_temp = tl.load(draft_temp_ptr + b).to(tl.float32)
+    cand_base = candidates_ptr + b * stride_cand_b
+    uni_base = uniform_ptr + b * stride_uni_b
+
+    num_accept = 0
+    cur_prob_row = 0
+    step = 1
+    continue_verifying = 1
+
+    while (step < NUM_SLOTS) and (continue_verifying == 1):
+        draft_token = tl.load(cand_base + step * stride_cand_s).to(tl.int64)
+        t_row = b * NUM_SLOTS + cur_prob_row
+        d_row = b * GAMMA + cur_prob_row
+
+        t_logit = (
+            tl.load(
+                target_logits_ptr + t_row.to(tl.int64) * stride_tl_r + draft_token
+            ).to(tl.float32)
+            / t_temp
+        )
+        d_logit = (
+            tl.load(
+                draft_logits_ptr + d_row.to(tl.int64) * stride_dl_r + draft_token
+            ).to(tl.float32)
+            / d_temp
+        )
+        m_t = tl.load(row_max_ptr + t_row)
+        z_t = tl.load(row_sum_ptr + t_row)
+        m_d = tl.load(row_max_ptr + target_rows + d_row)
+        z_d = tl.load(row_sum_ptr + target_rows + d_row)
+
+        p = tl.exp(t_logit - m_t) / z_t
+        q = tl.exp(d_logit - m_d) / z_d
+        coin = tl.load(uni_base + (step - 1) * stride_uni_s)
+
+        q_is_prob = (q > 0.0) & (q <= 1.0)
+        if q_is_prob & (coin * q < p):
+            num_accept += 1
+            cur_prob_row = step
+            step += 1
+        else:
+            continue_verifying = 0
+
+    tl.store(raw_accept_ptr + b, num_accept)
+    if HAS_CUTOFF:
+        vl = tl.load(cutoff_ptr + b).to(tl.int32)
+        ell = vl - 1
+        capped = tl.minimum(num_accept, ell)
+        trim = num_accept - capped
+        tl.store(correct_len_ptr + b, capped)
+        tl.store(cap_trim_ptr + b, trim)
+    else:
+        tl.store(correct_len_ptr + b, num_accept)
+        tl.store(cap_trim_ptr + b, 0)
+
+
+@triton.jit
+def _logits_residual_tile_sum_kernel(
+    target_logits_ptr,
+    draft_logits_ptr,
+    target_temp_ptr,
+    draft_temp_ptr,
+    row_max_ptr,
+    row_sum_ptr,
+    raw_accept_ptr,
+    cap_trim_ptr,
+    res_tile_sum_ptr,
+    vocab,
+    target_rows,
+    stride_tl_r,
+    stride_dl_r,
+    n_tiles,
+    NUM_SLOTS: tl.constexpr,
+    GAMMA: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    HAS_CUTOFF: tl.constexpr,
+):
+    b = tl.program_id(0)
+    tile = tl.program_id(1)
+    trimmed = False
+    if HAS_CUTOFF:
+        trimmed = tl.load(cap_trim_ptr + b) > 0
+
+    if trimmed:
+        tl.store(res_tile_sum_ptr + b * n_tiles + tile, 0.0)
+    else:
+        raw_accept = tl.load(raw_accept_ptr + b)
+        all_accepted = raw_accept == GAMMA
+        offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+        vmask = offs < vocab
+
+        t_row = b * NUM_SLOTS + raw_accept
+        t_temp = tl.load(target_temp_ptr + b).to(tl.float32)
+        m_t = tl.load(row_max_ptr + t_row)
+        z_t = tl.load(row_sum_ptr + t_row)
+        t_x = (
+            tl.load(
+                target_logits_ptr + t_row.to(tl.int64) * stride_tl_r + offs,
+                mask=vmask,
+                other=-float("inf"),
+            ).to(tl.float32)
+            / t_temp
+        )
+        p_val = tl.where(vmask, tl.exp(t_x - m_t) / z_t, 0.0)
+
+        if all_accepted:
+            val = p_val
+        else:
+            d_row = b * GAMMA + raw_accept
+            d_temp = tl.load(draft_temp_ptr + b).to(tl.float32)
+            m_d = tl.load(row_max_ptr + target_rows + d_row)
+            z_d = tl.load(row_sum_ptr + target_rows + d_row)
+            d_x = (
+                tl.load(
+                    draft_logits_ptr + d_row.to(tl.int64) * stride_dl_r + offs,
+                    mask=vmask,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                / d_temp
+            )
+            q_val = tl.where(vmask, tl.exp(d_x - m_d) / z_d, 0.0)
+            q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
+            diff = p_val - q_val
+            val = tl.where(diff > 0.0, diff, 0.0)
+
+        tl.store(res_tile_sum_ptr + b * n_tiles + tile, tl.sum(val, axis=0))
+
+
+@triton.jit
+def _logits_residual_select_kernel(
+    candidates_ptr,
+    target_logits_ptr,
+    draft_logits_ptr,
+    target_temp_ptr,
+    draft_temp_ptr,
+    row_max_ptr,
+    row_sum_ptr,
+    raw_accept_ptr,
+    correct_len_ptr,
+    cap_trim_ptr,
+    res_tile_sum_ptr,
+    uniform_final_ptr,
+    bonus_ptr,
+    vocab,
+    target_rows,
+    stride_cand_b,
+    stride_cand_s,
+    stride_tl_r,
+    stride_dl_r,
+    n_tiles,
+    NUM_SLOTS: tl.constexpr,
+    GAMMA: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    BLOCK_TILES: tl.constexpr,
+    HAS_CUTOFF: tl.constexpr,
+):
+    b = tl.program_id(0)
+    trimmed = False
+    if HAS_CUTOFF:
+        trimmed = tl.load(cap_trim_ptr + b) > 0
+
+    if trimmed:
+        cl = tl.load(correct_len_ptr + b).to(tl.int64)
+        tok = tl.load(
+            candidates_ptr + b * stride_cand_b + (cl + 1) * stride_cand_s
+        ).to(tl.int64)
+        tl.store(bonus_ptr + b, tok)
+    else:
+        t_offs = tl.arange(0, BLOCK_TILES)
+        t_mask = t_offs < n_tiles
+        ts = tl.load(res_tile_sum_ptr + b * n_tiles + t_offs, mask=t_mask, other=0.0)
+        norm_sum = tl.sum(ts, axis=0)
+        coin_final = tl.load(uniform_final_ptr + b)
+        target_u = coin_final * norm_sum
+
+        tile_cum = tl.cumsum(ts, axis=0)
+        win_tile_mask = t_mask & (tile_cum > target_u)
+        has_tile = tl.max(win_tile_mask.to(tl.int32), axis=0)
+
+        if has_tile == 0:
+            final_token = (vocab - 1).to(tl.int64)
+        else:
+            win_tile = tl.min(
+                tl.where(win_tile_mask, t_offs, BLOCK_TILES), axis=0
+            )
+            prev_cum = tl.sum(tl.where(t_offs < win_tile, ts, 0.0), axis=0)
+
+            raw_accept = tl.load(raw_accept_ptr + b)
+            all_accepted = raw_accept == GAMMA
+            v_start = win_tile * BLOCK_V
+            v_local = tl.arange(0, BLOCK_V)
+            offs = v_start + v_local
+            vmask = offs < vocab
+
+            t_row = b * NUM_SLOTS + raw_accept
+            t_temp = tl.load(target_temp_ptr + b).to(tl.float32)
+            m_t = tl.load(row_max_ptr + t_row)
+            z_t = tl.load(row_sum_ptr + t_row)
+            t_x = (
+                tl.load(
+                    target_logits_ptr + t_row.to(tl.int64) * stride_tl_r + offs,
+                    mask=vmask,
+                    other=-float("inf"),
+                ).to(tl.float32)
+                / t_temp
+            )
+            p_val = tl.where(vmask, tl.exp(t_x - m_t) / z_t, 0.0)
+
+            if all_accepted:
+                val = p_val
+            else:
+                d_row = b * GAMMA + raw_accept
+                d_temp = tl.load(draft_temp_ptr + b).to(tl.float32)
+                m_d = tl.load(row_max_ptr + target_rows + d_row)
+                z_d = tl.load(row_sum_ptr + target_rows + d_row)
+                d_x = (
+                    tl.load(
+                        draft_logits_ptr + d_row.to(tl.int64) * stride_dl_r + offs,
+                        mask=vmask,
+                        other=-float("inf"),
+                    ).to(tl.float32)
+                    / d_temp
+                )
+                q_val = tl.where(vmask, tl.exp(d_x - m_d) / z_d, 0.0)
+                q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
+                diff = p_val - q_val
+                val = tl.where(diff > 0.0, diff, 0.0)
+
+            block_cumsum = tl.cumsum(val, axis=0)
+            total_cumsum = prev_cum + block_cumsum
+            cand_mask = vmask & (total_cumsum > target_u)
+            has_match = tl.max(cand_mask.to(tl.int32), axis=0)
+            if has_match != 0:
+                match_idx = tl.min(
+                    tl.where(cand_mask, v_local, BLOCK_V), axis=0
+                )
+            else:
+                # 1-ULP boundary between tree-sum ts[win_tile] and scan cumsum:
+                # clamp to the last positive-mass token inside win_tile.
+                match_idx = tl.max(
+                    tl.where(vmask & (val > 0.0), v_local, 0), axis=0
+                )
+            final_token = (v_start + match_idx).to(tl.int64)
+
+        tl.store(bonus_ptr + b, final_token)
+
+
+def accept_sampling_from_logits_triton(
+    *,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_logits: torch.Tensor,
+    target_temperatures: torch.Tensor,
+    draft_temperatures: torch.Tensor,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Multi-CTA chain speculative rejection sampling directly from BF16/FP32 logits.
+
+    Avoids materializing full-vocab FP32 ``target_probs`` and ``draft_probs`` tensors
+    in HBM (~288 MB/step at bs=24, V=200064) and parallelizes both LogSumExp and
+    residual CDF reduction across ``(rows, cdiv(V, 2048))`` threadblocks.
+    """
+    bs, num_slots = candidates.shape
+    assert num_slots == verify_num_draft_tokens
+    assert gamma == num_slots - 1
+    vocab = target_logits.shape[-1]
+    device = candidates.device
+
+    target_2d = target_logits.reshape(bs * verify_num_draft_tokens, vocab)
+    draft_2d = draft_logits.reshape(bs * gamma, vocab)
+    assert target_2d.stride(1) == 1 and draft_2d.stride(1) == 1
+
+    t_temp = target_temperatures.reshape(bs).to(torch.float32).contiguous()
+    d_temp = draft_temperatures.reshape(bs).to(torch.float32).contiguous()
+
+    if uniform_samples is None:
+        uniform_width = candidates.shape[1] if _is_npu else gamma
+        uniform_samples = torch.rand(
+            (bs, uniform_width), dtype=torch.float32, device=device
+        )
+    if uniform_samples_final is None:
+        uniform_samples_final = torch.rand((bs,), dtype=torch.float32, device=device)
+
+    BLOCK_V = 2048
+    n_tiles = triton.cdiv(vocab, BLOCK_V)
+    block_tiles = max(16, triton.next_power_of_2(n_tiles))
+    target_rows = bs * verify_num_draft_tokens
+    total_rows = target_rows + bs * gamma
+
+    tile_max = torch.empty((total_rows, n_tiles), dtype=torch.float32, device=device)
+    tile_sum = torch.empty((total_rows, n_tiles), dtype=torch.float32, device=device)
+    row_max = torch.empty((total_rows,), dtype=torch.float32, device=device)
+    row_sum = torch.empty((total_rows,), dtype=torch.float32, device=device)
+
+    _logits_lse_partial_kernel[(total_rows, n_tiles)](
+        target_2d,
+        draft_2d,
+        t_temp,
+        d_temp,
+        tile_max,
+        tile_sum,
+        vocab,
+        target_rows,
+        verify_num_draft_tokens,
+        gamma,
+        target_2d.stride(0),
+        draft_2d.stride(0),
+        n_tiles,
+        BLOCK_V=BLOCK_V,
+    )
+    _logits_lse_reduce_kernel[(total_rows,)](
+        tile_max,
+        tile_sum,
+        row_max,
+        row_sum,
+        n_tiles,
+        BLOCK_TILES=block_tiles,
+    )
+
+    # Coalesce (bonus [int64], correct_len [int32], cap_trim_lens [int32]) into one
+    # contiguous (2, bs) int64 backing buffer so SpecTpSync can broadcast all 3
+    # outputs in a single collective without extra pack/unpack launches.
+    coalesced_buf = torch.empty((2, bs), dtype=torch.int64, device=device)
+    bonus = coalesced_buf[0]
+    packed_i32 = coalesced_buf[1].view(torch.int32)
+    correct_len = packed_i32[:bs]
+    cap_trim_lens = packed_i32[bs : 2 * bs]
+    raw_accept = torch.empty((bs,), dtype=torch.int32, device=device)
+
+    has_cutoff = cutoff_verify_lens is not None
+    cutoff_tensor = (
+        cutoff_verify_lens.to(device=device).contiguous()
+        if has_cutoff
+        else raw_accept
+    )
+
+    _logits_chain_verify_kernel[(bs,)](
+        candidates,
+        target_2d,
+        draft_2d,
+        t_temp,
+        d_temp,
+        row_max,
+        row_sum,
+        uniform_samples,
+        cutoff_tensor,
+        raw_accept,
+        correct_len,
+        cap_trim_lens,
+        target_rows,
+        candidates.stride(0),
+        candidates.stride(1),
+        target_2d.stride(0),
+        draft_2d.stride(0),
+        uniform_samples.stride(0),
+        uniform_samples.stride(1),
+        NUM_SLOTS=num_slots,
+        GAMMA=gamma,
+        HAS_CUTOFF=has_cutoff,
+    )
+
+    res_tile_sum = torch.empty((bs, n_tiles), dtype=torch.float32, device=device)
+    _logits_residual_tile_sum_kernel[(bs, n_tiles)](
+        target_2d,
+        draft_2d,
+        t_temp,
+        d_temp,
+        row_max,
+        row_sum,
+        raw_accept,
+        cap_trim_lens,
+        res_tile_sum,
+        vocab,
+        target_rows,
+        target_2d.stride(0),
+        draft_2d.stride(0),
+        n_tiles,
+        NUM_SLOTS=num_slots,
+        GAMMA=gamma,
+        BLOCK_V=BLOCK_V,
+        HAS_CUTOFF=has_cutoff,
+    )
+    _logits_residual_select_kernel[(bs,)](
+        candidates,
+        target_2d,
+        draft_2d,
+        t_temp,
+        d_temp,
+        row_max,
+        row_sum,
+        raw_accept,
+        correct_len,
+        cap_trim_lens,
+        res_tile_sum,
+        uniform_samples_final.contiguous(),
+        bonus,
+        vocab,
+        target_rows,
+        candidates.stride(0),
+        candidates.stride(1),
+        target_2d.stride(0),
+        draft_2d.stride(0),
+        n_tiles,
+        NUM_SLOTS=num_slots,
+        GAMMA=gamma,
+        BLOCK_V=BLOCK_V,
+        BLOCK_TILES=block_tiles,
+        HAS_CUTOFF=has_cutoff,
+    )
+    correct_len._coalesced_tp_sync_buf = coalesced_buf
     return correct_len, bonus, cap_trim_lens
 
 
@@ -335,15 +799,26 @@ except ImportError:
     _flashinfer_softmax = None
 
 
-# Not sampling.softmax: the FlashInfer and Triton paths are not bitwise torch.softmax(x / t).
 class SoftmaxTemp:
     @classmethod
     def execute(cls, *args, **kwargs) -> torch.Tensor:
         if not inputs_on_cuda(*args, **kwargs):
             return cls.torch(*args, **kwargs)
-        if _flashinfer_softmax is not None:
+        backend = envs.SGLANG_DSPARK_KERNEL_SOFTMAX_TEMP.get().lower()
+        if backend == "triton":
+            return cls.triton(*args, **kwargs)
+        if backend == "torch":
+            return cls.torch(*args, **kwargs)
+        if backend == "flashinfer":
             return cls.flashinfer(*args, **kwargs)
-        return cls.triton(*args, **kwargs)
+        if backend == "auto" and _flashinfer_softmax is not None:
+            return cls.flashinfer(*args, **kwargs)
+        if backend == "auto":
+            return cls.triton(*args, **kwargs)
+        raise ValueError(
+            "SGLANG_DSPARK_KERNEL_SOFTMAX_TEMP must be one of "
+            f"auto, triton, torch, or flashinfer; got {backend!r}"
+        )
 
     @classmethod
     def torch(
@@ -448,83 +923,6 @@ def _softmax_temp_kernel(
         tl.store(out_base + offs, e / sum_exp, mask=vmask)
 
 
-@triton.jit
-def _softmax_temp_stats_kernel(
-    logits_ptr,
-    temp_ptr,
-    stats_ptr,
-    vocab,
-    chunk,
-    rows_per_request,
-    logits_row_stride,
-    num_splits,
-    BLOCK_V: tl.constexpr,
-):
-    # Online max / sum-exp over one vocab chunk of a row; lanes that saw only -inf keep a zero sum.
-    row = tl.program_id(0)
-    split = tl.program_id(1)
-    temp = tl.load(temp_ptr + row // rows_per_request).to(tl.float32)
-    base = logits_ptr + row.to(tl.int64) * logits_row_stride
-    start = split * chunk
-    end = tl.minimum(start + chunk, vocab)
-    m = tl.full([BLOCK_V], -float("inf"), tl.float32)
-    acc = tl.zeros([BLOCK_V], tl.float32)
-    for v0 in range(start, end, BLOCK_V):
-        offs = v0 + tl.arange(0, BLOCK_V)
-        x = tl.load(base + offs, mask=offs < end, other=-float("inf")).to(tl.float32)
-        x = x / temp
-        m_new = tl.maximum(m, x)
-        live = m_new > -float("inf")
-        acc = tl.where(live, acc * tl.exp(m - m_new) + tl.exp(x - m_new), 0.0)
-        m = m_new
-    row_max = tl.max(m, axis=0)
-    sum_exp = tl.sum(
-        tl.where(m > -float("inf"), acc * tl.exp(m - row_max), 0.0), axis=0
-    )
-    out = stats_ptr + (row * num_splits + split) * 2
-    tl.store(out, row_max)
-    tl.store(out + 1, sum_exp)
-
-
-@triton.jit
-def _softmax_temp_write_kernel(
-    logits_ptr,
-    temp_ptr,
-    stats_ptr,
-    out_ptr,
-    vocab,
-    chunk,
-    rows_per_request,
-    logits_row_stride,
-    num_splits,
-    BLOCK_V: tl.constexpr,
-    BLOCK_S: tl.constexpr,
-):
-    row = tl.program_id(0)
-    split = tl.program_id(1)
-    temp = tl.load(temp_ptr + row // rows_per_request).to(tl.float32)
-    s = tl.arange(0, BLOCK_S)
-    smask = s < num_splits
-    stats = stats_ptr + (row * num_splits + s) * 2
-    part_max = tl.load(stats, mask=smask, other=-float("inf"))
-    part_sum = tl.load(stats + 1, mask=smask, other=0.0)
-    row_max = tl.max(part_max, axis=0)
-    sum_exp = tl.sum(
-        tl.where(part_max > -float("inf"), part_sum * tl.exp(part_max - row_max), 0.0),
-        axis=0,
-    )
-    base = logits_ptr + row.to(tl.int64) * logits_row_stride
-    out_base = out_ptr + row.to(tl.int64) * vocab
-    start = split * chunk
-    end = tl.minimum(start + chunk, vocab)
-    for v0 in range(start, end, BLOCK_V):
-        offs = v0 + tl.arange(0, BLOCK_V)
-        vmask = offs < end
-        x = tl.load(base + offs, mask=vmask, other=-float("inf")).to(tl.float32)
-        x = x / temp
-        tl.store(out_base + offs, tl.exp(x - row_max) / sum_exp, mask=vmask)
-
-
 def softmax_temp_triton(
     *,
     logits: torch.Tensor,
@@ -538,52 +936,15 @@ def softmax_temp_triton(
     )
     temperatures = temperatures.reshape(bs).to(torch.float32).contiguous()
     out = torch.empty((num_rows, vocab), dtype=torch.float32, device=logits.device)
-    if num_rows == 0:
-        return out
-    if not is_hip():
-        _softmax_temp_kernel[(num_rows,)](
-            logits,
-            temperatures,
-            out,
-            vocab,
-            rows_per_request,
-            logits.stride(0),
-            BLOCK_V=4096,
-        )
-        return out
-    # A verify has only bs x block rows: split each row over enough programs to fill the GPU. One pass writes
-    # per-chunk max / sum-exp, the second combines them and writes its normalized chunk.
-    BLOCK_V = 2048
-    num_splits = max(1, min(64, triton.cdiv(1024, num_rows)))
-    chunk = triton.cdiv(triton.cdiv(vocab, num_splits), BLOCK_V) * BLOCK_V
-    num_splits = triton.cdiv(vocab, chunk)
-    stats = torch.empty(
-        (num_rows, num_splits, 2), dtype=torch.float32, device=logits.device
-    )
-    grid = (num_rows, num_splits)
-    _softmax_temp_stats_kernel[grid](
+    BLOCK_V = 4096
+    _softmax_temp_kernel[(num_rows,)](
         logits,
         temperatures,
-        stats,
-        vocab,
-        chunk,
-        rows_per_request,
-        logits.stride(0),
-        num_splits,
-        BLOCK_V=BLOCK_V,
-    )
-    _softmax_temp_write_kernel[grid](
-        logits,
-        temperatures,
-        stats,
         out,
         vocab,
-        chunk,
         rows_per_request,
         logits.stride(0),
-        num_splits,
         BLOCK_V=BLOCK_V,
-        BLOCK_S=triton.next_power_of_2(num_splits),
     )
     return out
 
@@ -599,7 +960,7 @@ def softmax_temp_flashinfer(
             "softmax_temp_flashinfer requires flashinfer.sampling.softmax, "
             "which is unavailable in this environment"
         )
-    num_rows, vocab = logits.shape[0], logits.shape[-1]
+    num_rows = logits.shape[0]
     bs = num_rows // rows_per_request
     assert bs * rows_per_request == num_rows, (
         f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"
@@ -776,14 +1137,14 @@ class AcceptGreedy:
         target_logits: torch.Tensor,
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
-        target_predict: Optional[torch.Tensor] = None,
+        fused_argmax: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_greedy(
             candidates=candidates,
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
-            target_predict=target_predict,
+            fused_argmax=fused_argmax,
         )
 
     @classmethod
@@ -794,14 +1155,14 @@ class AcceptGreedy:
         target_logits: torch.Tensor,
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
-        target_predict: Optional[torch.Tensor] = None,
+        fused_argmax: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_greedy_triton(
             candidates=candidates,
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
-            target_predict=target_predict,
+            fused_argmax=fused_argmax,
         )
 
 
@@ -811,13 +1172,12 @@ def accept_greedy(
     target_logits: torch.Tensor,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
-    target_predict: Optional[torch.Tensor] = None,
+    fused_argmax: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
-    # target_predict: the per-row argmax already resolved (e.g. across vocab shards).
-    if target_predict is None:
-        target_predict = sampling_argmax(target_logits)
-    target_predict = target_predict.view(bs, verify_num_draft_tokens)
+    target_predict = _row_argmax(target_logits, fused=fused_argmax).view(
+        bs, verify_num_draft_tokens
+    )
     correct_len, bonus = compute_dflash_correct_drafts_and_bonus(
         candidates=candidates,
         target_predict=target_predict,
@@ -859,18 +1219,40 @@ def gather_row_bonus_triton(*, table: torch.Tensor, idx: torch.Tensor) -> torch.
     return out
 
 
+def _row_argmax(logits: torch.Tensor, fused: bool = False) -> torch.Tensor:
+    # torch.argmax uses one block per row; at few rows x wide vocab that is ~7x
+    # off the memory the reduction touches. The fused kernel does not reproduce
+    # torch.argmax's NaN selection, hence the opt-in.
+    if (
+        fused
+        and logits.is_cuda
+        and logits.dim() == 2
+        and logits.dtype == torch.float32
+        and logits.stride(1) == 1
+        and (
+            logits.shape[0] <= 64
+            or (logits.shape[0] <= 384 and logits.shape[1] >= 65536)
+        )
+        and logits.shape[1] >= 4096
+    ):
+        from sglang.kernels.ops.speculative.row_argmax import row_argmax
+
+        return row_argmax(logits)
+    return torch.argmax(logits, dim=-1)
+
+
 def accept_greedy_triton(
     *,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
-    target_predict: Optional[torch.Tensor] = None,
+    fused_argmax: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
-    if target_predict is None:
-        target_predict = sampling_argmax(target_logits)
-    target_predict = target_predict.view(bs, verify_num_draft_tokens)
+    target_predict = _row_argmax(target_logits, fused=fused_argmax).view(
+        bs, verify_num_draft_tokens
+    )
     correct_len, bonus = compute_dflash_correct_drafts_and_bonus(
         candidates=candidates,
         target_predict=target_predict,
@@ -1030,8 +1412,7 @@ def cap_correct_len(
     verify_lens: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     ell_r = (verify_lens.to(device=correct_len.device) - 1).to(correct_len.dtype)
-    # verify_lens==0 (padded) rows would yield -1, an out-of-bounds index downstream.
-    capped = torch.clamp(torch.minimum(correct_len, ell_r), min=0)
+    capped = torch.minimum(correct_len, ell_r)
     cap_trim_lens = correct_len - capped
     return capped, cap_trim_lens
 
@@ -1051,8 +1432,7 @@ def _cap_correct_len_kernel(
     cl = tl.load(correct_len_ptr + offs, mask=mask, other=0).to(tl.int64)
     vl = tl.load(verify_lens_ptr + offs, mask=mask, other=0).to(tl.int64)
     ell = vl - 1
-    # verify_lens==0 (padded) rows would yield -1, an out-of-bounds index downstream.
-    capped = tl.maximum(tl.minimum(cl, ell), 0)
+    capped = tl.minimum(cl, ell)
     trim = cl - capped
     tl.store(capped_ptr + offs, capped, mask=mask)
     tl.store(trim_ptr + offs, trim, mask=mask)

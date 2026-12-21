@@ -1,7 +1,7 @@
 import abc
 from collections import OrderedDict
 from dataclasses import dataclass, replace
-from typing import Hashable, List, Optional
+from typing import List, Optional
 
 import torch
 
@@ -15,17 +15,17 @@ class MultimodalCache(abc.ABC):
     ): ...
 
     @staticmethod
-    def combine_hashes(mm_hashes: List[Hashable]) -> Optional[tuple]:
+    def combine_hashes(mm_hashes: List[int]) -> Optional[int]:
         """
-        Keep the ordered identities themselves as the equality key.
+        Get a combined hash from individual mm item hashes
         """
         if not mm_hashes:
             return None
-        return tuple(mm_hashes)
+        return hash(tuple(mm_hashes))
 
     @abc.abstractmethod
     def get(
-        self, mm_hashes: List[Hashable], combined_hash: Optional[tuple] = None
+        self, mm_hashes: List[int], combined_hash: Optional[int] = None
     ) -> Optional[torch.Tensor]:
         """
         Extract the embedding with the hash-ids of the queried items. Try combined hash first, if missed, fallback to individual hashes
@@ -36,7 +36,7 @@ class MultimodalCache(abc.ABC):
     @abc.abstractmethod
     def set(
         self,
-        mm_hash: Hashable,
+        mm_hash: int,
         embedding: torch.Tensor,
         mm_embedding_allocator: BaseTokenToKVPoolAllocator,
     ) -> bool:
@@ -46,12 +46,12 @@ class MultimodalCache(abc.ABC):
         raise NotImplementedError()
 
     @abc.abstractmethod
-    def has(self, mm_hash: Hashable) -> bool:
+    def has(self, mm_hash: int) -> bool:
         raise NotImplementedError()
 
     @abc.abstractmethod
     def free(
-        self, mm_hash: Hashable, mm_embedding_allocator: BaseTokenToKVPoolAllocator
+        self, mm_hash: int, mm_embedding_allocator: BaseTokenToKVPoolAllocator
     ) -> bool:
         raise NotImplementedError()
 
@@ -85,14 +85,13 @@ class MultiModalStaticCache(MultimodalCache):
     ):
         super().__init__()
         self.max_size = max_size
-        self.mm_cache: OrderedDict[Hashable, EmbeddingResult] = OrderedDict()
+        self.mm_cache: OrderedDict[int, EmbeddingResult] = OrderedDict()
         self.current_size = 0
 
     def get(
-        self, mm_hashes: List[Hashable], combined_hash: Optional[tuple] = None
+        self, mm_hashes: List[int], combined_hash: Optional[int] = None
     ) -> Optional[EmbeddingResult]:
-        if combined_hash is None:
-            combined_hash = self.combine_hashes(mm_hashes)
+        combined_hash = self.combine_hashes(mm_hashes)
         # MultiModalStaticCache does not fallback to individual item lookup
 
         embedding = self.mm_cache.get(combined_hash)
@@ -102,7 +101,7 @@ class MultiModalStaticCache(MultimodalCache):
 
     def set(
         self,
-        mm_hash: Hashable,
+        mm_hash: int,
         embedding: EmbeddingResult,
         loc: Optional[torch.Tensor] = None,
     ) -> bool:
@@ -113,9 +112,6 @@ class MultiModalStaticCache(MultimodalCache):
         tensor = embedding.embedding
         storage_size = _get_tensor_size(tensor)
         data_size = min(storage_size, tensor.element_size() * tensor.numel())
-        # An uncacheable video must not evict useful entries on every chunk.
-        if data_size > self.max_size:
-            return False
         while self.current_size + data_size > self.max_size:
             if not self.mm_cache:
                 return False
@@ -130,18 +126,18 @@ class MultiModalStaticCache(MultimodalCache):
         self.current_size += data_size
         return True
 
-    def get_single(self, mm_hash: Hashable) -> Optional[EmbeddingResult]:
+    def get_single(self, mm_hash: int) -> Optional[EmbeddingResult]:
         """Get a single cached embedding by its hash (no combine_hashes)."""
         embedding = self.mm_cache.get(mm_hash)
         if embedding is not None:
             self.mm_cache.move_to_end(mm_hash)
         return embedding
 
-    def has(self, mm_hash: Hashable) -> bool:
+    def has(self, mm_hash: int) -> bool:
         return mm_hash in self.mm_cache
 
     def free(
-        self, mm_hash: Hashable, mm_embedding_allocator: BaseTokenToKVPoolAllocator
+        self, mm_hash: int, mm_embedding_allocator: BaseTokenToKVPoolAllocator
     ) -> bool:
         if mm_hash not in self.mm_cache:
             return False

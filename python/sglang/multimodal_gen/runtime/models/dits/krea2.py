@@ -8,6 +8,7 @@ names follow the released K2 checkpoint, so weights load without remapping.
 """
 
 import math
+import os
 from typing import Any, Optional
 
 import torch
@@ -16,7 +17,6 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch import Tensor
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.krea2 import Krea2DitConfig
 from sglang.multimodal_gen.runtime.distributed import (
     get_sp_world_size,
@@ -64,7 +64,12 @@ def ropeapply(xq: Tensor, xk: Tensor, freqs: Tensor) -> tuple[Tensor, Tensor]:
 
 
 def _fused_qknorm_rope_enabled() -> bool:
-    return envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+    return os.getenv("SGLANG_ENABLE_FUSED_QKNORM_ROPE", "1").lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
 
 
 def _can_use_fused_qknorm_rope(head_dim: int, dtype: torch.dtype) -> bool:
@@ -341,8 +346,7 @@ class Attention(nn.Module):
         # Fast path: fuse RMSNorm(q), RMSNorm(k) and RoPE into one in-place kernel on
         # the [B, S, H, D] layout USPAttention consumes (also skips the [B, H, L, D]
         # transpose round-trip the eager path needs). Eager fallback below preserves
-        # parity off CUDA / for unsupported dtypes. Not apply_qk_norm_rope: Krea's
-        # norms scale by (1 + weight) and its eager rotation is the fp32 ropeapply.
+        # parity off CUDA / for unsupported dtypes.
         if (
             freqs is not None
             and q.is_cuda

@@ -12,8 +12,6 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 import msgspec
 
-from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-
 # Tree node id -- the node handle used outside the TreeCore. The concrete tree
 # node is a TreeCore-internal type.
 NodeId = int
@@ -23,7 +21,7 @@ class BaseEvictionResult(msgspec.Struct):
     """Base of the eviction step results: the component-keyed device/host
     values the step freed, for the Controller to drain right after the call
     returns, plus `tracker` -- the step's per-component evicted counts for the
-    Controller to accumulate. Free the values, then drain cache actions."""
+    Controller to accumulate."""
 
     device_frees: dict[ComponentType, list[torch.Tensor]] = msgspec.field(
         default_factory=lambda: defaultdict(list)
@@ -34,15 +32,12 @@ class BaseEvictionResult(msgspec.Struct):
     tracker: dict[ComponentType, int] = msgspec.field(
         default_factory=lambda: defaultdict(int)
     )
-    cache_actions: list[CacheAction | ComponentAction] = msgspec.field(
-        default_factory=list
-    )
 
     def __del__(self) -> None:
-        # Drop tripwire: every returned resource must be drained before disposal.
-        assert (
-            not self.device_frees and not self.host_frees and not self.cache_actions
-        ), "BaseEvictionResult dropped with undrained resources"
+        # Drop tripwire: every returned value must be drained before disposal.
+        assert not self.device_frees and not self.host_frees, (
+            "BaseEvictionResult dropped with undrained values"
+        )
 
 
 class EvictDeviceNextNodeResult(BaseEvictionResult):
@@ -109,19 +104,6 @@ class BufferBackupState(msgspec.Struct, frozen=True):
     parent_last_hash: Optional[str]
 
 
-class TreePathNodeInfo(msgspec.Struct, frozen=True):
-    """A node's key span on its root-to-node path."""
-
-    node_id: NodeId
-    parent_id: NodeId
-    # Half-open offsets from the root, in tokens (bigrams for bigram trees).
-    path_start: int
-    path_end: int
-    # Logical FULL device indices; None when the value is absent.
-    full_value_len: Optional[int]
-    num_children: int
-
-
 class InsertStepResult(msgspec.Struct, frozen=True):
     """One step of a resumable insert: the Controller executes ``actions``, then
     resumes while ``result`` is None; ``result`` is set on the final step."""
@@ -143,13 +125,8 @@ if TYPE_CHECKING:
         MatchPrefixParams,
         MatchResult,
     )
-    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.events import KVCacheEventRecorder
-    from sglang.srt.mem_cache.hicache_storage import (
-        PoolName,
-        PoolTransfer,
-        PoolTransferResult,
-    )
+    from sglang.srt.mem_cache.hicache_storage import PoolTransfer, PoolTransferResult
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.unified_cache.cache_action import (
         BackupKV,
@@ -158,40 +135,11 @@ if TYPE_CHECKING:
     )
     from sglang.srt.mem_cache.unified_cache.components import (
         CacheTransferPhase,
+        ComponentType,
     )
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
         StorageBackupSpec,
         UnifiedTreeNode,
-    )
-
-
-# The --radix-eviction-policy value that selects joint Full/SWA eviction.
-JOINT_LRU_EVICTION_POLICY = "joint_lru"
-
-
-def uses_joint_lru(
-    params: CacheInitParams, component_types: Sequence[ComponentType]
-) -> bool:
-    """Whether a tree built from ``params`` with ``component_types`` keeps the
-    joint LRU of its token and window entries. The joint_lru policy takes
-    effect only on an enabled tree with exactly one window slot and no state
-    slot, over the two-ended unified allocator (a token end and a window end),
-    whose allocation-time eviction then walks that order too; elsewhere,
-    several windows included, it evicts each component as lru."""
-    from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
-    from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
-
-    allocator = params.token_to_kv_pool_allocator
-    families = [slot.family for slot in params.tree_slots or ()]
-    return (
-        params.eviction_policy.lower() == JOINT_LRU_EVICTION_POLICY
-        and not params.disable
-        and families.count(TREE_WINDOW) == 1
-        and TREE_STATE not in families
-        # The chain of two token ends: an owner and a window, no state slots.
-        and isinstance(allocator, ChainAllocator)
-        and allocator.has_window_pool
-        and allocator.mamba_allocator is None
     )
 
 
@@ -236,21 +184,8 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
-    def is_write_through_compatible(self) -> bool:
-        """Whether current host ownership satisfies write-through invariants.
-
-        Read-only; the caller must have drained in-flight cache operations.
-        """
-        ...
-
-    @abstractmethod
     def is_backuped(self, node_id: NodeId) -> bool:
         """Whether the node's KV is already backed up to host."""
-        ...
-
-    @abstractmethod
-    def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
-        """Whether an auxiliary component has device data missing from host."""
         ...
 
     @abstractmethod
@@ -272,13 +207,6 @@ class UnifiedTreeCoreInterface(ABC):
         stays constructible, and its None means "sharding is off" -- never
         "sharding is on but unknown", which the constructor gate rules out.
         """
-        return None
-
-    def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
-        """Logical-page KV sharding: the rotation base plus the node's first
-        position-page, i.e. the owner of its first page modulo the shard
-        size; None when sharding is off. Concrete for the same reason as
-        ``rotation_base_of``."""
         return None
 
     @abstractmethod
@@ -331,17 +259,6 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
-    def collect_path_info(
-        self, end_node_ids: Sequence[NodeId]
-    ) -> tuple[tuple[TreePathNodeInfo, ...], ...]:
-        """Copy root-to-node paths, excluding roots, in input order.
-
-        Roots produce empty paths; missing handles raise KeyError. Callers must
-        serialize with tree mutations; native backends hold one lock per batch.
-        """
-        ...
-
-    @abstractmethod
     def inc_lock_ref(
         self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()
     ) -> IncLockRefResult:
@@ -381,29 +298,6 @@ class UnifiedTreeCoreInterface(ABC):
         raise NotImplementedError("This tree core does not support independent windows")
 
     # ==== Device eviction (driven step-wise by the Controller's evict()) ====
-
-    # Joint LRU: whether this core has the joint Full/SWA eviction walk below.
-    # UnifiedRadixCache.__init__ rejects joint_lru on a core without it.
-    supports_joint_eviction: bool = False
-
-    def start_joint_eviction(self) -> None:
-        """Begin a joint Full/SWA eviction walk; SWA victims are component-only.
-        A TreeCore without the joint walk raises."""
-        raise NotImplementedError(
-            f"{type(self).__name__} has no joint Full/SWA eviction walk"
-        )
-
-    def next_joint_eviction_victim(self) -> Optional[tuple[ComponentType, NodeId]]:
-        """The oldest eligible Full leaf or SWA entry, or None when none is left.
-        An SWA victim is the SWA walk's next node; a Full victim is a device leaf."""
-        raise NotImplementedError(
-            f"{type(self).__name__} has no joint Full/SWA eviction walk"
-        )
-
-    def end_joint_eviction(self) -> None:
-        raise NotImplementedError(
-            f"{type(self).__name__} has no joint Full/SWA eviction walk"
-        )
 
     @abstractmethod
     def evict_device_start(
@@ -456,17 +350,6 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
-    def mark_write_back_queued(
-        self, node_id: NodeId, copied: Sequence[NodeId] = ()
-    ) -> int:
-        """Queue a victim of the running write-back eviction walk for its
-        demote. It keeps its device slots until then, but the walk counts it
-        as demoted. ``copied`` lists the nodes its queued copy covers; their
-        host-duplicate entries update now, as that copy's ack would have.
-        Returns the Full tokens its demote reclaims."""
-        ...
-
-    @abstractmethod
     def demote(self, node_id: NodeId) -> DemoteResult:
         """Demote a backed-up node: drop its device value after a successful backup."""
         ...
@@ -504,26 +387,19 @@ class UnifiedTreeCoreInterface(ABC):
         raise NotImplementedError("This tree core does not expose per-component sizes")
 
     @abstractmethod
-    def adjust_component_size(
-        self, node_id: NodeId, component_type: ComponentType, delta: int
-    ) -> None:
-        """Adjust protected/evictable tokens after the component backing changes.
-
-        Roots and nodes without device values are no-ops. Missing handles raise
-        KeyError; disabled components raise ValueError.
-        Negative totals raise ValueError without updating the count. Rust also
-        rejects fixed-width overflow; Python integers are unbounded.
-        """
-        ...
-
-    @abstractmethod
     def full_evictable_size(self) -> int: ...
 
     @abstractmethod
     def full_protected_size(self) -> int: ...
 
     @abstractmethod
+    def swa_evictable_size(self) -> int: ...
+
+    @abstractmethod
     def mamba_evictable_size(self) -> int: ...
+
+    @abstractmethod
+    def swa_protected_size(self) -> int: ...
 
     @abstractmethod
     def mamba_protected_size(self) -> int: ...
@@ -549,7 +425,7 @@ class UnifiedTreeCoreInterface(ABC):
 
     @abstractmethod
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
-        """Match a key; returns the device prefix length + boundary NodeIds."""
+        """Match a key against the tree; returns device indices + boundary NodeIds."""
         ...
 
     @abstractmethod
@@ -574,7 +450,7 @@ class UnifiedTreeCoreInterface(ABC):
     @property
     @abstractmethod
     def empty_match_result(self) -> MatchResult:
-        """A shared empty MatchResult (zero device prefix + boundary NodeIds)."""
+        """A shared empty MatchResult (empty device indices + boundary NodeIds)."""
         ...
 
     @abstractmethod
@@ -622,11 +498,9 @@ class UnifiedTreeCoreInterface(ABC):
         tail_node_id: NodeId,
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
-        cache_actions: list[CacheAction | ComponentAction],
     ) -> None:
         """Evict shallow Mamba device checkpoints beyond the per-path cap on the
-        tail's root path, collecting freed values and actions into the caller's
-        buffers. The caller frees values, then drains actions, even on error."""
+        tail's root path, collecting freed values into the caller's dicts."""
         ...
 
     # ==== HiCache ====
@@ -658,20 +532,6 @@ class UnifiedTreeCoreInterface(ABC):
     ) -> tuple[torch.Tensor, dict[ComponentType, list[PoolTransfer]]]:
         """Read a node's device->host backup spec (device value + transfers) now."""
         ...
-
-    def buffer_backup_pool_keys(
-        self, node_id: NodeId, hash_values: list[str]
-    ) -> dict[ComponentType, dict[PoolName, list[str]]]:
-        """Per component, the storage keys per pool a buffer-mode backup of
-        the node writes (``TreeComponent.buffer_backup_keys``); Rust cores name none."""
-        return {}
-
-    def build_backup_kv_action(self, node_id: NodeId) -> BackupKV:
-        """The write-through backup action for a node and its unstored
-        ancestors; only component-requested buffer backups need it."""
-        raise NotImplementedError(
-            f"{type(self).__name__} does not expose build_backup_kv_action"
-        )
 
     @abstractmethod
     def build_storage_backup_spec(
@@ -808,11 +668,7 @@ class UnifiedTreeCoreInterface(ABC):
 
     @abstractmethod
     def swa_tombstone_ranges(
-        self,
-        key: RadixKey,
-        start: int,
-        end: int,
-        component_type: ComponentType,
+        self, key: RadixKey, start: int, end: int
     ) -> list[tuple[int, int]]:
         """Return maximal missing SWA ranges within the matched [start, end) span."""
         ...
@@ -824,7 +680,6 @@ class UnifiedTreeCoreInterface(ABC):
         window_start: int,
         window_end: int,
         swa_values: torch.Tensor,
-        component_type: ComponentType,
     ) -> list[CacheAction | ComponentAction]:
         """Attach a loaded SWA window to tombstoned spans, returning split actions.
 

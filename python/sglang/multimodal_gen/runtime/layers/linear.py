@@ -11,7 +11,6 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.kernel_api_logging import wrap_method_with_debug_kernel_once
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
     get_tp_group,
@@ -23,11 +22,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from sglang.multimodal_gen.runtime.layers.utils import (
-    get_group_rank,
-    get_group_size,
-    register_custom_op,
-)
+from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
 
 # yapf: disable
 from sglang.multimodal_gen.runtime.models.parameter import (
@@ -39,79 +34,14 @@ from sglang.multimodal_gen.runtime.models.parameter import (
     RowvLLMParameter,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX1250
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 # yapf: enable
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
-from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
-from sglang.srt.utils import cpu_has_amx_support, use_intel_amx_backend
 
 logger = init_logger(__name__)
 
 IS_AMP_SUPPORTED = current_platform.is_amp_supported()
-USE_CPU_AMX = current_platform.is_cpu() and cpu_has_amx_support()
-_USE_AITER_TGEMM = current_platform.is_rocm() and envs.SGLANG_USE_ROCM_AITER_TGEMM
-if _USE_AITER_TGEMM:
-    from aiter.tuned_gemm import tgemm
-# gfx1250 has no tuned hipBLASLt bf16 kernels. For FLUX.2 shapes FlyDSL's a16w16
-# runs 930-960 TFLOPS vs 650-700 for Inductor's templates and ~880 for tgemm.
-if USE_AITER_GFX1250:
-    from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16 as _flydsl_gemm
-
-    @register_custom_op(
-        op_name="flydsl_gfx1250_linear",
-        fake_impl=lambda x, weight, bias=None: x.new_empty(
-            *x.shape[:-1], weight.shape[0]
-        ),
-    )
-    def _flydsl_linear(
-        x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        x_2d = x.reshape(-1, x.shape[-1])
-        m, n = x_2d.shape[0], weight.shape[0]
-        num_cus = torch.cuda.get_device_properties(x.device).multi_processor_count
-        # Measured on FLUX.2 shapes; 128-row tiles only when 256x256 underfills the CUs.
-        tile_m = 256 if -(-m // 256) * -(-n // 256) >= num_cus else 128
-        out = _flydsl_gemm(
-            x_2d,
-            weight,
-            bias=bias,
-            dtype=x.dtype,
-            tile_m=tile_m,
-            tile_n=256,
-            tile_k=64,
-            m_warp=2,
-            n_warp=4,
-            num_buffers=4,
-            variant="compute_bound",
-        )
-        return out.view(*x.shape[:-1], n)
-
-
-# Only M >= 256 was measured; below it torch.compile fuses the small GEMMs into
-# neighbours (modulation mm + SiLU). K must give the 4-stage pipeline 3+ tiles.
-_FLYDSL_MIN_M = 256
-_FLYDSL_MIN_K = 256
-
-
-def _use_flydsl_linear(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
-) -> bool:
-    return (
-        USE_AITER_GFX1250
-        and x.dtype in (torch.bfloat16, torch.float16)
-        and weight.dtype == x.dtype
-        and (bias is None or bias.dtype == x.dtype)
-        and x.numel() // x.shape[-1] >= _FLYDSL_MIN_M
-        and x.shape[-1] >= _FLYDSL_MIN_K
-        and x.stride(-1) == 1
-        and weight.stride(-1) == 1
-    )
-
-
-# aiter gemm_a16w16 kernels index operands with int32 offsets and fault beyond this.
-_AITER_TGEMM_MAX_NUMEL = 2**31
 WEIGHT_LOADER_V2_SUPPORTED = [
     "CompressedTensorsLinearMethod",
     "AWQMarlinLinearMethod",
@@ -131,13 +61,6 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     "HQQMarlinMethod",
     "QuarkLinearMethod",
 ]
-
-
-def _uses_weight_loader_v2(quant_method: QuantizeMethodBase) -> bool:
-    # Subclasses inherit their base method's parameter types and loader contract.
-    return any(
-        cls.__name__ in WEIGHT_LOADER_V2_SUPPORTED for cls in type(quant_method).__mro__
-    )
 
 
 def adjust_scalar_to_fused_array(
@@ -163,40 +86,6 @@ def adjust_scalar_to_fused_array(
         loaded_weight = loaded_weight[0]
 
     return param[shard_id], loaded_weight
-
-
-def _load_tensor_parallel_weight(
-    param: Parameter,
-    loaded_weight: torch.Tensor,
-    tp_rank: int,
-    shard_dim: int | None,
-    input_sizes: list[int] | None = None,
-    tp_size: int = 1,
-) -> None:
-    is_sharded_weight = getattr(param, "is_sharded_weight", False)
-    param_data = param.data
-    # Already-sharded checkpoints (e.g. bitsandbytes) must not be sliced twice.
-    if shard_dim is not None and not is_sharded_weight:
-        if input_sizes is not None and tp_size > 1:
-            # checkpoint segments and TP input segments have different layouts;
-            # packed weights and block scales store fewer entries per segment
-            factor = divide(sum(input_sizes), loaded_weight.shape[shard_dim])
-            sizes = [divide(size, factor) for size in input_sizes]
-            shards = []
-            for segment in loaded_weight.split(sizes, dim=shard_dim):
-                size = divide(segment.shape[shard_dim], tp_size)
-                shards.append(segment.narrow(shard_dim, tp_rank * size, size))
-            loaded_weight = torch.cat(shards, dim=shard_dim)
-        else:
-            shard_size = param_data.shape[shard_dim]
-            loaded_weight = loaded_weight.narrow(
-                shard_dim, tp_rank * shard_size, shard_size
-            )
-    # AutoFP8 scales can be stored as scalars rather than length-one tensors.
-    if len(loaded_weight.shape) == 0:
-        loaded_weight = loaded_weight.reshape(1)
-    assert param_data.shape == loaded_weight.shape
-    param_data.copy_(loaded_weight)
 
 
 class LinearMethodBase(QuantizeMethodBase):
@@ -243,9 +132,7 @@ class LinearMethodBase(QuantizeMethodBase):
 
 
 def apply_unquantized_linear(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None = None,
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
     """Apply a plain linear projection with the runtime's reference semantics."""
     if x.device.type == "mps":
@@ -257,71 +144,11 @@ def apply_unquantized_linear(
             None if bias is None else bias.to(torch.float32),
         ).to(x.dtype)
 
-    if _use_flydsl_linear(x, weight, bias):
-        return _flydsl_linear(x, weight, bias)
-
-    if (
-        _USE_AITER_TGEMM
-        and x.dtype in (torch.bfloat16, torch.float16)
-        and weight.dtype == x.dtype
-        and (bias is None or bias.dtype == x.dtype)
-        and x.numel() < _AITER_TGEMM_MAX_NUMEL
-        and x.numel() // x.shape[-1] * weight.shape[0] < _AITER_TGEMM_MAX_NUMEL
-    ):
-        return tgemm.mm(x, weight, bias)
-
     return (
         F.linear(x, weight, bias)
         if IS_AMP_SUPPORTED or bias is None
         else F.linear(x, weight, bias.to(x.dtype))
     )
-
-
-def pack_rows_into_one_buffer(params: list[torch.Tensor]) -> None:
-    """Move the tensors into consecutive rows of one new buffer and leave each a
-    view of its rows, so one GEMM can read them all (``rows_of_one_buffer``).
-    Only the views hold the buffer: moving or offloading a layer frees it."""
-    with torch.no_grad():
-        packed = torch.cat([param.data for param in params])
-    offset = 0
-    for param in params:
-        rows = param.shape[0]
-        param.data = packed[offset : offset + rows]
-        offset += rows
-
-
-def rows_of_one_buffer(parts: list[torch.Tensor]) -> torch.Tensor | None:
-    """``torch.cat(parts)`` without a copy while the parts are still consecutive
-    rows of one buffer; None once a move, load or offload gave one its own."""
-    first = parts[0]
-    storage = first.untyped_storage().data_ptr()
-    offset = first.storage_offset()
-    for part in parts:
-        if (
-            not part.is_contiguous()
-            or part.untyped_storage().data_ptr() != storage
-            or part.storage_offset() != offset
-            or part.dtype != first.dtype
-            or part.shape[1:] != first.shape[1:]
-        ):
-            return None
-        offset += part.numel()
-    rows = sum(part.shape[0] for part in parts)
-    return first.as_strided(
-        (rows, *first.shape[1:]), first.stride(), first.storage_offset()
-    )
-
-
-def apply_amx_packed_linear(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
-) -> torch.Tensor:
-    output = torch.ops.sgl_kernel.weight_packed_linear(
-        x.reshape(-1, x.shape[-1]).to(weight.dtype),
-        weight,
-        bias,
-        True,  # is_vnni
-    )
-    return output.view(*x.shape[:-1], -1)
 
 
 class UnquantizedLinearMethod(LinearMethodBase):
@@ -349,15 +176,9 @@ class UnquantizedLinearMethod(LinearMethodBase):
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if USE_CPU_AMX:
-            _amx_process_weight_after_loading(layer, ["weight"])
-
     def apply(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
-        if use_intel_amx_backend(layer):
-            return apply_amx_packed_linear(x=x, weight=layer.weight, bias=bias)
         return apply_unquantized_linear(x, layer.weight, bias)
 
 
@@ -408,46 +229,7 @@ class LinearBase(torch.nn.Module):
         raise NotImplementedError
 
 
-class ParallelLinear(LinearBase):
-    def __init__(
-        self,
-        input_size: int,
-        output_size: int,
-        skip_bias_add: bool = False,
-        params_dtype: torch.dtype | None = None,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ):
-        super().__init__(
-            input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix
-        )
-
-    def parallel_input(self, input: torch.Tensor) -> torch.Tensor:
-        return input
-
-    def apply_quant_method(
-        self, input_: torch.Tensor, bias: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, Parameter | None]:
-        bias = self.bias if not self.skip_bias_add else None
-        output_bias = self.bias if self.skip_bias_add else None
-        assert self.quant_method is not None
-        output = self.quant_method.apply(self, input_, bias)
-        return output, output_bias
-
-    def collect_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
-        return output_parallel
-
-    def forward(self, input: torch.Tensor) -> tuple[torch.Tensor, Parameter | None]:
-        input_parallel = self.parallel_input(input)
-        output_parallel, output_bias = self.apply_quant_method(
-            input_parallel, self.bias
-        )
-        output = self.collect_output(output_parallel)
-
-        return output, output_bias
-
-
-class ReplicatedLinear(ParallelLinear):
+class ReplicatedLinear(LinearBase):
     """Replicated linear layer.
 
     Args:
@@ -523,6 +305,13 @@ class ReplicatedLinear(ParallelLinear):
         )
         param.data.copy_(loaded_weight)
 
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, Parameter | None]:
+        bias = self.bias if not self.skip_bias_add else None
+        assert self.quant_method is not None
+        output = self.quant_method.apply(self, x, bias)
+        output_bias = self.bias if self.skip_bias_add else None
+        return output, output_bias
+
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size}"
         s += f", output_features={self.output_size}"
@@ -597,7 +386,7 @@ class MergedReplicatedLinear(ReplicatedLinear):
         param_data.copy_(loaded_weight)
 
 
-class ColumnParallelLinear(ParallelLinear):
+class ColumnParallelLinear(LinearBase):
     """Linear layer with column parallelism.
 
     The linear layer is defined as Y = XA + b. A is parallelized along
@@ -653,6 +442,9 @@ class ColumnParallelLinear(ParallelLinear):
 
         self.gather_output = gather_output
 
+        if output_sizes is None:
+            output_sizes = [output_size]
+
         assert self.quant_method is not None
         self.quant_method.create_weights(
             layer=self,
@@ -663,7 +455,7 @@ class ColumnParallelLinear(ParallelLinear):
             params_dtype=self.params_dtype,
             weight_loader=(
                 self.weight_loader_v2
-                if _uses_weight_loader_v2(self.quant_method)
+                if self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
                 else self.weight_loader
             ),
         )
@@ -685,9 +477,25 @@ class ColumnParallelLinear(ParallelLinear):
             self.register_parameter("bias", None)
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor) -> None:
-        _load_tensor_parallel_weight(
-            param, loaded_weight, self.tp_rank, getattr(param, "output_dim", None)
-        )
+        tp_rank = self.tp_rank
+        output_dim = getattr(param, "output_dim", None)
+
+        is_sharded_weight = getattr(param, "is_sharded_weight", False)
+        is_sharded_weight = is_sharded_weight
+
+        param_data = param.data
+        if output_dim is not None and not is_sharded_weight:
+            shard_size = param_data.shape[output_dim]
+            start_idx = tp_rank * shard_size
+            loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
+
+        # Special case for loading scales off disk, which often do not
+        # have a shape (such as in the case of AutoFP8).
+        if len(loaded_weight.shape) == 0:
+            loaded_weight = loaded_weight.reshape(1)
+
+        assert param_data.shape == loaded_weight.shape
+        param_data.copy_(loaded_weight)
 
     def weight_loader_v2(self, param: Parameter, loaded_weight: torch.Tensor) -> None:
         # Special case for loading scales off disk, which often do not
@@ -697,7 +505,12 @@ class ColumnParallelLinear(ParallelLinear):
             loaded_weight = loaded_weight.reshape(1)
         param.load_column_parallel_weight(loaded_weight=loaded_weight)
 
-    def collect_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_: torch.Tensor) -> tuple[torch.Tensor, Parameter | None]:
+        bias = self.bias if not self.skip_bias_add else None
+
+        # Matrix multiply.
+        assert self.quant_method is not None
+        output_parallel = self.quant_method.apply(self, input_, bias)
         if self.gather_output:
             # All-gather across the partitions.
             output = tensor_model_parallel_all_gather(
@@ -705,7 +518,8 @@ class ColumnParallelLinear(ParallelLinear):
             )
         else:
             output = output_parallel
-        return output
+        output_bias = self.bias if self.skip_bias_add else None
+        return output, output_bias
 
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size}"
@@ -815,6 +629,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             is_sharded_weight = getattr(param, "is_sharded_weight", False)
             # bitsandbytes loads the weights of the specific portion
             # no need to narrow
+            is_sharded_weight = is_sharded_weight
 
             param_data = param_data.narrow(output_dim, shard_offset, shard_size)
             start_idx = tp_rank * shard_size
@@ -1212,6 +1027,7 @@ class QKVParallelLinear(ColumnParallelLinear):
             is_sharded_weight = getattr(param, "is_sharded_weight", False)
             # bitsandbytes loads the weights of the specific portion
             # no need to narrow
+            is_sharded_weight = is_sharded_weight
 
             shard_idx = 0
             param_data = param_data.narrow(output_dim, shard_offset, shard_size)
@@ -1248,7 +1064,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         param_data.copy_(loaded_weight)
 
 
-class RowParallelLinear(ParallelLinear):
+class RowParallelLinear(LinearBase):
     """Linear layer with row parallelism.
 
     The linear layer is defined as Y = XA + b. A is parallelized along
@@ -1272,8 +1088,6 @@ class RowParallelLinear(ParallelLinear):
                        We skip adding bias but instead return it.
         params_dtype: Data type for the parameters.
         quant_config: Quantization configure.
-        input_sizes: Logical input segments sharded independently before
-                     concatenation. Requires input_is_parallel=True.
     """
 
     def __init__(
@@ -1288,20 +1102,11 @@ class RowParallelLinear(ParallelLinear):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         tp_group: dist.ProcessGroup = None,
-        input_sizes: list[int] | None = None,
     ):
         # Divide the weight matrix along the first dimension.
         self.tp_group = tp_group or get_tp_group()
         self.tp_rank = get_group_rank(self.tp_group)
         self.tp_size = get_group_size(self.tp_group)
-        self.input_sizes = input_sizes
-        if input_sizes is not None:
-            if not input_is_parallel or sum(input_sizes) != input_size:
-                raise ValueError(
-                    "input_sizes must sum to input_size and use parallel inputs"
-                )
-            for size in input_sizes:
-                divide(size, self.tp_size)
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1323,7 +1128,7 @@ class RowParallelLinear(ParallelLinear):
             params_dtype=self.params_dtype,
             weight_loader=(
                 self.weight_loader_v2
-                if _uses_weight_loader_v2(self.quant_method)
+                if self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
                 else self.weight_loader
             ),
         )
@@ -1346,26 +1151,28 @@ class RowParallelLinear(ParallelLinear):
             self.register_parameter("bias", None)
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
-        _load_tensor_parallel_weight(
-            param,
-            loaded_weight,
-            self.tp_rank,
-            getattr(param, "input_dim", None),
-            self.input_sizes,
-            self.tp_size,
-        )
+        tp_rank = self.tp_rank
+        input_dim = getattr(param, "input_dim", None)
+        is_sharded_weight = getattr(param, "is_sharded_weight", False)
+        # bitsandbytes loads the weights of the specific portion
+        # no need to narrow
+        is_sharded_weight = is_sharded_weight
+
+        param_data = param.data
+        if input_dim is not None and not is_sharded_weight:
+            shard_size = param_data.shape[input_dim]
+            start_idx = tp_rank * shard_size
+            loaded_weight = loaded_weight.narrow(input_dim, start_idx, shard_size)
+
+        # Special case for loading scales off disk, which often do not
+        # have a shape (such as in the case of AutoFP8).
+        if len(loaded_weight.shape) == 0:
+            loaded_weight = loaded_weight.reshape(1)
+
+        assert param_data.shape == loaded_weight.shape
+        param_data.copy_(loaded_weight)
 
     def weight_loader_v2(self, param: BasevLLMParameter, loaded_weight: torch.Tensor):
-        if self.input_sizes is not None and isinstance(param, RowvLLMParameter):
-            _load_tensor_parallel_weight(
-                param,
-                loaded_weight,
-                self.tp_rank,
-                param.input_dim,
-                self.input_sizes,
-                self.tp_size,
-            )
-            return
         # Special case for loading scales off disk, which often do not
         # have a shape (such as in the case of AutoFP8).
         if len(loaded_weight.shape) == 0:
@@ -1374,63 +1181,32 @@ class RowParallelLinear(ParallelLinear):
 
         param.load_row_parallel_weight(loaded_weight=loaded_weight)
 
-    def parallel_input(self, input: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_) -> tuple[torch.Tensor, Parameter | None]:
         if self.input_is_parallel:
-            input_parallel = input
+            input_parallel = input_
         else:
             tp_rank = self.tp_rank
             splitted_input = split_tensor_along_last_dim(
-                input, num_partitions=self.tp_size
+                input_, num_partitions=self.tp_size
             )
             input_parallel = splitted_input[tp_rank].contiguous()
-        return input_parallel
 
-    def apply_quant_method(
-        self, input: torch.Tensor, bias: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, Parameter | None]:
+        # Matrix multiply.
+        assert self.quant_method is not None
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
-        bias = self.bias if (not self.skip_bias_add and self.tp_rank == 0) else None
-        output_bias = self.bias if self.skip_bias_add else None
-
-        assert self.quant_method is not None
-        output_parallel = self.quant_method.apply(self, input, bias=bias)
-        return output_parallel, output_bias
-
-    def collect_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
+        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+        output_parallel = self.quant_method.apply(self, input_parallel, bias=bias_)
         if self.reduce_results and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(
                 output_parallel, tp_group=self.tp_group
             )
         else:
             output = output_parallel
-        return output
 
-    def supports_partial_into(self, input_: torch.Tensor) -> bool:
-        """Whether ``partial_into`` runs the GEMM ``forward`` runs on this input."""
-        bias = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        return (
-            type(self.quant_method) is UnquantizedLinearMethod
-            and current_platform.is_cuda()
-            # an out= GEMM is not differentiable
-            and not torch.is_grad_enabled()
-            and self.input_is_parallel
-            and input_.dim() >= 2
-            and input_.dtype == self.weight.dtype
-            and (
-                bias is None or (bias.dtype == input_.dtype and input_.is_contiguous())
-            )
-        )
+        output_bias = self.bias if self.skip_bias_add else None
 
-    def partial_into(self, input_: torch.Tensor, out: torch.Tensor) -> None:
-        """This rank's partial sum of ``forward``, before the all-reduce, written
-        into the 2D ``out``: the mm / addmm that ``F.linear`` lowers to."""
-        bias = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        rows = input_.reshape(-1, input_.shape[-1])
-        if bias is None:
-            torch.mm(rows, self.weight.t(), out=out)
-        else:
-            torch.addmm(bias, rows, self.weight.t(), out=out)
+        return output, output_bias
 
     def extra_repr(self) -> str:
         s = f"input_features={self.input_size_per_partition}"

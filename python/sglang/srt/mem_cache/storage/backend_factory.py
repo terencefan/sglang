@@ -3,13 +3,12 @@
 
 import importlib
 import logging
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 
-from sglang.srt.mem_cache.hicache_storage import (
-    HiCacheStorage,
-    HiCacheStorageConfig,
-    _maybe_wrap_hicache_storage_failure_injector,
-)
+from sglang.srt.mem_cache.hicache_storage import HiCacheStorage, HiCacheStorageConfig
+
+if TYPE_CHECKING:
+    pass
 
 logger = logging.getLogger(__name__)
 
@@ -84,22 +83,6 @@ class StorageBackendFactory:
             ImportError: If backend module cannot be imported
             Exception: If backend initialization fails
         """
-        backend = StorageBackendFactory._do_create_backend(
-            backend_name,
-            storage_config,
-            mem_pool_host,
-            **kwargs,
-        )
-        return _maybe_wrap_hicache_storage_failure_injector(backend)
-
-    @classmethod
-    def _do_create_backend(
-        cls,
-        backend_name: str,
-        storage_config: HiCacheStorageConfig,
-        mem_pool_host: Any,
-        **kwargs,
-    ) -> HiCacheStorage:
         # First check if backend is already registered
         if backend_name in cls._registry:
             registry_entry = cls._registry[backend_name]
@@ -177,8 +160,6 @@ class StorageBackendFactory:
         """Create built-in backend with original initialization logic."""
         if backend_name in ("file", "sim"):
             return backend_class(storage_config)
-        elif backend_name == "fast_file":
-            return backend_class(storage_config, mem_pool_host)
         elif backend_name == "nixl":
             return backend_class(storage_config)
         elif backend_name == "mooncake":
@@ -200,12 +181,6 @@ class StorageBackendFactory:
                 bytes_per_page = (
                     mem_pool_host.get_size_per_token() * mem_pool_host.page_size
                 )
-            else:
-                raise ValueError(
-                    "The hf3fs storage backend does not support "
-                    f"--hicache-mem-layout {mem_pool_host.layout!r}; supported "
-                    "layouts: page_first, page_first_direct, layer_first."
-                )
 
             dtype = mem_pool_host.dtype
             return backend_class.from_env_config(bytes_per_page, dtype, storage_config)
@@ -217,8 +192,6 @@ class StorageBackendFactory:
             return backend_class(storage_config, mem_pool_host)
         elif backend_name == "shm":
             return backend_class(storage_config, mem_pool_host)
-        elif backend_name == "seaweedfs":
-            return backend_class(storage_config, mem_pool_host)
         elif backend_name == "tensorcast":
             return backend_class(storage_config)
         else:
@@ -228,12 +201,6 @@ class StorageBackendFactory:
 # Register built-in storage backends
 StorageBackendFactory.register_backend(
     "file", "sglang.srt.mem_cache.hicache_storage", "HiCacheFile"
-)
-
-StorageBackendFactory.register_backend(
-    "fast_file",
-    "sglang.srt.mem_cache.storage.fast_file.fast_file_store",
-    "HiCacheFastFile",
 )
 
 StorageBackendFactory.register_backend(
@@ -298,10 +265,4 @@ StorageBackendFactory.register_backend(
     "tensorcast",
     "sglang.srt.mem_cache.storage.tensorcast_store.tensorcast_store",
     "TensorcastStore",
-)
-
-StorageBackendFactory.register_backend(
-    "seaweedfs",
-    "sglang.srt.mem_cache.storage.seaweedfs.seaweedfs_store",
-    "SeaweedFSStore",
 )

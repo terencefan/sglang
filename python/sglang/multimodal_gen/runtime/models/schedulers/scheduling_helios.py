@@ -14,10 +14,6 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from sglang.multimodal_gen.runtime.models.schedulers.unipc import (
-    compute_unipc_bh_coefficients,
-    unipc_predictor_step,
-)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
@@ -407,31 +403,39 @@ class HeliosScheduler:
             rks.append(rk)
             D1s.append((mi - m0) / rk)
 
-        # stacked on the device: torch.tensor() reads every rk and b back to the host
-        rks = (
-            torch.stack([*rks, torch.ones_like(h)])
-            if rks
-            else torch.ones(1, dtype=torch.get_default_dtype(), device=device)
-        )
+        rks.append(1.0)
+        rks = torch.tensor(rks, device=device)
 
-        R, b, h_phi_1, B_h = compute_unipc_bh_coefficients(
-            h, rks, order, self.predict_x0, self.config.solver_type
-        )
+        R = []
+        b = []
+
+        hh = -h if self.predict_x0 else h
+        h_phi_1 = torch.expm1(hh)
+        h_phi_k = h_phi_1 / hh - 1
+        factorial_i = 1
+
+        if self.config.solver_type == "bh1":
+            B_h = hh
+        elif self.config.solver_type == "bh2":
+            B_h = torch.expm1(hh)
+        else:
+            raise NotImplementedError()
+
+        for i in range(1, order + 1):
+            R.append(torch.pow(rks, i - 1))
+            b.append(h_phi_k * factorial_i / B_h)
+            factorial_i *= i + 1
+            h_phi_k = h_phi_k / hh - 1 / factorial_i
 
         R = torch.stack(R)
-        b = torch.stack(b)
+        b = torch.tensor(b, device=device)
 
         if len(D1s) > 0:
             D1s = torch.stack(D1s, dim=1)
             if order == 2:
-                rhos_p = torch.full((1,), 0.5, dtype=x.dtype, device=device)
+                rhos_p = torch.tensor([0.5], dtype=x.dtype, device=device)
             else:
-                # solve_ex skips the singularity check that reads info on the host
-                rhos_p = (
-                    torch.linalg.solve_ex(R[:-1, :-1], b[:-1])
-                    .result.to(device)
-                    .to(x.dtype)
-                )
+                rhos_p = torch.linalg.solve(R[:-1, :-1], b[:-1]).to(device).to(x.dtype)
         else:
             D1s = None
 
@@ -490,19 +494,31 @@ class HeliosScheduler:
             rks.append(rk)
             D1s.append((mi - m0) / rk)
 
-        # stacked on the device: torch.tensor() reads every rk and b back to the host
-        rks = (
-            torch.stack([*rks, torch.ones_like(h)])
-            if rks
-            else torch.ones(1, dtype=torch.get_default_dtype(), device=device)
-        )
+        rks.append(1.0)
+        rks = torch.tensor(rks, device=device)
 
-        R, b, h_phi_1, B_h = compute_unipc_bh_coefficients(
-            h, rks, order, self.predict_x0, self.config.solver_type
-        )
+        R = []
+        b = []
+        hh = -h if self.predict_x0 else h
+        h_phi_1 = torch.expm1(hh)
+        h_phi_k = h_phi_1 / hh - 1
+        factorial_i = 1
+
+        if self.config.solver_type == "bh1":
+            B_h = hh
+        elif self.config.solver_type == "bh2":
+            B_h = torch.expm1(hh)
+        else:
+            raise NotImplementedError()
+
+        for i in range(1, order + 1):
+            R.append(torch.pow(rks, i - 1))
+            b.append(h_phi_k * factorial_i / B_h)
+            factorial_i *= i + 1
+            h_phi_k = h_phi_k / hh - 1 / factorial_i
 
         R = torch.stack(R)
-        b = torch.stack(b)
+        b = torch.tensor(b, device=device)
 
         if len(D1s) > 0:
             D1s = torch.stack(D1s, dim=1)
@@ -510,9 +526,9 @@ class HeliosScheduler:
             D1s = None
 
         if order == 1:
-            rhos_c = torch.full((1,), 0.5, dtype=x.dtype, device=device)
+            rhos_c = torch.tensor([0.5], dtype=x.dtype, device=device)
         else:
-            rhos_c = torch.linalg.solve_ex(R, b).result.to(device).to(x.dtype)
+            rhos_c = torch.linalg.solve(R, b).to(device).to(x.dtype)
 
         if self.predict_x0:
             x_t_ = sigma_t / sigma_s0 * x - alpha_t * h_phi_1 * m0
@@ -567,9 +583,30 @@ class HeliosScheduler:
                 order=self.this_order,
             )
 
-        prev_sample = unipc_predictor_step(
-            self, model_output, model_output_convert, timestep, sample
+        for i in range(self.config.solver_order - 1):
+            self.model_outputs[i] = self.model_outputs[i + 1]
+            self.timestep_list[i] = self.timestep_list[i + 1]
+        self.model_outputs[-1] = model_output_convert
+        self.timestep_list[-1] = timestep
+
+        if self.config.lower_order_final:
+            this_order = min(
+                self.config.solver_order, len(self.timesteps) - self.step_index
+            )
+        else:
+            this_order = self.config.solver_order
+        self.this_order = min(this_order, self.lower_order_nums + 1)
+        assert self.this_order > 0
+
+        self.last_sample = sample
+        prev_sample = self.multistep_uni_p_bh_update(
+            model_output=model_output,
+            sample=sample,
+            order=self.this_order,
         )
+
+        if self.lower_order_nums < self.config.solver_order:
+            self.lower_order_nums += 1
 
         self._step_index += 1
 
@@ -614,12 +651,14 @@ class HeliosScheduler:
         all_timesteps: torch.FloatTensor | None = None,
         **kwargs,
     ) -> HeliosSchedulerOutput | tuple:
-        # timesteps are device scalars; torch.full() would read them on the host
         pred_image_or_video = self.convert_flow_pred_to_x0(
             flow_pred=model_output,
             xt=sample,
-            timestep=timestep.to(model_output.device, torch.long).expand(
-                model_output.shape[0]
+            timestep=torch.full(
+                (model_output.shape[0],),
+                timestep,
+                dtype=torch.long,
+                device=model_output.device,
             ),
             sigmas=dmd_sigmas,
             timesteps=dmd_timesteps,
@@ -628,9 +667,12 @@ class HeliosScheduler:
             prev_sample = self.add_noise(
                 pred_image_or_video,
                 dmd_noisy_tensor,
-                all_timesteps[cur_sampling_step + 1]
-                .to(model_output.device, torch.long)
-                .expand(model_output.shape[0]),
+                torch.full(
+                    (model_output.shape[0],),
+                    all_timesteps[cur_sampling_step + 1],
+                    dtype=torch.long,
+                    device=model_output.device,
+                ),
                 sigmas=dmd_sigmas,
                 timesteps=dmd_timesteps,
             )

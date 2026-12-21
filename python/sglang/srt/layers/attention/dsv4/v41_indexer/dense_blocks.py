@@ -3,36 +3,26 @@ its best blocks, a consumer takes its top-k among them."""
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import msgspec
 import torch
 
 from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
-    amax_topk_blocks,
-    candidate_block_mask,
-    candidate_row_lens,
-    candidate_topk,
+    mask_candidate_scores_,
+    select_candidate_block_mask,
     select_candidate_block_ids,
-    select_candidate_block_ids_triton,
     topk_among_blocks,
 )
-from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
-from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
-from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_platform
 
 from .scoring import (
     DeepGEMMPrefillData,
-    PagedDecodeScores,
     decode_scores,
-    dense_prefill_topk,
     get_deep_gemm_prefill_data,
     prefill_requests,
+    prefill_topk,
     score_tiles,
-    select_decode,
-    select_prefill_block_ids,
-    topk_ragged,
     write_decode,
     write_prefill,
 )
@@ -46,20 +36,19 @@ from .types import (
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
-# A compact DeepGEMM call packs one contiguous K range per query. Bound the
-# repeated K, including requests in the batch with disjoint candidate sets.
-_MAX_COMPACT_PREFILL_KEYS = 1 << 16
-
 
 class BlockIds(CandidateMetadata, msgspec.Struct):
     # [rows, n] int32 block ids of each query row, unordered, -1 padded; n is the
-    # largest kept count of the batch, at most topk_blocks. Hopper FP8 prefill
-    # sorts valid IDs once at publish time, ahead of the padding.
+    # largest kept count of the batch, at most topk_blocks
     blocks: torch.Tensor
     # prefill: query rows of each request in row order, for the late-layer tail
     rows_per_request: Optional[List[int]] = None
-    # Hopper decode materializes this once at the source and reuses it in consumers.
-    decode_mask: Optional[torch.Tensor] = None
+    # MACA INT8 decode keeps one bool per candidate block, shared by consumers.
+    mask: Optional[torch.Tensor] = None
+    # MACA FP4 verify=8 decode keeps per-request 8-row union of candidate blocks, shared across all 4 consumer layers.
+    union_blocks: Optional[torch.Tensor] = None
+    union_counts: Optional[torch.Tensor] = None
+    rel_blocks: Optional[torch.Tensor] = None
 
     def tail(self, rows_per_request: List[int]) -> BlockIds:
         assert self.rows_per_request is not None, "prefill block ids missing"
@@ -68,7 +57,11 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
             tail_rows_per_request=rows_per_request,
             device=self.blocks.device,
         )
-        return BlockIds(blocks=self.blocks[rows], rows_per_request=rows_per_request)
+        return BlockIds(
+            blocks=self.blocks[rows],
+            rows_per_request=rows_per_request,
+            mask=self.mask[rows] if self.mask is not None else None,
+        )
 
 
 class DenseBlocksBackend:
@@ -79,20 +72,16 @@ class DenseBlocksBackend:
         req_to_token: torch.Tensor,
         candidate_topk_blocks: int,
         candidate_block_size: int,
-        use_deep_gemm_publish: bool,
-        use_deep_gemm_consume: bool,
-        use_sm90_deep_gemm_consume: bool = False,
+        use_deep_gemm_prefill: bool,
     ) -> None:
         self.token_to_kv_pool = token_to_kv_pool
         self.req_to_token = req_to_token
         self.topk_blocks = candidate_topk_blocks
         self.block_size = candidate_block_size
-        self.use_deep_gemm_publish = use_deep_gemm_publish
-        self.use_deep_gemm_consume = use_deep_gemm_consume
-        self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
+        self.use_deep_gemm_prefill = use_deep_gemm_prefill
 
     def publish_prefill(self, inputs: PrefillInputs):
-        if self.use_deep_gemm_publish:
+        if self.use_deep_gemm_prefill:
             return self._deep_gemm_publish_prefill(inputs)
         return self._torch_publish_prefill(inputs)
 
@@ -101,26 +90,10 @@ class DenseBlocksBackend:
         inputs: PrefillInputs,
         published: Optional[BlockIds],
     ) -> None:
-        if self.use_deep_gemm_consume:
+        if self.use_deep_gemm_prefill:
             self._deep_gemm_consume_prefill(inputs, published)
-            return
-        if (
-            self.use_sm90_deep_gemm_consume
-            and published is not None
-            and published.blocks.shape[1] > 0
-            and inputs.seq_lens_cpu is not None
-        ):
-            candidate_width = published.blocks.shape[1] * self.block_size
-            context_width = max(inputs.seq_lens_cpu, default=0) // inputs.compress_ratio
-            compact = 2 * candidate_width <= context_width
-            if (
-                not compact
-                or published.blocks.shape[0] * candidate_width
-                <= _MAX_COMPACT_PREFILL_KEYS
-            ):
-                self._sm90_consume_prefill(inputs, published, compact=compact)
-                return
-        self._torch_consume_prefill(inputs, published)
+        else:
+            self._torch_consume_prefill(inputs, published)
 
     def publish_decode(self, inputs: DecodeInputs):
         d = decode_scores(
@@ -130,25 +103,61 @@ class DenseBlocksBackend:
         )
         if d is None:
             return None
-        if isinstance(d, PagedDecodeScores):
-            assert self.block_size == 8
-            blocks = amax_topk_blocks(
-                d.scores, d.lens, (d.lens + 7) // 8, self.topk_blocks
+        if d.slots is None:
+            blocks, keep = select_candidate_block_mask(
+                d.scores, d.lens, self.topk_blocks, self.block_size
             )
+            from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
+
+            metadata = inputs.paged_metadata
+            topk_transform_paged(
+                d.scores,
+                d.lens.to(torch.int32),
+                metadata.page_table,
+                inputs.out_page_indices,
+                metadata.compressed_page_size,
+                inputs.out_raw_indices,
+            )
+            return BlockIds(blocks=blocks, mask=keep)
+
+        blocks = select_candidate_block_ids(
+            d.scores,
+            d.lens[:, None],
+            topk_blocks=self.topk_blocks,
+            block_size=self.block_size,
+        )
+        union_tuple = None
+        if inputs.is_verify and d.direct_ratio in (1, 2):
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer_maca import (
+                build_candidate_block_union,
+                sparse_candidate_consume_enabled,
+            )
+
+            if (
+                os.environ.get("SGLANG_C550_SPARSE_CANDIDATE_CONSUME") == "1"
+                and self.block_size == 8
+                and 8 <= d.bs <= 256
+                and d.bs % 8 == 0
+            ):
+                union_tuple = build_candidate_block_union(
+                    blocks, d.lmax, block_size=self.block_size
+                )
+        if union_tuple is not None:
             published = BlockIds(
                 blocks=blocks,
-                decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
+                union_blocks=union_tuple[0],
+                union_counts=union_tuple[1],
+                rel_blocks=union_tuple[2],
             )
         else:
-            published = BlockIds(
-                blocks=select_candidate_block_ids(
-                    d.scores,
-                    d.lens[:, None],
-                    topk_blocks=self.topk_blocks,
-                    block_size=self.block_size,
-                )
-            )
-        select_decode(inputs, d, inputs.indexer.index_topk)
+            published = BlockIds(blocks=blocks)
+        k = min(inputs.indexer.index_topk, d.lmax)
+        from sglang.kernels.ops.attention.dsv4.fp4_indexer_maca import (
+            decode_radix_topk_indices,
+        )
+
+        idx = decode_radix_topk_indices(d.scores, d.lens, k)
+        write_decode(inputs, d, idx)
         return published
 
     def consume_decode(
@@ -156,18 +165,117 @@ class DenseBlocksBackend:
         inputs: DecodeInputs,
         published: Optional[BlockIds],
     ) -> None:
+        if (
+            published is not None
+            and published.union_blocks is not None
+            and published.union_counts is not None
+            and published.rel_blocks is not None
+            and inputs.is_verify
+        ):
+            from sglang.kernels.ops.attention.dsv4.fp4_indexer_maca import (
+                fp4_index_logits_decode_candidate_union,
+                sparse_candidate_consume_enabled,
+            )
+            from sglang.srt.layers.attention.dsv4.index_cache_kind import (
+                dsv4_index_cache_kind,
+            )
+            from . import scoring as _scoring_mod
+
+            ratio = inputs.compress_ratio
+            indexer = inputs.indexer
+            req, pos = inputs.req_rows, inputs.positions
+            bs = req.shape[0]
+            kind = dsv4_index_cache_kind()
+            if bs > 0 and kind.is_fp4 and published.blocks.shape[0] == bs:
+                lmax = min(
+                    inputs.paged_metadata.max_compressed_seq_len,
+                    self.req_to_token.shape[1] // ratio,
+                )
+                if _scoring_mod._mx_cols is not None:
+                    lmax = min(lmax, _scoring_mod._mx_cols // ratio)
+                if lmax > 0:
+                    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+                    if sparse_candidate_consume_enabled(
+                        q, req, self.req_to_token, ratio, self.block_size
+                    ):
+                        inputs.reset_outputs()
+                        lens = (pos + 1) // ratio
+                        weights = indexer.head_weights(inputs.x)
+                        table = self.token_to_kv_pool.get_index_k_with_scale_buffer(
+                            inputs.layer_id
+                        )
+                        page_size = table.shape[1] // kind.slot_bytes(
+                            indexer.index_head_dim
+                        )
+                        k = min(indexer.index_topk, lmax)
+                        idx = fp4_index_logits_decode_candidate_union(
+                            q,
+                            weights,
+                            self.req_to_token,
+                            lens,
+                            table,
+                            page_size,
+                            req,
+                            published.blocks,
+                            published.union_blocks,
+                            published.union_counts,
+                            published.rel_blocks,
+                            direct_ratio=ratio,
+                            lmax=lmax,
+                            topk=k,
+                        )
+                        d_sparse = _scoring_mod.DecodeScores(
+                            bs=bs,
+                            lmax=lmax,
+                            lens=lens,
+                            slots=self.req_to_token,
+                            scores=q,
+                            direct_ratio=ratio,
+                        )
+                        write_decode(inputs, d_sparse, idx.masked_fill(idx < 0, lmax))
+                        return
+
         d = decode_scores(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
-            candidate_mask=published.decode_mask if published is not None else None,
         )
         if d is None:
             return
         assert published is not None and published.blocks.shape[0] == d.bs
-        if isinstance(d, PagedDecodeScores):
-            assert published.decode_mask is not None
-            select_decode(inputs, d, inputs.indexer.index_topk)
+        if d.slots is None:
+            from sglang.kernels.ops.attention.dsv4 import topk_transform_paged
+
+            consume = published.mask
+            assert consume is not None
+            # This layer owns d.scores; no subsequent operation needs its
+            # unmasked values. Preserve the old mask -> native top-k flow.
+            mask_candidate_scores_(d.scores, consume, d.lens, self.block_size)
+            metadata = inputs.paged_metadata
+            # Ordinarily the candidate budget guarantees at least topk picks
+            # whenever lens > topk. Small budgets need to drop masked picks
+            # returned by a fixed-width native top-k, matching 0521's -1 padding.
+            may_underfill = (
+                (self.topk_blocks - 1) * self.block_size < inputs.out_page_indices.shape[1]
+            )
+            raw = inputs.out_raw_indices
+            if may_underfill and raw is None:
+                raw = torch.empty_like(inputs.out_page_indices)
+            topk_transform_paged(
+                d.scores,
+                d.lens.to(torch.int32),
+                metadata.page_table,
+                inputs.out_page_indices,
+                metadata.compressed_page_size,
+                raw,
+            )
+            if may_underfill:
+                valid = (raw >= 0) & (raw < d.lens[:, None])
+                columns = raw.clamp(0, d.lmax - 1).to(torch.int64)
+                valid &= consume.gather(1, columns // self.block_size)
+                inputs.out_page_indices.masked_fill_(~valid, -1)
+                if inputs.out_raw_indices is not None:
+                    inputs.out_raw_indices.masked_fill_(~valid, -1)
             return
         k = min(inputs.indexer.index_topk, d.lmax)
         idx = topk_among_blocks(
@@ -179,7 +287,7 @@ class DenseBlocksBackend:
 
     def _deep_gemm_publish_prefill(self, inputs: PrefillInputs):
         inputs.reset_outputs()
-        data = get_deep_gemm_prefill_data(inputs)
+        data = get_deep_gemm_prefill_data(inputs, self.req_to_token)
         if data is None:
             return None
         selected, blocks = _publish_prefill_blocks(
@@ -190,7 +298,6 @@ class DenseBlocksBackend:
             topk=inputs.indexer.index_topk,
             topk_blocks=self.topk_blocks,
             block_size=self.block_size,
-            fast_block_topk=self.use_sm90_deep_gemm_consume,
         )
         data.write_selection(selected, inputs)
         return BlockIds(blocks=blocks, rows_per_request=data.rows_per_request)
@@ -201,7 +308,7 @@ class DenseBlocksBackend:
         published: Optional[BlockIds],
     ) -> None:
         inputs.reset_outputs()
-        data = get_deep_gemm_prefill_data(inputs)
+        data = get_deep_gemm_prefill_data(inputs, self.req_to_token)
         if data is None:
             return
         assert published is not None
@@ -216,87 +323,20 @@ class DenseBlocksBackend:
         )
         data.write_selection(selected, inputs)
 
-    def _sm90_consume_prefill(
-        self, inputs: PrefillInputs, published: BlockIds, *, compact: bool
-    ) -> None:
-        inputs.reset_outputs()
-        data = get_deep_gemm_prefill_data(inputs)
-        if data is None:
-            return
-        blocks = published.blocks[: data.num_rows]
-        if compact:
-            selected = data.empty_selection(inputs.indexer.index_topk)
-            positions, lens = _pack_candidate_positions(
-                blocks, data.compress_lens, self.block_size
-            )
-            columns = data.request_starts[:, None] + positions
-            slots = data.k_slots[columns.clamp_max(data.k_slots.numel() - 1)]
-            kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
-                inputs.layer_id, slots.flatten()
-            )
-            width = positions.shape[1]
-            packed = msgspec.structs.replace(
-                data,
-                request_starts=torch.arange(
-                    data.num_rows, device=positions.device, dtype=torch.int32
-                )
-                * width,
-                lens_per_request=[width],
-                compress_lens=lens,
-            )
-            for tile, logits in score_tiles(packed, kv):
-                _select_candidate_positions(
-                    logits,
-                    positions[tile],
-                    lens[tile],
-                    data.request_starts[tile],
-                    selected[tile],
-                )
-            data.write_selection(selected, inputs)
-            return
-
-        kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
-            inputs.layer_id, data.k_slots
-        )
-        if max(data.lens_per_request, default=0) <= blocks.shape[1] * self.block_size:
-            # The source selected every visible block. Reuse full top-k directly.
-            dense_prefill_topk(data, kv, out=inputs.out_raw_indices[: data.num_rows])
-            data.write_page_indices(inputs)
-            return
-        selected = data.empty_selection(inputs.indexer.index_topk)
-        for tile, logits in score_tiles(data, kv):
-            positions, lens = _pack_candidate_positions(
-                blocks[tile], data.compress_lens[tile], self.block_size
-            )
-            compact_scores = logits.gather(1, positions.long())
-            _select_candidate_positions(
-                compact_scores,
-                positions,
-                lens,
-                data.request_starts[tile],
-                selected[tile],
-            )
-        data.write_selection(selected, inputs)
-
     # ---------- torch: per-request scores ----------
 
     def _torch_publish_prefill(self, inputs: PrefillInputs):
         picked = []  # (query rows, their block ids) per scored chunk
-        select_blocks = (
-            select_candidate_block_ids_triton
-            if envs.SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION.get()
-            and get_platform().is_sm90
-            else select_candidate_block_ids
-        )
         for request, chunks in prefill_requests(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
+            req_to_token=self.req_to_token,
         ):
             for chunk in chunks:
                 picked.append(
                     (
                         chunk.tok,
-                        select_blocks(
+                        select_candidate_block_ids(
                             chunk.scores,
                             chunk.lens[:, None],
                             topk_blocks=self.topk_blocks,
@@ -304,7 +344,7 @@ class DenseBlocksBackend:
                         ),
                     )
                 )
-                idx = chunk.scores.topk(request.k, dim=-1, sorted=False).indices
+                idx = prefill_topk(chunk.scores, request.k)
                 write_prefill(inputs, request, chunk, idx)
         width = max((ids.shape[1] for _, ids in picked), default=0)
         blocks = torch.full(
@@ -322,31 +362,20 @@ class DenseBlocksBackend:
         inputs: PrefillInputs,
         published: Optional[BlockIds],
     ) -> None:
-        if published is None:  # a DeepGEMM publish with no visible position
-            inputs.reset_outputs()
-            return
+        assert published is not None
         for request, chunks in prefill_requests(
             inputs=inputs,
             token_to_kv_pool=self.token_to_kv_pool,
-            candidate_blocks=published.blocks,
-            candidate_block_size=self.block_size,
+            req_to_token=self.req_to_token,
         ):
             for chunk in chunks:
-                if chunk.candidate_only:
-                    idx = candidate_topk(
-                        chunk.scores,
-                        published.blocks[chunk.tok],
-                        request.k,
-                        self.block_size,
-                    )
-                else:
-                    idx = topk_among_blocks(
-                        chunk.scores,
-                        chunk.lens,
-                        published.blocks[chunk.tok],
-                        request.k,
-                        block_size=self.block_size,
-                    )
+                idx = topk_among_blocks(
+                    chunk.scores,
+                    chunk.lens,
+                    published.blocks[chunk.tok],
+                    request.k,
+                    block_size=self.block_size,
+                )
                 write_prefill(
                     inputs, request, chunk, idx.masked_fill(idx < 0, request.lc)
                 )
@@ -359,65 +388,32 @@ def _publish_prefill_blocks(
     topk: int,
     topk_blocks: int,
     block_size: int,
-    fast_block_topk: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    from sglang.kernels.ops.attention.dsv4 import topk_transform_ragged_v2
+
     selected = data.empty_selection(topk)
     width = min(topk_blocks, -(-max(data.lens_per_request, default=0) // block_size))
     blocks = torch.full(
         (data.num_rows, width), -1, dtype=torch.int32, device=selected.device
     )
-    zero_offsets = torch.zeros_like(data.compress_lens) if fast_block_topk else None
-    for tile, logits in score_tiles(data, kv):
-        if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
-            lens = data.compress_lens[tile]
-            nblocks, _ = candidate_row_lens(lens, width)
-            select_prefill_block_ids(
-                logits, lens, nblocks, blocks[tile], offsets=zero_offsets[tile]
-            )
-        else:
-            _publish_tile_blocks(
-                data=data,
-                tile=tile,
-                logits=logits,
-                blocks=blocks[tile],
-                topk_blocks=topk_blocks,
-                block_size=block_size,
-            )
-        topk_ragged(
+    for tile, logits in score_tiles(data, kv, width_align=4):
+        _publish_tile_blocks(
+            data=data,
+            tile=tile,
+            logits=logits,
+            blocks=blocks[tile],
+            topk_blocks=topk_blocks,
+            block_size=block_size,
+        )
+        topk_transform_ragged_v2(
             logits,
             data.compress_lens[tile],
-            out=selected[tile],
-            offsets=data.request_starts[tile],
+            out_offsets=data.request_starts[tile],
+            out_indices=selected[tile],
         )
         # Free this tile's logits before the generator scores the next one.
         del logits
-    if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
-        padding = torch.iinfo(torch.int32).max
-        blocks = blocks.masked_fill_(blocks < 0, padding).sort(dim=-1).values
-        blocks.masked_fill_(blocks == padding, -1)
     return selected, blocks
-
-
-def _pack_candidate_positions(
-    blocks: torch.Tensor, lens: torch.Tensor, block_size: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Expand the publisher's sorted block IDs, with padding at the end."""
-    offsets = torch.arange(block_size, device=blocks.device, dtype=blocks.dtype)
-    positions = (blocks[:, :, None] * block_size + offsets).flatten(1)
-    valid = (positions >= 0) & (positions < lens[:, None])
-    return positions.masked_fill(~valid, 0), valid.sum(dim=1, dtype=torch.int32)
-
-
-def _select_candidate_positions(
-    logits: torch.Tensor,
-    positions: torch.Tensor,
-    lens: torch.Tensor,
-    starts: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    topk_ragged(logits, lens, out=out, offsets=torch.zeros_like(lens))
-    columns = positions.gather(1, out.clamp_min(0).long()) + starts[:, None]
-    out.copy_(columns.masked_fill(out < 0, -1))
 
 
 def _publish_tile_blocks(
@@ -454,9 +450,7 @@ def _consume_prefill_blocks(
     block_size: int,
 ) -> torch.Tensor:
     selected = data.empty_selection(topk)
-    # the block-aligned slices of `_consume_tile_blocks` stay within the logits width
-    assert FLAT_LOGITS_WIDTH_ALIGN % block_size == 0
-    for tile, logits in score_tiles(data, kv):
+    for tile, logits in score_tiles(data, kv, width_align=block_size):
         _consume_tile_blocks(
             data=data,
             tile=tile,

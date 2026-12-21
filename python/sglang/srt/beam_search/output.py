@@ -21,10 +21,9 @@ tokenizer processes can import this without pulling the scheduler graph.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Union
 
 from sglang.srt.beam_search.types import BeamSearchSequence
-from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.io_struct import (
     BatchEmbeddingOutput,
     BatchStrOutput,
@@ -40,7 +39,7 @@ def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:
     """Top num_return sequences, best score first; None for a group that ended
     without results. Finish reasons are JSON: the carrier crosses IPC."""
     # Scheduler-side only; keep schedule_batch out of the module import graph.
-    from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
+    from sglang.srt.managers.schedule_batch import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 
     group = req.beam_group
     results = getattr(group, "final_results", None)
@@ -78,7 +77,6 @@ def is_beam_search_batch(recv_obj: BatchTokenIDOutput) -> bool:
 
 def decode_beam_search_output(
     recv_obj: BatchTokenIDOutput,
-    headers: List[Optional[DetokenizeHeader]],
     *,
     tokenizer,
     disable_batch_decode: bool,
@@ -87,9 +85,8 @@ def decode_beam_search_output(
     """Fill each candidate sequence's `text` in place."""
     if disable_batch_decode:
         for i, beam_output in enumerate(recv_obj.beam_search_output):
-            header = headers[i]
-            if beam_output is None or header is None:
-                # A non-beam item of a mixed batch, or a row with no detokenize state.
+            if beam_output is None:
+                # Mixed batch: this item is not a beam request.
                 continue
             for beam in beam_output.sequences:
                 # A group's returned beams mix stop-finished and length-finished
@@ -97,33 +94,34 @@ def decode_beam_search_output(
                 trimmed_tokens = trim_matched_stop(
                     beam.tokens,
                     beam.finish_reason,
-                    header.no_stop_trim,
+                    recv_obj.no_stop_trim[i],
                 )
                 beam.text = tokenizer.decode(
                     trimmed_tokens,
-                    skip_special_tokens=header.skip_special_tokens,
-                    spaces_between_special_tokens=header.spaces_between_special_tokens,
+                    skip_special_tokens=recv_obj.skip_special_tokens[i],
+                    spaces_between_special_tokens=recv_obj.spaces_between_special_tokens[
+                        i
+                    ],
                 )
     else:
         # batch_decode takes scalar skip_special_tokens flags, so decode per
         # request; batching all would apply request 0's flags to everyone.
         for i, beam_output in enumerate(recv_obj.beam_search_output):
-            header = headers[i]
-            if beam_output is None or header is None:
-                # A non-beam item of a mixed batch, or a row with no detokenize state.
+            if beam_output is None:
+                # Mixed batch: this item is not a beam request.
                 continue
             trimmed_tokens = [
                 trim_matched_stop(
                     beam.tokens,
                     beam.finish_reason,
-                    header.no_stop_trim,
+                    recv_obj.no_stop_trim[i],
                 )
                 for beam in beam_output.sequences
             ]
             beam_texts = tokenizer.batch_decode(
                 trimmed_tokens,
-                skip_special_tokens=header.skip_special_tokens,
-                spaces_between_special_tokens=header.spaces_between_special_tokens,
+                skip_special_tokens=recv_obj.skip_special_tokens[i],
+                spaces_between_special_tokens=recv_obj.spaces_between_special_tokens[i],
             )
             for beam, text in zip(beam_output.sequences, beam_texts):
                 beam.text = text

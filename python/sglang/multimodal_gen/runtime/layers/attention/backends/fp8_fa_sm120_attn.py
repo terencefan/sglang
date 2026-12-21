@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FP8 attention for SM120/SM121 (GeForce RTX 50, RTX PRO Blackwell, GB10).
+"""FP8 attention backend for SM120 GPUs (GeForce RTX 50, RTX PRO Blackwell).
 
 Opt in with ``--attention-backend fp8_fa_sm120``. Q, K and V are quantized per head to
 E4M3 on the fly (two fused Triton passes), attention runs in FP8 with FP32
 accumulation, and the output is BF16. Expect about 5% relative RMS against cuDNN BF16
 per call on normally distributed inputs.
 
-Scope: dense, non-causal, batch 1, head_dim 128, BF16 inputs on SM120/SM121.
+Scope: dense, non-causal, batch 1, head_dim 128, BF16 inputs on an SM120 device.
 Everything else goes to cuDNN SDPA. Each distinct sequence length compiles once
 (about 10 s); later calls with the same shape reuse the compiled kernel. The FP8 and
 output buffers are allocated per call and belong to the caller.
@@ -29,6 +29,8 @@ logger = init_logger(__name__)
 
 
 class FP8FlashAttentionSM120Backend(AttentionBackend):
+    accept_output_buffer: bool = False
+
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
         return [HEAD_DIM]
@@ -66,6 +68,7 @@ class FP8FlashAttentionSM120Impl(AttentionImpl):
             prefix=prefix,
             **extra_impl_args,
         )
+        self._reported_fallbacks: set[str] = set()
 
     # --- dispatch -------------------------------------------------------------
 
@@ -81,12 +84,15 @@ class FP8FlashAttentionSM120Impl(AttentionImpl):
             return f"dtype {query.dtype} (kernel takes BF16)"
         if not query.is_cuda:
             return "non-CUDA tensors"
-        if torch.cuda.get_device_capability(query.device) not in ((12, 0), (12, 1)):
-            return "device is not SM120/SM121"
+        if torch.cuda.get_device_capability(query.device) != (12, 0):
+            return "device is not SM120"
         return None
 
     def _report_fallback(self, reason: str) -> None:
-        logger.warning_once(
+        if reason in self._reported_fallbacks:
+            return
+        self._reported_fallbacks.add(reason)
+        logger.warning(
             "fp8_fa_sm120 attention: %s; using cuDNN SDPA for these calls.", reason
         )
 
@@ -158,6 +164,8 @@ class FP8FlashAttentionSM120Impl(AttentionImpl):
         try:
             if used is not None:
                 live_output = self._run(query[:used], key[:used], value[:used])
+                if used == query.shape[0]:
+                    return live_output
                 output = torch.zeros_like(query)
                 output[:used].copy_(live_output)
                 return output

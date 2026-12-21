@@ -121,10 +121,15 @@ def _handle_attention_backend(attn, forward_batch, backend_name):
     disable_ragged = (backend_name in ["flashinfer", "flashmla"]) and (
         attn.flashinfer_mla_disable_ragged or attn.qk_rope_head_dim == 0
     )
+    original_forward_mode = getattr(forward_batch, "_original_forward_mode", None)
 
     if (
         not disable_ragged
         and forward_batch.forward_mode.is_extend_without_speculative()
+        and (
+            original_forward_mode is None
+            or original_forward_mode.is_extend_without_speculative()
+        )
         and (
             (
                 sum_extend_prefix_lens >= attn.chunked_prefix_cache_threshold
@@ -179,6 +184,12 @@ def handle_attention_trtllm_mla(attn, forward_batch):
         return AttnForwardMethod.MHA_CHUNKED_KV
     else:
         return _dispatch_mla_subtype(attn, forward_batch)
+
+
+def handle_attention_tokenspeed_mla(attn, forward_batch):
+    # tokenspeed_mla shares the trtllm_mla dispatch pattern: pure prefill goes
+    # via MHA chunked KV (TRT-LLM ragged), spec decode / decode goes via MLA.
+    return handle_attention_trtllm_mla(attn, forward_batch)
 
 
 def handle_attention_aiter(attn, forward_batch):
@@ -262,10 +273,11 @@ AttentionBackendRegistry.register("fa3", handle_attention_fa3)
 AttentionBackendRegistry.register("flashmla", handle_attention_flashmla)
 AttentionBackendRegistry.register("fa4", handle_attention_fa4)
 AttentionBackendRegistry.register("trtllm_mla", handle_attention_trtllm_mla)
-# CuteDSL shares TRT-LLM's prefill implementation. Cached prefill must use
-# expanded MHA heads, not the default handler's absorbed-MLA dimensions.
-AttentionBackendRegistry.register("cutedsl_mla", handle_attention_trtllm_mla)
+AttentionBackendRegistry.register("tokenspeed_mla", handle_attention_tokenspeed_mla)
 AttentionBackendRegistry.register("aiter", handle_attention_aiter)
 AttentionBackendRegistry.register("dsa", handle_attention_dsa)
+AttentionBackendRegistry.register(
+    "nsa", handle_attention_dsa
+)  # Deprecated alias; use "dsa"
 AttentionBackendRegistry.register("triton", handle_attention_triton)
 AttentionBackendRegistry.register("intel_xpu", handle_attention_intel_xpu)

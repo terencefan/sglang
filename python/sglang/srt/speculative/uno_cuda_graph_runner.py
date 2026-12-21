@@ -1,6 +1,6 @@
 import torch
 
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
@@ -71,9 +71,9 @@ class UnoDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         model_runner.lora_manager.reset_lora_batch()
         super().__init__(model_runner, record_nolora_graph=forward_width > 1, **kwargs)
 
-    def capture_prepare(self, size, num_tokens=None):
+    def capture_prepare(self, size, stream_idx=None, num_tokens=None):
         forward_batch, attn_backend, pp_proxy_tensors = super().capture_prepare(
-            size, num_tokens=num_tokens
+            size, stream_idx=stream_idx, num_tokens=num_tokens
         )
         # UNO owns token-row routing directly. K2's generic graph runner now
         # keys LoRA setup off lora_manager presence, so suppress its synthetic
@@ -123,6 +123,7 @@ class UnoDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         self,
         size,
         forward,
+        stream_idx=None,
         variant_label=None,
         attention_variant=None,
     ):
@@ -132,6 +133,7 @@ class UnoDecodeCudaGraphRunner(DecodeCudaGraphRunner):
                 return super().capture_one_shape(
                     size,
                     forward,
+                    stream_idx,
                     None,
                     attention_variant,
                 )
@@ -144,6 +146,7 @@ class UnoDecodeCudaGraphRunner(DecodeCudaGraphRunner):
                 return super().capture_one_shape(
                     size,
                     forward,
+                    stream_idx,
                     None,
                     attention_variant,
                 )
@@ -160,12 +163,13 @@ class UnoDecodeCudaGraphRunner(DecodeCudaGraphRunner):
         super().capture_one_shape(
             size,
             forward,
+            stream_idx,
             variant_label,
             attention_variant,
         )
         self._lora_state.reset()
 
-    def get_spec_info(self, num_tokens: int, ragged_verify_layout=None):
+    def get_spec_info(self, num_tokens: int):
         if self._tree_draft_mode:
             return UnoForwardInput(
                 spec_input_type=SpecInputType.UNO_DRAFT,

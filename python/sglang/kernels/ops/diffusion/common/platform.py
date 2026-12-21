@@ -27,6 +27,8 @@ from typing import Callable, TypeVar
 
 F = TypeVar("F", bound=Callable)
 
+_CUDA_LIKE = frozenset({"cuda", "hip"})
+
 
 def platform_key() -> str:
     """Return the live device family: ``cuda``/``hip``/``npu``/``mps``/``musa``/``xpu``/``cpu``.
@@ -38,8 +40,14 @@ def platform_key() -> str:
     """
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
-    for name in ("cuda", "hip", "npu", "mps", "musa", "xpu"):
-        if getattr(current_platform, f"is_{name}")():
+    # Some torch-musa builds expose CUDA-compatible APIs (including
+    # ``torch.cuda.is_available`` and ``Tensor.is_cuda``).  Check MUSA first so
+    # those compatibility shims do not accidentally select a Triton CUDA path.
+    for name in ("musa", "cuda", "hip", "npu", "mps", "xpu"):
+        predicate = (
+            is_musa if name == "musa" else getattr(current_platform, f"is_{name}")
+        )
+        if predicate():
             return name
     return "cpu"
 
@@ -68,6 +76,39 @@ def is_xpu() -> bool:
     from sglang.multimodal_gen.runtime.platforms import current_platform
 
     return current_platform.is_xpu()
+
+
+def is_musa() -> bool:
+    """Return whether the runtime is MUSA, including CUDA-compatible shims."""
+    # Some torch-musa builds expose ``torch.version.musa`` without adding a
+    # ``torch.musa`` namespace.  Check the version marker before consulting
+    # the platform plugin so those builds are not mistaken for CUDA.
+    try:
+        import torch
+
+        if getattr(torch.version, "musa", None) is not None:
+            return True
+    except Exception:
+        pass
+
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    return current_platform.is_musa()
+
+
+def is_maca() -> bool:
+    """Return whether the runtime uses the MetaX (MACA) compiler stack."""
+    try:
+        import torch
+
+        return "metax" in torch.__version__.lower()
+    except Exception:
+        return False
+
+
+def has_triton() -> bool:
+    """True when the live device runs the Triton implementations."""
+    return platform_key() in _CUDA_LIKE
 
 
 def lazy_fallback(kind: str, name: str) -> Callable:

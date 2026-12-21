@@ -25,7 +25,7 @@ struct FusedEHNormParams {
 };
 
 template <int64_t kHidden, bool kUsePDL, typename T>
-__global__ void fused_eh_norm_kernel(const __grid_constant__ FusedEHNormParams params) {
+__global__ void fused_eh_norm_kernel(const   FusedEHNormParams params) {
   using namespace device;
   using Storage = norm::StorageType<T, kHidden>;
 
@@ -83,7 +83,7 @@ struct FusedEHNormKernel {
     auto device_ = SymbolicDevice{};
     H.set_value(kHidden);
     H2.set_value(kHidden * 2);
-    device_.set_options<kDLGPU>();
+    device_.set_options<kDLCUDA>();
 
     TensorMatcher({N, H}).with_strides({SE, 1}).with_dtype<T>().with_device(device_).verify(embeds);
     TensorMatcher({N, H}).with_strides({SP, 1}).with_dtype<T>().with_device(device_).verify(previous_hidden);

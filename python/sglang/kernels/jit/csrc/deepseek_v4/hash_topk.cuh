@@ -1,7 +1,6 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
@@ -16,6 +15,12 @@ namespace sglang {
 // Hash routing ignores scores, so an all-underflowed row would renorm 0/0 to NaN.
 constexpr float kRenormalizeSumEpsilon = 1e-20f;
 
+[[maybe_unused]]
+SGL_DEVICE float act_sqrt_softplus(float x) {
+  const float softplus = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
+  return sqrtf(softplus);
+}
+
 struct MoEHashTopKParams {
   const float* __restrict__ router_logits;
   const int64_t* __restrict__ input_id;
@@ -29,8 +34,8 @@ struct MoEHashTopKParams {
   float routed_scaling_factor;
 };
 
-template <bool kUsePDL>
-__global__ void moe_hash_topk_fused(const MoEHashTopKParams __grid_constant__ params) {
+template <auto Fn, bool kUsePDL>
+__global__ void moe_hash_topk_fused(const MoEHashTopKParams  params) {
   using namespace device;
   const auto& [
     router_logits, input_id, tid2eid, topk_ids, topk_weights, // pointers
@@ -51,7 +56,7 @@ __global__ void moe_hash_topk_fused(const MoEHashTopKParams __grid_constant__ pa
   int32_t expert_id = 0;
   if (lane_id < topk) {
     expert_id = tid2eid[token_id * topk + lane_id];
-    routed_weight = activation::sqrt_softplus(router_logits[warp_id * num_routed_experts + expert_id]);
+    routed_weight = Fn(router_logits[warp_id * num_routed_experts + expert_id]);
   }
 
   const auto routed_sum = device::warp::reduce_sum(routed_weight);
@@ -76,7 +81,7 @@ struct TopKParams {
   uint32_t num_tokens;
 };
 
-__global__ void mask_topk_ids_padded_region(const TopKParams __grid_constant__ params) {
+__global__ void mask_topk_ids_padded_region(const TopKParams  params) {
   const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t warp_id = tid / device::kWarpThreads;
   const uint32_t lane_id = tid % device::kWarpThreads;
@@ -89,9 +94,9 @@ __global__ void mask_topk_ids_padded_region(const TopKParams __grid_constant__ p
   device::PDLTriggerSecondary<true>();
 }
 
-template <bool kUsePDL>
+template <auto Fn, bool kUsePDL>
 struct HashTopKKernel {
-  static constexpr auto kernel = moe_hash_topk_fused<kUsePDL>;
+  static constexpr auto kernel = moe_hash_topk_fused<Fn, kUsePDL>;
 
   static void
   run(const tvm::ffi::TensorView router_logits,
@@ -106,7 +111,7 @@ struct HashTopKKernel {
     auto E = SymbolicSize{"num_routed_experts"};
     auto K = SymbolicSize{"topk_fused"};
     auto device = SymbolicDevice{};
-    device.set_options<kDLGPU>();
+    device.set_options<kDLCUDA>();
 
     TensorMatcher({N, E})  //
         .with_dtype<float>()
@@ -167,7 +172,7 @@ struct MaskKernel {
     auto K = SymbolicSize{"topk"};
     auto D = SymbolicSize{"stride"};
     auto device = SymbolicDevice{};
-    device.set_options<kDLGPU>();
+    device.set_options<kDLCUDA>();
     TensorMatcher({N, K})  //
         .with_strides({D, 1})
         .with_dtype<int32_t>()
@@ -178,7 +183,7 @@ struct MaskKernel {
     const int32_t* ntn_ptr = nullptr;
     int32_t ntn_value = 0;
     const auto ntn_dev = num_token_non_padded.device().device_type;
-    if (ntn_dev == kDLGPU) {
+    if (ntn_dev == kDLCUDA) {
       RuntimeCheck(is_type<int32_t>(num_token_non_padded.dtype()), "num_token_non_padded on CUDA must be int32");
       ntn_ptr = static_cast<const int32_t*>(num_token_non_padded.data_ptr());
     } else if (ntn_dev == kDLCPU) {

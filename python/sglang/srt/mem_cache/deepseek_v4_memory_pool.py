@@ -2,58 +2,39 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
-from typing import (
-    Any,
-    FrozenSet,
-    List,
-    Literal,
-    NamedTuple,
-    Optional,
-    Sequence,
-    Tuple,
-    Union,
-)
+from typing import List, Literal, NamedTuple, Optional, Sequence, Tuple, Union
 
-import msgspec
 import torch
 
-from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.attention.dsa import index_buf_accessor
 from sglang.kernels.ops.attention.dsv4 import (
+    clear_unaccepted_c128_draft_states,
     fused_k_norm_rope_flashmla,
+    fused_k_norm_rope_int8_flashmla,
+    fused_norm_rope_inplace,
     fused_store_cache,
+    fused_store_cache_int8_v41,
 )
+from sglang.kernels.ops.attention.dsv4 import (
+    index_buf_accessor as dsv4_index_buf_accessor,
+)
+from sglang.kernels.ops.attention.dsv4.index_buf_accessor import NopeFp8RopeBf16Pack
+from sglang.srt.layers.attention.dsv4.index_cache_kind import dsv4_index_cache_kind
 from sglang.kernels.ops.attention.dsv4.kv_layout import (
     KVLayout,
     is_valid_kv_layout_pair,
-)
-from sglang.kernels.ops.attention.dsv4.kv_norm_rope_store import (
-    fused_k_norm_rope_uniform_fp8,
+    kv_cache_bytes_per_token,
+    kv_cache_page_bytes,
+    kv_cache_scale_bytes_per_token,
 )
 from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import layout
-from sglang.kernels.ops.kvcache import dsa_index_k_cache, dsv4_main_kv_store
-from sglang.kernels.ops.kvcache.dsv4_c128_cleanup import (
-    clear_unaccepted_c128_draft_states,
-)
-from sglang.kernels.ops.kvcache.dsv4_main_kv_store import NopeFp8RopeBf16Pack
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
-from sglang.srt.mem_cache.base_hisparse_memory_pool import (
-    HiSparseDevicePoolMappingMixin,
-)
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
-from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
-    DSV4CheckpointBufferInfo,
-    DSV4CompressedBufferInfo,
-    DSV4IndexerBufferInfo,
-    DSV4PagedBufferInfo,
-)
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
-from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
-from sglang.srt.mem_cache.hicache_storage import PoolName
-from sglang.srt.mem_cache.memory_pool import KVCache
+from sglang.srt.mem_cache.memory_pool import KVCache, get_tensor_size_bytes
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
-from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
+from sglang.srt.utils import ceil_div, is_hip, is_maca
 
 logger = logging.getLogger(__name__)
 
@@ -82,8 +63,12 @@ def get_compress_state_ring_size(compress_ratio: int, num_draft_tokens: int = 0)
     # Online c128 keeps one (max, sum, kv) state per index instead of a 128-slot
     # ring of raw tokens, so ring_size collapses to 1.
     if compress_ratio == 128 and ONLINE_C128:
-        if is_speculative and not envs.SGLANG_EXPERIMENTAL_ONLINE_C128_MTP.get():
-            raise AssertionError("online c128 does not support MTP")
+        allow_speculative = (
+            envs.SGLANG_EXPERIMENTAL_ONLINE_C128_MTP.get()
+            or envs.SGLANG_EXPERIMENTAL_ONLINE_C128_DSPARK.get()
+        )
+        if is_speculative and not allow_speculative:
+            raise AssertionError("online c128 speculative decoding is not enabled")
         return 1
     if is_speculative:
         return 16 if compress_ratio == 4 else 256
@@ -134,31 +119,6 @@ def get_compress_state_write_pad(compress_ratio: int, ring_size: int) -> int:
     return ring_size - window_size + 2 if ring_size > window_size else 0
 
 
-def is_dspark_spec() -> bool:
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-    spec_algorithm = get_spec().speculative_algorithm
-    return (
-        spec_algorithm is not None
-        and SpeculativeAlgorithm.from_string(spec_algorithm).is_dspark()
-    )
-
-
-def uses_draft_swa_ring() -> bool:
-    """Whether the DSpark draft keeps its SWA KV in a per-request ring, so no SWA
-    state is tree-owned under encoder replay. The HIP backend still addresses the
-    draft SWA through the target's paged full-to-SWA mapping."""
-    return get_exec().features.enable_encoder_swa_bounded_replay and not _is_hip
-
-
-def get_draft_swa_ring_size(
-    sliding_window: int, max_draft_tokens: int, page_size: int
-) -> int:
-    # A draft block and a verify commit write past the committed window; whole
-    # pages match the target request window's rows, so PD sends both as one list.
-    return ceil_div(sliding_window + max_draft_tokens, page_size) * page_size
-
-
 def get_swa_ring_size(sliding_window: int, is_speculative: bool = False) -> int:
     # A verify batch writes its draft tokens ahead of the committed position.
     spec_extra = (get_spec().speculative_num_draft_tokens - 1) if is_speculative else 0
@@ -168,7 +128,7 @@ def get_swa_ring_size(sliding_window: int, is_speculative: bool = False) -> int:
 def resolve_unified_kv_fp8(unified_fp8: Optional[bool] = None) -> bool:
     """Per-pool fp8 layout; None follows SGLANG_DSV4_UNIFIED_KV_FP8. False keeps this
     pool bf16 while target fused-Q still keys off the global switch."""
-    from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+    from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
         is_unified_kv_fp8,
     )
 
@@ -201,45 +161,54 @@ def resolve_compressed_kv_layout(
     if kv_layout is KVLayout.V4:
         assert option in (None, "fp8"), "the V4 main cache only pairs with V4 caches"
         return KVLayout.V4
-    assert kv_layout.encoding is KVLayout.V41, f"{kv_layout} is not a main-cache layout"
-    use_fp4 = option == "fp4" or (option is None and compress_ratio in (1, 2))
-    encoding = KVLayout.V41_FP4 if use_fp4 else KVLayout.V41
-    return encoding.with_interleaved(kv_layout.is_interleaved)
+    if kv_layout is KVLayout.V41_INT8:
+        assert option is None, "the INT8 main cache has no fp8/fp4 compressed variants"
+        return KVLayout.V41_INT8
+    assert kv_layout is KVLayout.V41, f"{kv_layout} is not a main-cache layout"
+    if option == "fp8":
+        return KVLayout.V41
+    if option == "fp4":
+        return KVLayout.V41_FP4
+    return KVLayout.V41_FP4 if compress_ratio in (1, 2) else KVLayout.V41
+
+
+def flashmla_supports_v41_kv_layouts() -> bool:
+    """Whether the installed FlashMLA decode kernel reads the V41 / V41_FP4
+    formats; its docstring lists the bytes-per-token it detects."""
+    try:
+        from sgl_kernel.flash_mla import flash_mla_with_kvcache
+    except Exception:
+        return False
+    return "528" in (flash_mla_with_kvcache.__doc__ or "")
 
 
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
-    family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
-    AITER attention."""
+    family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA."""
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
-    if get_exec().kernel.dsv4_attn_backend == "flashmla_mega" and mode != "v41_new":
-        mode = "v41"
-    if get_exec().kernel.dsv4_attn_backend == "trtllm":
-        assert mode in ("auto", "v4") and option in ("auto", "fp8"), (
-            "trtllm uses uniform FP8 pools, not the packed V4.1 KV layouts"
-        )
-        return KVLayout.V4, None
     if mode == "v4":
         return KVLayout.V4, None if option == "auto" else option
-    assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
-    is_sm100 = current_arch().is_sm(10)
-    if _is_hip:
-        supported = (
-            is_gfx95_supported() and resolve_hip_flashmla_backend() == "aiter_sparse"
-        )
-        if mode == "auto" and not supported:
-            return KVLayout.V4, None
-        if not supported or mode == "v41_new":
-            raise ValueError(
-                "V4.1 KV layouts on HIP require gfx950 with aiter_sparse attention, "
-                "which reads the block-split v41 layout"
-            )
-        return KVLayout.V41, option
-    if mode == "auto" and not is_sm100:
+    assert mode in ("v41", "v41_int8", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
+    is_sm100 = (
+        torch.cuda.is_available()
+        and torch.version.cuda is not None
+        and torch.cuda.get_device_capability()[0] == 10
+    )
+    supported = flashmla_supports_v41_kv_layouts()
+    if mode == "auto":
+        if is_sm100 and supported:
+            return KVLayout.V41, option
         return KVLayout.V4, None
+    if is_maca() and mode == "v41_int8":
+        return KVLayout.V41_INT8, None
     assert is_sm100, "the V4.1 KV cache layouts need an SM100 / SM103 GPU"
-    return (KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41), option
+    if not supported:
+        logger.warning(
+            "SGLANG_DSV4_KV_LAYOUT=v41 but the installed FlashMLA does not advertise "
+            "the V4.1 KV cache formats; the attention kernel will reject the cache."
+        )
+    return KVLayout.V41, option
 
 
 class DeepSeekV4SingleKVPool(KVCache):
@@ -277,17 +246,18 @@ class DeepSeekV4SingleKVPool(KVCache):
 
         # Paged FlashMLA layout of this pool's pages; see KVLayout.
         self.kv_layout = KVLayout.parse(kv_layout)
+        if self.dtype is torch.int8:
+            if self.kv_layout not in (KVLayout.V4, KVLayout.V41_INT8):
+                raise ValueError("INT8 main KV requires the V4/V41_INT8 packed layout")
         self.scale_pad = 1
         self.quantize_block_size = self.kv_layout.tile_size
         # V4 keeps its 64 RoPE dims in bf16; the V4.1 layouts quantize them too.
         self.rope_storage_dtype = torch.bfloat16
-        self.k_with_scale_buffer_dtype = torch.int8
+        if self.dtype is not torch.bfloat16:
+            self.k_with_scale_buffer_dtype = torch.int8
+        else:
+            self.k_with_scale_buffer_dtype = torch.bfloat16
         self._create_buffers()
-
-    def paged_buffer_info(self) -> DSV4PagedBufferInfo:
-        return DSV4PagedBufferInfo.from_buffers(
-            self.kv_buffer, page_slots=self.page_size, layout=self.kv_layout.value
-        )
 
     def _create_buffers(self):
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -306,6 +276,10 @@ class DeepSeekV4SingleKVPool(KVCache):
                 ]
 
     def get_bytes_per_token(self) -> int:
+        if self.dtype is torch.int8:
+            return kv_cache_bytes_per_token(self.kv_layout, self.dtype)
+        if self.dtype is torch.bfloat16:
+            return (self.qk_nope_head_dim + self.qk_rope_head_dim) * 2
         if self.kv_layout is not KVLayout.V4:
             assert self.qk_nope_head_dim + self.qk_rope_head_dim == 512
             return self.kv_layout.bytes_per_token
@@ -320,18 +294,27 @@ class DeepSeekV4SingleKVPool(KVCache):
     def create_buffer(self, *, num_pages: int):
         bytes_per_token = self.get_bytes_per_token()
         self.kv_cache_total_dim = bytes_per_token
-        self.bytes_per_page_padded = self.kv_layout.page_bytes(self.page_size)
+        if self.dtype is torch.bfloat16:
+            assert self.kv_layout is KVLayout.V4
+            self.bytes_per_page_padded = self.page_size * bytes_per_token
+            return torch.zeros(
+                num_pages, self.bytes_per_page_padded // 2,
+                dtype=torch.bfloat16, device=self.device,
+            )
+        self.bytes_per_page_padded = kv_cache_page_bytes(
+            self.kv_layout, self.dtype, self.page_size
+        )
 
         if self.kv_layout is KVLayout.V4:
-            assert bytes_per_token == 448 + 64 * 2 + 8, (
-                "DSV4 KV layout: qk_nope_head_dim FP8 (448) + qk_rope_head_dim BF16 "
-                "(64*2) + nope FP8 scales + scale_pad = 584 bytes/token"
+            assert bytes_per_token == 448 + 64 * 2 + kv_cache_scale_bytes_per_token(self.kv_layout, self.dtype), (
+                "DSV4 V4 KV layout requires 448 quantized NOPE bytes, "
+                "64*2 BF16 RoPE bytes, and dtype-specific scales"
             )
             assert (
                 self.bytes_per_page_padded
                 == ceil_div(self.page_size * bytes_per_token, 576) * 576
             )
-        assert self.store_dtype == torch.uint8
+        assert self.store_dtype in (torch.uint8, torch.int8)
 
         return torch.zeros(
             num_pages,
@@ -339,6 +322,12 @@ class DeepSeekV4SingleKVPool(KVCache):
             dtype=self.store_dtype,
             device=self.device,
         )
+
+    def get_kv_size_bytes(self):
+        kv_size_bytes = 0
+        for kv_cache in self.kv_buffer:
+            kv_size_bytes += get_tensor_size_bytes(kv_cache)
+        return kv_size_bytes
 
     def set_key_buffer(
         self,
@@ -350,7 +339,7 @@ class DeepSeekV4SingleKVPool(KVCache):
             "the (fp8 nope, bf16 rope, 7 scales) pack is the V4 layout; "
             f"a {self.kv_layout.value} pool is written through set_key_buffer_fused"
         )
-        dsv4_main_kv_store.SetKAndS.execute(
+        dsv4_index_buf_accessor.SetKAndS.execute(
             pool=self,
             buf=self.kv_buffer[layer_id],
             loc=loc,
@@ -367,6 +356,18 @@ class DeepSeekV4SingleKVPool(KVCache):
         """Quantize ``cache_k`` ``[n, 512]`` bf16 into this pool's layout at ``loc``.
         ``freqs_cis`` (V4.1 only) rotates the RoPE tail in-kernel, so the input is
         the un-rotated latent and the fp4 / fp8 rounding happens once."""
+        if self.dtype is torch.bfloat16:
+            return dsv4_index_buf_accessor.SetK.execute(
+                pool=self, buf=self.kv_buffer[layer_id], loc=loc,
+                k_cache=cache_k.to(torch.bfloat16),
+            )
+        elif self.kv_layout is KVLayout.V41_INT8:
+            return fused_store_cache_int8_v41(
+                input=cache_k,
+                cache=self.kv_buffer[layer_id],
+                indices=loc,
+                page_size=self.page_size,
+            )
         return fused_store_cache(
             input=cache_k,
             cache=self.kv_buffer[layer_id],
@@ -399,13 +400,6 @@ class DeepSeekV4UniformFP8KVPool(DeepSeekV4SingleKVPool):
 
     def get_bytes_per_token(self) -> int:
         return self.qk_nope_head_dim + self.qk_rope_head_dim
-
-    def paged_buffer_info(self) -> DSV4PagedBufferInfo:
-        # kv_layout stays V4 for the attention backend, but the rows are
-        # 512-byte uniform FP8 that the V4 token-granular copy cannot split.
-        return DSV4PagedBufferInfo.from_buffers(
-            self.kv_buffer, page_slots=self.page_size, layout="uniform_fp8"
-        )
 
     def create_buffer(self, *, num_pages: int):
         bytes_per_token = self.get_bytes_per_token()
@@ -454,7 +448,7 @@ class DeepSeekV4UniformFP8KVPool(DeepSeekV4SingleKVPool):
         ] = cache_k.to(torch.float8_e4m3fn).view(torch.uint8)
 
 
-class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPool):
+class HiSparseC4DevicePool(DeepSeekV4SingleKVPool):
     def __init__(
         self,
         size: int,
@@ -496,14 +490,27 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
         )
         self.compress_ratio = 4
 
+    def register_mapping(self, full_to_hisparse_device_index_mapping: torch.Tensor):
+        self.full_to_hisparse_device_index_mapping = (
+            full_to_hisparse_device_index_mapping
+        )
+
     def translate_loc_from_full_to_compressed(self, full_indices: torch.Tensor):
         mask = (full_indices + 1) % self.compress_ratio == 0
         compressed_indices = full_indices[mask] // self.compress_ratio
         return compressed_indices
 
     def translate_loc_to_hisparse_device(self, compressed_indices: torch.Tensor):
-        return (
-            super().translate_loc_to_hisparse_device(compressed_indices).to(torch.int32)
+        return self.full_to_hisparse_device_index_mapping[compressed_indices].to(
+            torch.int32
+        )
+
+    def _translate_loc_to_hisparse_device(self, compressed_indices: torch.Tensor):
+        return self.full_to_hisparse_device_index_mapping[compressed_indices]
+
+    def translate_loc_from_full_to_hisparse_device(self, full_indices: torch.Tensor):
+        return self._translate_loc_to_hisparse_device(
+            self.translate_loc_from_full_to_compressed(full_indices)
         )
 
     def set_key_buffer(
@@ -548,15 +555,14 @@ def dsv41_index_page_size() -> int:
 
 DSV41_INDEX_PAGE_SIZE = dsv41_index_page_size()
 
-
+CSA_INDEX_CACHE_TYPE_MAP = {
+    "fp8":  torch.uint8,
+    "fp4":  torch.uint8,
+    "int8":  torch.int8,
+    }
 class DeepSeekV4IndexerPool(KVCache):
     quant_block_size = 128
-    index_k_with_scale_buffer_dtype = torch.uint8
-
-    @property
-    def index_key_bytes_per_token(self) -> int:
-        # GetKAndS reads it; index_k_with_scale_buffer keeps fp8 keys.
-        return self.index_head_dim
+    index_k_with_scale_buffer_dtype =  CSA_INDEX_CACHE_TYPE_MAP[envs.SGLANG_DSV4_INDEX_CACHE_TYPE.get()]
 
     def __init__(
         self,
@@ -570,7 +576,6 @@ class DeepSeekV4IndexerPool(KVCache):
         start_layer: Optional[int] = None,
         end_layer: Optional[int] = None,
         use_fp4_indexer: Optional[bool] = None,
-        global_page_size: Optional[int] = None,
     ):
         super().__init__(
             size,
@@ -583,18 +588,12 @@ class DeepSeekV4IndexerPool(KVCache):
             end_layer,
         )
         self.index_head_dim = index_head_dim
-        self.index_page_size = self.page_size
-        self.global_page_size = global_page_size or page_size
         if use_fp4_indexer is None:
             use_fp4_indexer = get_exec().kernel.enable_deepseek_v4_fp4_indexer
         self.use_fp4_indexer = use_fp4_indexer
         self.uses_aiter_fp4_layout = _is_hip and self.use_fp4_indexer
         # Low-ratio pools round to nearest even; c4 keeps threshold rounding.
         self.index_k_rne = False
-        # aiter's row-group page-8 layout inside each page (pack_kv_cache): page size and shapes
-        # are unchanged but the bytes are not, so PD peers must use the same layout and a
-        # persisted cache written under the other one must be cleared before switching
-        self.index_k_page8 = False
 
         self._create_buffer()
 
@@ -605,10 +604,7 @@ class DeepSeekV4IndexerPool(KVCache):
 
     def _create_buffer(self):
         page_bytes = self.page_size * self.get_bytes_per_token()
-        # Same page count as the KV pool of this ratio: PD registers both by page.
-        num_pages = _num_dsv4_physical_kv_pages(
-            self.size, self.page_size, self.global_page_size
-        )
+        num_pages = (self.size + self.page_size + 1) // self.page_size
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
             with (
                 torch.cuda.use_mem_pool(self.custom_mem_pool)
@@ -645,6 +641,12 @@ class DeepSeekV4IndexerPool(KVCache):
                     for _ in range(self.layer_num)
                 ]
 
+    def get_kv_size_bytes(self):
+        kv_size_bytes = 0
+        for kv_cache in self.index_k_with_scale_buffer:
+            kv_size_bytes += get_tensor_size_bytes(kv_cache)
+        return kv_size_bytes
+
     def get_kv_buffer(self, layer_id: int) -> Tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError()
 
@@ -661,41 +663,14 @@ class DeepSeekV4IndexerPool(KVCache):
         return self.index_k_with_scale_buffer[layer_id]
 
     def contiguous_page_row_buffers(self) -> List[torch.Tensor]:
-        """2D page rows: fused key/scale for CUDA FP8 or FP4; separate payload
-        and scale for the HIP FP4 layout."""
+        """Every indexer buffer as 2D page rows for PD and HiCache: one fused key+scale
+        buffer per layer under FP8, separate payload and scale buffers under FP4."""
         if self.index_k_with_scale_buffer is not None:
             return self.index_k_with_scale_buffer
         return [
             buf.view(torch.uint8).flatten(1)
             for buf in (*self.index_k_payload_buffer, *self.index_k_scale_buffer)
         ]
-
-    def indexer_buffer_info(self) -> DSV4IndexerBufferInfo:
-        if self.index_k_with_scale_buffer is not None:
-            return DSV4IndexerBufferInfo(
-                key=DSV4PagedBufferInfo.from_buffers(
-                    self.index_k_with_scale_buffer,
-                    page_slots=self.index_page_size,
-                    layout="index_fused",
-                )
-            )
-        page_slots = self.index_k_payload_buffer[0].shape[3]
-        scale_slots = self.index_k_scale_buffer[0].shape[3]
-        if scale_slots != page_slots:
-            raise ValueError(
-                "FP4 indexer payload and scale must agree on slots per page: "
-                f"payload={page_slots}, scale={scale_slots}"
-            )
-        rows = self.contiguous_page_row_buffers()
-        key_layers = len(self.index_k_payload_buffer)
-        return DSV4IndexerBufferInfo(
-            key=DSV4PagedBufferInfo.from_buffers(
-                rows[:key_layers], page_slots=page_slots, layout="index_fp4"
-            ),
-            scale=DSV4PagedBufferInfo.from_buffers(
-                rows[key_layers:], page_slots=page_slots, layout="index_fp4"
-            ),
-        )
 
     def get_index_k_fp4_payload_buffer(self, layer_id: int) -> torch.Tensor:
         return self.index_k_payload_buffer[layer_id]
@@ -712,7 +687,7 @@ class DeepSeekV4IndexerPool(KVCache):
         max_seq_len: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         buf = self.index_k_with_scale_buffer[layer_id]
-        return dsa_index_k_cache.GetKAndS.execute(
+        return index_buf_accessor.GetKAndS.execute(
             self,
             buf,
             page_indices=page_indices,
@@ -729,7 +704,7 @@ class DeepSeekV4IndexerPool(KVCache):
         index_k_scale: torch.Tensor,
     ) -> None:
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
-        dsa_index_k_cache.SetKAndS.execute(
+        index_buf_accessor.SetKAndS.execute(
             pool=self, buf=buf, loc=loc, index_k=index_k, index_k_scale=index_k_scale
         )
 
@@ -753,23 +728,7 @@ class DeepSeekV4IndexerPool(KVCache):
         loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
-        if self.uses_aiter_fp4_layout:
-            # the FlyDSL kernels read the fp4 payload and the packed ue8m0 scales
-            # from two buffers
-            from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache_hip import (
-                store_fp4_index_k_cache_split,
-            )
-
-            return store_fp4_index_k_cache_split(
-                cache_k,
-                self.index_k_payload_buffer[layer_id - self.start_layer],
-                self.index_k_scale_buffer[layer_id - self.start_layer],
-                loc,
-                page_size=self.page_size,
-                rne=self.index_k_rne,
-                page8=self.index_k_page8,
-            )
-        from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import (
+        from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
             store_fp4_index_k_cache,
         )
 
@@ -781,56 +740,57 @@ class DeepSeekV4IndexerPool(KVCache):
             rne=self.index_k_rne,
         )
 
+    # --- OOM fix: view the page-major payload/scale regions instead of
+    # materialising an [n, width] int64 column index (which is 8x the size of
+    # the gathered int8 result). Both regions are regular 2-D blocks inside
+    # each row: [page_size * width payload | page_size * 4 scale].
+    def _payload_view(self, buf: torch.Tensor, width: int) -> torch.Tensor:
+        p = self.page_size
+        return buf.as_strided(
+            (buf.shape[0], p, width),
+            (buf.stride(0), width, 1),
+            buf.storage_offset(),
+        )
+
+    def _scale_view(self, buf: torch.Tensor, payload_width: int) -> torch.Tensor:
+        p = self.page_size
+        return buf.as_strided(
+            (buf.shape[0], p, 4),
+            (buf.stride(0), 4, 1),
+            buf.storage_offset() + p * payload_width,
+        )
+
     def get_index_k_fp4(
         self, layer_id: int, slots: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Packed fp4 rows at `slots`: (payload int8 [n, 64], scales int32 [n]),
-        from the page layout [page_size * 64 payload | page_size * 4 scale]."""
-        assert self.use_fp4_indexer, "packed readback only applies to the fp4 layout"
+        """Packed rows at `slots`. The fp4 layout returns (payload int8 [n, 64],
+        scales int32 [n]) from [page_size * 64 payload | page_size * 4 scale]; the
+        int8 layout returns (payload int8 [n, 128], scales float32 [n]) from
+        [page_size * 128 payload | page_size * 4 scale]."""
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
-        if buf.is_cuda:
-            from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import (
-                gather_fp4_index_k,
-            )
-
-            return gather_fp4_index_k(buf, slots, page_size=self.page_size)
         slots = slots.to(torch.int64)
         p = self.page_size
-        page, off = (slots // p).unsqueeze(-1), slots % p
-        payload_cols = (off * 64).unsqueeze(-1) + torch.arange(64, device=buf.device)
-        scale_cols = (p * 64 + off * 4).unsqueeze(-1) + torch.arange(
-            4, device=buf.device
-        )
-        payload = buf[page, payload_cols].view(torch.int8)  # [n, 64]
-        scales = buf[page, scale_cols].contiguous().view(torch.int32).squeeze(-1)
-        return payload, scales
+        page, off = slots // p, slots % p
+        width = 64 if self.use_fp4_indexer else 128
+        payload = self._payload_view(buf, width)[page, off]  # [n, width] int8
+        scales_raw = self._scale_view(buf, width)[page, off]  # [n, 4] int8
+        if self.use_fp4_indexer:
+            return payload.view(torch.int8), (
+                scales_raw.contiguous().view(torch.int32).squeeze(-1)
+            )
+        # int8 layout: the payload rows are plain int8, the scales plain float32.
+        return payload, scales_raw.contiguous().view(torch.float32).squeeze(-1)
 
     def get_index_k_dequant(
         self, layer_id: int, slots: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        """Dequantized bf16 [n, index_head_dim] index K; `slots` None reads the pool."""
         from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
-
+        from sglang.srt.mem_cache.maca_indexer_dequant import dequant
         assert self.use_fp4_indexer, "dequant readback only applies to the fp4 layout"
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
         if slots is None:
             slots = torch.arange(self.size, device=buf.device)
-        slots = slots.to(torch.int64)
-        # Page layout: see get_index_k_fp4.
-        p = self.page_size
-        page, off = (slots // p).unsqueeze(-1), slots % p
-        payload_cols = (off * 64).unsqueeze(-1) + torch.arange(64, device=buf.device)
-        scale_cols = (p * 64 + off * 4).unsqueeze(-1) + torch.arange(
-            4, device=buf.device
-        )
-        u = buf[page, payload_cols].view(torch.uint8)  # [n, 64]
-        codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)  # [n, 64, 2]
-        vals = DSV4_DEQUANT_FP4_TABLE.to(buf.device)[codes.long()].flatten(
-            1
-        )  # [n, 128]
-        exps = buf[page, scale_cols].to(torch.int32) & 0xFF  # [n, 4]
-        scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
-        return (vals * scales).to(torch.bfloat16)
+        return dequant(buf, slots, self.page_size, DSV4_DEQUANT_FP4_TABLE)
 
 
 class _CompressedPoolConfig(NamedTuple):
@@ -968,7 +928,8 @@ class DeepSeekV4UnifiedKVPool:
 
     def get_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         if self.fp8:
-            # one ptr/layer; PD uses get_contiguous_buf_infos / SWA_RING
+            # One pointer and row size per layer would describe only the nope pool.
+            # TODO(danli103): report both pools once a consumer needs them.
             raise NotImplementedError(
                 "get_buf_infos describes one pool per layer; the fp8 rope pool "
                 "would be dropped (SGLANG_DSV4_UNIFIED_KV_FP8=1)."
@@ -978,42 +939,10 @@ class DeepSeekV4UnifiedKVPool:
         item_lens = [b[0].nbytes for b in self.kv_buffer]
         return data_ptrs, data_lens, item_lens
 
+    def get_kv_size_bytes(self) -> int:
+        buffers = self.kv_buffer + (self.kv_buffer_rope if self.fp8 else [])
+        return sum(get_tensor_size_bytes(buf) for buf in buffers)
 
-# Per compression ratio: KV, RoPE, indexer key and indexer scale region names.
-_DSV4_REGION_NAMES = {
-    1: (
-        PoolName.DEEPSEEK_V4_C1,
-        None,
-        PoolName.DEEPSEEK_V4_C1_INDEXER,
-        PoolName.DEEPSEEK_V4_C1_INDEXER_SCALE,
-    ),
-    2: (
-        PoolName.DEEPSEEK_V4_C2,
-        None,
-        PoolName.DEEPSEEK_V4_C2_INDEXER,
-        PoolName.DEEPSEEK_V4_C2_INDEXER_SCALE,
-    ),
-    4: (
-        PoolName.DEEPSEEK_V4_C4,
-        PoolName.DEEPSEEK_V4_C4_ROPE,
-        PoolName.DEEPSEEK_V4_C4_INDEXER,
-        PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
-    ),
-    128: (PoolName.DEEPSEEK_V4_C128, PoolName.DEEPSEEK_V4_C128_ROPE, None, None),
-}
-
-
-class ExtraHostRegion(msgspec.Struct, frozen=True, kw_only=True):
-    """Device buffers a subclass keeps beside the compressed-KV layout, which
-    HiCache mirrors page by page, keyed by the main pool's page id."""
-
-    pool_name: PoolName
-    device_pool: Any
-    # [main pages, bytes per main page] uint8 views, one per owning layer.
-    device_buffers: list
-    item_bytes: int
-    # Stage-local transfer layer id -> index into device_buffers.
-    layer_mapping: dict
 
 
 class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
@@ -1070,7 +999,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         assert self.kv_layout in (
             KVLayout.V4,
             KVLayout.V41,
-            KVLayout.V41_NEW,
+            KVLayout.V41_INT8,
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
         self.compressed_kv_layout_option = compressed_kv_layout
         c4_logical_size = c128_size * 32
@@ -1083,7 +1012,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         )
         self.c4_logical_size = c4_logical_size
         self.c128_size = c128_size
-        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
             is_unified_kv_fp8,
             is_unified_kv_triton,
         )
@@ -1151,7 +1080,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.online_mtp_max_draft_tokens = online_mtp_max_draft_tokens
         self.online_c128_state_num_req_slots = c128_state_pool_size
         self.online_c128_mtp_pending_seq_lens: Optional[torch.Tensor] = None
-        if ONLINE_C128 and envs.SGLANG_EXPERIMENTAL_ONLINE_C128_MTP.get():
+        if ONLINE_C128 and self.online_mtp_max_draft_tokens > 0:
             self.online_c128_mtp_pending_seq_lens = torch.empty(
                 self.online_c128_state_num_req_slots, dtype=torch.int64, device=device
             )
@@ -1167,7 +1096,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         else:
             self._stage_start = 0
             self._stage_end = len(compression_ratios)
-        self.stage_layer_ids = tuple(range(self._stage_start, self._stage_end))
         stage_ratios = compression_ratios[self._stage_start : self._stage_end]
 
         assert page_size % swa_page_size == 0
@@ -1195,71 +1123,49 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.indexer_head_dim = indexer_head_dim
 
-        # Layers without SWA (a subclass's full-attention ones) get no buffer.
-        swa_layer_num = len(self.swa_layer_ids())
+        stage_layer_num = len(stage_ratios)
         kv_pool_cls: type = DeepSeekV4SingleKVPool
 
         self.request_window = None
-        self.request_window_memory = None
-        self.full_to_swa_index_mapping = None
-        # Per req slot, the first position whose draft SWA rows this request
-        # wrote: the ring restarts at the cached prefix, and a PD decode receives
-        # the prefill's mark as request-row state.
-        self.swa_valid_from: Optional[torch.Tensor] = None
         encoder_replay = get_exec().features.enable_encoder_swa_bounded_replay
-        # Under encoder replay the target keeps SWA in a per-request window. A
-        # draft without its own ring still reads the target's full-to-SWA mapping,
-        # so the target then keeps its paged SWA allocator.
-        self.needs_paged_swa_allocator = not encoder_replay or (
-            not uses_draft_swa_ring() and get_spec().speculative_algorithm is not None
+        # DSpark's draft shares the target's full-to-SWA mapping, so the target
+        # keeps its paged SWA allocator even under encoder replay.
+        self.needs_paged_swa_allocator = (
+            not encoder_replay
+            or is_draft_worker
+            or get_spec().speculative_algorithm is not None
         )
         if encoder_replay and not is_draft_worker:
-            from sglang.srt.mem_cache.dsv41_request_window import (
-                RequestWindowSpec,
-                request_window_workspace_rows,
-            )
-            from sglang.srt.mem_cache.kv.memory.request_window import (
-                RequestWindowMemory,
-            )
+            from sglang.srt.mem_cache.dsv41_request_window import RequestWindow
+
+            def make_window_pool(size, layers):
+                return self._make_kv_pool(
+                    size=size,
+                    page_size=swa_page_size,
+                    dtype=dtype,
+                    layer_num=layers,
+                    device=device,
+                    enable_memory_saver=enable_memory_saver,
+                    global_page_size=swa_page_size,
+                    kv_layout=self.kv_layout,
+                )
 
             self.swa_kv_pool = None
             self.unified_kv_pool = None
-            window_spec = RequestWindowSpec.create(
+            from sglang.srt.runtime_context import get_schedule
+
+            chunk = get_schedule().chunked_prefill_size or 0
+            self.request_window = RequestWindow(
+                make_window_pool,
                 num_slots=self.num_req_slots,
-                layers=swa_layer_num,
+                layers=stage_layer_num,
                 page_size=swa_page_size,
                 capacity=self.sliding_window + (online_mtp_max_draft_tokens or 0),
-                workspace_rows=request_window_workspace_rows(
-                    self.num_req_slots,
-                    self.sliding_window,
-                    online_mtp_max_draft_tokens or 0,
+                workspace_rows=(self.num_req_slots + 1) * self.sliding_window
+                + max(
+                    chunk,
+                    (self.num_req_slots + 1) * (1 + (online_mtp_max_draft_tokens or 0)),
                 ),
-                kv_layout=self._window_kv_layout(),
-            )
-            self.request_window_memory = RequestWindowMemory(
-                window_spec,
-                dtype=dtype,
-                device=device,
-                enable_memory_saver=enable_memory_saver,
-            )
-            self.request_window = self.request_window_memory.view
-        elif uses_draft_swa_ring():
-            # The DSpark draft writes SWA rows only from target hidden states, never
-            # while attending, so it addresses its ring directly with no workspace.
-            self.unified_kv_pool = None
-            self.swa_req_ring_size = get_draft_swa_ring_size(
-                self.sliding_window, online_mtp_max_draft_tokens or 0, swa_page_size
-            )
-            self.swa_kv_pool = self._make_kv_pool(
-                size=self.num_req_slots * self.swa_req_ring_size,
-                page_size=swa_kv_page_size,
-                dtype=dtype,
-                layer_num=swa_layer_num,
-                device=device,
-                enable_memory_saver=enable_memory_saver,
-                global_page_size=swa_page_size,
-                kv_layout=self._window_kv_layout(),
-                cls=kv_pool_cls,
             )
         elif self._unified_kv:
             assert self.kv_layout is KVLayout.V4, (
@@ -1299,41 +1205,18 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 size=swa_size,
                 page_size=swa_kv_page_size,
                 dtype=dtype,
-                layer_num=swa_layer_num,
+                layer_num=stage_layer_num,
                 device=device,
                 enable_memory_saver=enable_memory_saver,
                 global_page_size=swa_page_size,
-                kv_layout=self._window_kv_layout(),
+                kv_layout=self.kv_layout,
                 cls=kv_pool_cls,
             )
 
-        if (
-            is_draft_worker
-            and not _is_hip
-            and self.swa_kv_pool is not None
-            and is_dspark_spec()
-        ):
-            # Kept for the ring and for paged SWA alike, so both PD roles
-            # register it; it stays 0 unless the ring restarts or PD writes it.
-            with (
-                torch.cuda.use_mem_pool(self.custom_mem_pool)
-                if self.custom_mem_pool
-                else nullcontext()
-            ):
-                self.swa_valid_from = torch.zeros(
-                    self.num_req_slots, dtype=torch.int64, device=device
-                )
-
-        if self.request_window is not None:
-            swa_storage = "request_window"
-        elif self.swa_req_ring_size is not None:
-            swa_storage = "ring"
-        else:
-            swa_storage = "paged"
         logger.info(
             "DSV4 SWA storage: worker=%s, storage=%s, paged_allocator=%s",
             "draft" if is_draft_worker else "target",
-            swa_storage,
+            "request_window" if self.request_window is not None else "paged",
             self.needs_paged_swa_allocator,
         )
         self.full_size = full_size
@@ -1384,22 +1267,20 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         assert self.full_to_swa_index_mapping is not None
         return self.full_to_swa_index_mapping[kv_indices]
 
-    def set_swa_valid_from(self, slots: torch.Tensor, valid_from: torch.Tensor) -> None:
-        """The draft SWA rows of ``slots`` below ``valid_from`` are not this
-        request's: the slot's previous owner wrote them, or no one did."""
-        self.swa_valid_from[slots] = valid_from
-
-    def get_swa_valid_from_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
-        """The draft SWA valid-from, which PD sends as request-row state."""
-        if self.swa_valid_from is None:
-            return [], [], []
-        mark = self.swa_valid_from
-        return [mark.data_ptr()], [mark.nbytes], [mark[0].nbytes]
-
     def get_contiguous_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         data_ptrs: List[int] = []
         data_lens: List[int] = []
         item_lens: List[int] = []
+
+        if self._unified_kv_fp8:
+            # One pointer and one buf[0]-sized row per layer covers only the fp8 nope
+            # pool; the remote side would decode rows against stale rope.
+            # TODO(danli103): ship the rope pool as a second per-layer entry.
+            raise NotImplementedError(
+                "PD disaggregation is not supported with "
+                "SGLANG_DSV4_UNIFIED_KV_FP8=1 (the transfer assumes a single "
+                "unified pool; the rope pool would be silently dropped)."
+            )
 
         def append_page_buffer(buf: torch.Tensor) -> None:
             assert buf.ndim == 2, f"expected 2D buffer, got {buf.ndim}D"
@@ -1407,38 +1288,25 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             data_lens.append(buf.nbytes)
             item_lens.append(buf[0].nbytes)
 
-        def append_unified_compress(buf: torch.Tensor, ratio: int) -> None:
-            # Compressed pages sit after the SWA ring; PD indices are page ids
-            # into this region. SWA itself ships as StateType.SWA_RING.
-            assert buf is not None, "unified kv buffer not allocated"
-            assert buf.ndim == 2, f"expected 2D buffer, got {buf.ndim}D"
-            swa_pages = self.unified_kv_pool.swa_pages
-            row_bytes = buf[0].nbytes
-            rows_per_page = self.page_size // ratio
-            compress_rows = buf.shape[0] - swa_pages
-            data_ptrs.append(buf.data_ptr() + swa_pages * row_bytes)
-            data_lens.append(compress_rows * row_bytes)
-            item_lens.append(rows_per_page * row_bytes)
-
         stage_ratios = self.compression_ratios[self._stage_start : self._stage_end]
-        # [C4 KV, C4 indexer, C128 KV], and under fp8 a rope group (128 B/row)
-        # after each KV group. Rope keeps the KV page indices -- shift them and
-        # decode reads a page whose rope half came from some other page.
+        # Registration order defines the PD wire layout: C4 KV, C4 indexer, C128 KV.
+        # Keep each indexer immediately after the KV buffers of the same ratio.
         for ratio, kv_pool in self.kv_pools.items():
             if self._unified_kv:
+                # Unified buffers store token rows after the SWA ring. Transfer
+                # compressed pages from the offset; SWA ships as StateType.SWA_RING.
+                swa_pages = self.unified_kv_pool.swa_pages
                 for local_layer_id, layer_ratio in enumerate(stage_ratios):
                     if layer_ratio != ratio:
                         continue
-                    append_unified_compress(
-                        self.unified_kv_pool.kv_buffer[local_layer_id], ratio
-                    )
-                if self._unified_kv_fp8:
-                    for local_layer_id, layer_ratio in enumerate(stage_ratios):
-                        if layer_ratio != ratio:
-                            continue
-                        append_unified_compress(
-                            self.unified_kv_pool.kv_buffer_rope[local_layer_id], ratio
-                        )
+                    buf = self.unified_kv_pool.kv_buffer[local_layer_id]
+                    assert buf.ndim == 2, f"expected 2D buffer, got {buf.ndim}D"
+                    row_bytes = buf[0].nbytes
+                    rows_per_page = self.page_size // ratio
+                    compress_rows = buf.shape[0] - swa_pages
+                    data_ptrs.append(buf.data_ptr() + swa_pages * row_bytes)
+                    data_lens.append(compress_rows * row_bytes)
+                    item_lens.append(rows_per_page * row_bytes)
             elif kv_pool is not None:
                 for buf in kv_pool.kv_buffer:
                     append_page_buffer(buf)
@@ -1464,12 +1332,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 data_lens.append(buf.nbytes)
                 item_lens.append(buf[0].nbytes * index_pages_per_full_page)
 
-        if self._unified_kv_fp8 and data_ptrs:
-            logger.info(
-                f"DSV4 fp8 two-pool registered {len(data_ptrs)} KV regions for "
-                "PD; the peer must run with SGLANG_DSV4_UNIFIED_KV_FP8 too"
-            )
-
         return data_ptrs, data_lens, item_lens
 
     def get_unified_swa_ring_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
@@ -1481,141 +1343,21 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         item_lens: List[int] = []
         if not self._unified_kv:
             return data_ptrs, data_lens, item_lens
-
-        def append_ring(bufs) -> None:
-            swa_pages = self.unified_kv_pool.swa_pages
-            for buf in bufs:
-                assert buf is not None, "unified kv buffer not allocated"
-                assert buf.ndim == 2, f"expected 2D buffer, got {buf.ndim}D"
-                row_bytes = buf[0].nbytes
-                data_ptrs.append(buf.data_ptr())
-                data_lens.append(swa_pages * row_bytes)
-                item_lens.append(row_bytes)
-
-        append_ring(self.unified_kv_pool.kv_buffer)
-        # all-nope then all-rope, same grouping as kv_data. don't interleave.
         if self._unified_kv_fp8:
-            append_ring(self.unified_kv_pool.kv_buffer_rope)
+            # Ring half of the fp8 gap in get_contiguous_buf_infos; fix both together.
+            raise NotImplementedError(
+                "PD disaggregation is not supported with "
+                "SGLANG_DSV4_UNIFIED_KV_FP8=1 (the SWA_RING component assumes a "
+                "single unified pool; the rope pool would be silently dropped)."
+            )
+        swa_pages = self.unified_kv_pool.swa_pages
+        for buf in self.unified_kv_pool.kv_buffer:
+            assert buf.ndim == 2, f"expected 2D buffer, got {buf.ndim}D"
+            row_bytes = buf[0].nbytes
+            data_ptrs.append(buf.data_ptr())
+            data_lens.append(swa_pages * row_bytes)
+            item_lens.append(row_bytes)
         return data_ptrs, data_lens, item_lens
-
-    def _swa_buffer_info(self) -> DSV4PagedBufferInfo | None:
-        if self.swa_kv_pool is None:
-            return None
-        info = self.swa_kv_pool.paged_buffer_info()
-        swa_layer_num = len(self.swa_layer_ids())
-        if len(info.buffers) != swa_layer_num:
-            raise ValueError(
-                "DeepSeek V4 SWA KV pool must be PP-stage-local: "
-                f"got {len(info.buffers)} buffers for "
-                f"{swa_layer_num} local SWA layers"
-            )
-        return info
-
-    def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
-        """Describe allocated owner stores without consumer transfer policy.
-
-        Empty PP-stage groups are absent even when an empty pool is retained for
-        PD wire alignment. Request-window SWA and request-private compressor
-        state are rebuilt after prefix restore and have no page description.
-        """
-        infos = []
-        swa = self._swa_buffer_info()
-        if swa is not None:
-            infos.append(
-                DevicePoolInfo(
-                    pool_name=PoolName.SWA,
-                    indices_from_pool=PoolName.SWA,
-                    layer_ids=tuple(self.swa_layer_ids()),
-                    buffer_info=swa,
-                )
-            )
-        for ratio, sources in self.sources_by_ratio.items():
-            if sources:
-                infos.extend(self._compressed_pool_infos(ratio, tuple(sources)))
-        return tuple(infos)
-
-    def _compressed_pool_infos(
-        self, ratio: int, layer_ids: tuple[int, ...]
-    ) -> list[DevicePoolInfo]:
-        kv_name, rope_name, index_name, index_scale_name = _DSV4_REGION_NAMES[ratio]
-        kv = (
-            self.compressed_buffer_info(ratio)
-            if ratio in (4, 128)
-            else DSV4CompressedBufferInfo(kv=self.kv_pools[ratio].paged_buffer_info())
-        )
-        regions = [(kv_name, PoolName.KV, kv.kv), (rope_name, PoolName.KV, kv.rope)]
-        index_pool = self.index_pools.get(ratio)
-        if index_pool is not None:
-            indexer = index_pool.indexer_buffer_info()
-            regions.append((index_name, PoolName.KV, indexer.key))
-            regions.append((index_scale_name, PoolName.KV, indexer.scale))
-        if ratio == 4 and not self._unified_kv:
-            # Compressor rings advance with the SWA window, not with KV pages.
-            for name, state_pools in (
-                (PoolName.DEEPSEEK_V4_C4_STATE, self.compress_state_pools),
-                (
-                    PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
-                    self.indexer_compress_state_pools,
-                ),
-            ):
-                states = tuple(
-                    state_pools[layer].checkpoint_buffer_info() for layer in layer_ids
-                )
-                regions.append(
-                    (name, PoolName.SWA, DSV4CheckpointBufferInfo(states=states))
-                )
-        infos = []
-        for name, indices_from_pool, region in regions:
-            if region is None:
-                continue
-            if name is None:
-                raise ValueError(f"DeepSeek V4 C{ratio} has no pool name for a region")
-            count = (
-                len(region.states)
-                if isinstance(region, DSV4CheckpointBufferInfo)
-                else len(region.buffers)
-            )
-            if count != len(layer_ids):
-                raise ValueError(f"DeepSeek V4 C{ratio} owner and buffer counts differ")
-            infos.append(
-                DevicePoolInfo(
-                    pool_name=name,
-                    indices_from_pool=indices_from_pool,
-                    layer_ids=layer_ids,
-                    buffer_info=region,
-                )
-            )
-        return infos
-
-    def compressed_buffer_info(
-        self, ratio: Literal[4, 128]
-    ) -> DSV4CompressedBufferInfo:
-        if ratio not in (4, 128):
-            raise ValueError(f"Expected C4 or C128 compressed region, got {ratio}")
-        if not self._unified_kv:
-            pool = self.c4_kv_pool if ratio == 4 else self.c128_kv_pool
-            return DSV4CompressedBufferInfo(kv=pool.paged_buffer_info())
-        buffers, item_bytes = self.unified_region_buffers(ratio)
-        page_slots = self.page_size // ratio
-        rope_region = self.unified_rope_region_buffers(ratio)
-        rope = None
-        if rope_region is not None:
-            rope_buffers, rope_bytes = rope_region
-            rope = DSV4PagedBufferInfo(
-                buffers=tuple(rope_buffers),
-                page_bytes=rope_bytes,
-                page_slots=page_slots,
-                layout="unified",
-            )
-        return DSV4CompressedBufferInfo(
-            kv=DSV4PagedBufferInfo(
-                buffers=tuple(buffers),
-                page_bytes=item_bytes,
-                page_slots=page_slots,
-                layout="unified",
-            ),
-            rope=rope,
-        )
 
     def _unified_page_views(
         self, buffers: List[torch.Tensor], ratio: int
@@ -1670,16 +1412,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         data_lens: List[int] = []
         item_lens: List[int] = []
 
-        # Under encoder replay the target's SWA lives in the request window, whose
-        # pages pair with decode's paged SWA pages (RequestWindow.page_indices).
-        swa_pool = (
-            self.request_window.state
-            if self.request_window is not None
-            else self.swa_kv_pool
-        )
-        if swa_pool is not None:
-            physical_pages_per_logical_page = self.swa_page_size // swa_pool.page_size
-            for buf in swa_pool.kv_buffer:
+        if self.swa_kv_pool is not None:
+            physical_pages_per_logical_page = (
+                self.swa_page_size // self.swa_kv_pool.page_size
+            )
+            for buf in self.swa_kv_pool.kv_buffer:
                 assert buf.ndim == 2, f"expected 2D buffer, got {buf.ndim}D"
                 data_ptrs.append(buf.data_ptr())
                 data_lens.append(buf.nbytes)
@@ -1785,19 +1522,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     kv_layout=self.compressed_kv_layout(ratio),
                 )
 
-        index_k_page8 = _is_hip and envs.SGLANG_HIP_DSV41_INDEX_K_PAGE8.get()
-        if index_k_page8:
-            from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
-                aiter_has_fp4_rowgroup,
-            )
-
-            if not aiter_has_fp4_rowgroup():
-                logger.warning(
-                    "SGLANG_HIP_DSV41_INDEX_K_PAGE8 is set but the installed AITER has "
-                    "no row-group FP4 MQA logits kernel (#6145); keeping the page-64 "
-                    "index-K pool."
-                )
-                index_k_page8 = False
         self.index_pools: dict[int, DeepSeekV4IndexerPool] = {
             ratio: self._make_indexer_pool(
                 config.indexer_size,
@@ -1807,11 +1531,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 layer_counts[ratio],
                 device,
                 enable_memory_saver,
-                global_page_size=page_size,
             )
             for ratio, config in configs.items()
             if config.indexer_size is not None
         }
+        
+        index_k_fp4 = dsv4_index_cache_kind().is_fp4
         for ratio, sources in low_ratio_sources.items():
             # Reserved FULL page 0 pushes real slots past full_size, and one index
             # padding page is too small to cover that gap.
@@ -1823,9 +1548,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 len(sources),
                 device,
                 enable_memory_saver,
-                force_fp4=True,
-                # only the candidate consumers (ratio 1) score a subset of blocks
-                index_k_page8=ratio == 1 and index_k_page8,
+                force_fp4=index_k_fp4,
             )
 
         # HiCache and hardware backends still read these per-ratio attributes.
@@ -1864,12 +1587,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             kv_layout=kv_layout,
         )
 
-    def _window_kv_layout(self) -> KVLayout:
-        """kv_layout of the non-compressed (full/swa/window) pools. Mirrors
-        :func:`compressed_kv_layout` so backends resolve their row format per
-        pool role; the default keeps the model-level value."""
-        return self.kv_layout
-
     def compressed_kv_layout(self, compress_ratio: int) -> KVLayout:
         """See :func:`resolve_compressed_kv_layout`."""
         layout = resolve_compressed_kv_layout(
@@ -1877,16 +1594,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         )
         assert is_valid_kv_layout_pair(self.kv_layout, layout)
         return layout
-
-    def pd_kv_layout(self) -> str:
-        """The main and compressed KV layouts, which PD peers must share."""
-        if self.uniform_fp8:
-            return KVLayout.UNIFORM_FP8.value
-        compressed = [
-            f"c{ratio}:{self.compressed_kv_layout(ratio).value}"
-            for ratio in sorted(set(self.compression_ratios) - {0})
-        ]
-        return ",".join([self.kv_layout.value, *compressed])
 
     def _make_indexer_pool(
         self,
@@ -1898,14 +1605,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         device: str,
         enable_memory_saver: bool,
         force_fp4: bool = False,
-        global_page_size: Optional[int] = None,
-        index_k_page8: bool = False,
     ) -> DeepSeekV4IndexerPool:
         """Build the c4 lightning-indexer K pool (packed CUDA layout).
         Overridden by :class:`DSV4NPUTokenToKVPool` to swap in the
-        dedicated-buffer NPU variant. ``force_fp4`` forces the fp4 low-ratio layout.
-        ``global_page_size`` is the model-wide logical page size, as for
-        :meth:`_make_kv_pool`."""
+        dedicated-buffer NPU variant. ``force_fp4`` forces the fp4 low-ratio layout."""
         if force_fp4:
             pool = DeepSeekV4IndexerPool(
                 size,
@@ -1916,11 +1619,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 device,
                 enable_memory_saver,
                 use_fp4_indexer=True,
-                global_page_size=global_page_size,
             )
             # The dsv41 low-ratio indexer rounds to nearest even (reference rounding).
             pool.index_k_rne = True
-            pool.index_k_page8 = index_k_page8
             return pool
         return DeepSeekV4IndexerPool(
             size,
@@ -1930,7 +1631,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             layer_num,
             device,
             enable_memory_saver,
-            global_page_size=global_page_size,
         )
 
     def _make_compress_state_pool(
@@ -2134,6 +1834,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         if ONLINE_C128 or num_draft_tokens <= 1 or req_pool_indices.numel() == 0:
             return
 
+        bs = req_pool_indices.numel()
         for pool in self.compress_state_pools:
             if pool is None or pool.ratio != 128:
                 continue
@@ -2155,17 +1856,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         )
         return indexer_compress_state_pool
 
-    def swa_layer_ids(self) -> list[int]:
-        """Global ids of this stage's layers that own an SWA buffer, in buffer order."""
-        return list(self.stage_layer_ids)
-
     def _swa_local_layer_id(self, layer_id: int) -> int:
         """Convert absolute model layer_id to SWA-pool-local (PP-stage-local) index."""
         return layer_id - self._stage_start
-
-    def extra_host_regions(self) -> tuple[ExtraHostRegion, ...]:
-        """Regions outside the compressed-KV layout that HiCache mirrors too."""
-        return ()
 
     def get_swa_raw_buffer(self, layer_id: int) -> torch.Tensor:
         if self.request_window is not None:
@@ -2183,7 +1876,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             f"a {self.kv_layout.value} pool is written through the fused setters"
         )
         if self.request_window is not None:
-            dsv4_main_kv_store.SetKAndS.execute(
+            dsv4_index_buf_accessor.SetKAndS.execute(
                 pool=self.request_window.state,
                 buf=self.get_swa_raw_buffer(layer_id),
                 loc=loc,
@@ -2205,8 +1898,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         return compress_kv_pool.kv_layout
 
     def get_extra_key_bytes_per_token(self, layer_id: int) -> int:
-        """Last dim of the ``(pages, page_size, 1, bytes)`` view the attention
-        kernel detects the extra cache's format from."""
+        """Physical bytes per extra token (divide by element size for a view)."""
         _, _, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
         return compress_kv_pool.kv_cache_total_dim
@@ -2221,11 +1913,14 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         return self.swa_kv_pool.page_size
 
     def get_swa_key_bytes_per_token(self) -> int:
-        """Last dim of the ``(pages, page_size, 1, bytes)`` view the attention
-        kernel detects the SWA cache's format from."""
+        """Physical bytes per SWA token (divide by element size for a view)."""
         if self.uniform_fp8:
             # The trtllm uniform-FP8 pool has no paged FlashMLA layout: 512 B/token.
             return self.swa_kv_pool.kv_cache_total_dim
+        if self.dtype is torch.int8:
+            return kv_cache_bytes_per_token(self.kv_layout, self.dtype)
+        if self.dtype is torch.bfloat16:
+            return (self.qk_nope_head_dim + self.qk_rope_head_dim) * 2
         return self.kv_layout.bytes_per_token
 
     def get_extra_key_buffer(self, layer_id: int) -> torch.Tensor | None:
@@ -2282,23 +1977,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
         return self._indexer_pool(compress_ratio).get_index_k_with_scale_buffer(
             compress_layer_id
-        )
-
-    def low_ratio_index_k_is_split(self, layer_id: int) -> bool:
-        """Whether the layer's index-K pool keeps payload and scale in the split
-        FlyDSL layout (ROCm) rather than one fused [.., 68]-byte row."""
-        compress_ratio, _, _ = self.layer_mapping[layer_id]
-        return self._indexer_pool(compress_ratio).uses_aiter_fp4_layout
-
-    def low_ratio_index_k_page8(self, layer_id: int) -> bool:
-        """Whether the layer's split index-K pool lays each page out as row-group 8-slot pages."""
-        compress_ratio, _, _ = self.layer_mapping[layer_id]
-        return self._indexer_pool(compress_ratio).index_k_page8
-
-    def low_ratio_index_k_page8_ratios(self) -> FrozenSet[int]:
-        """The compression ratios whose index-K pool is in the page-8 layout."""
-        return frozenset(
-            ratio for ratio, pool in self.index_pools.items() if pool.index_k_page8
         )
 
     def get_index_k_fp4_payload_buffer(self, layer_id: int) -> torch.Tensor:
@@ -2397,19 +2075,48 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         eps: float,
         freqs_cis: torch.Tensor,
         positions: torch.Tensor,
-        q: Optional[torch.Tensor] = None,
     ) -> None:
-        """q ([B, H, head_dim]): rope its query heads in the same launch."""
         if self.uniform_fp8:
-            assert q is None, "uniform FP8 store does not fuse query RoPE"
-            fused_k_norm_rope_uniform_fp8(
+            # Uniform-FP8 (trtllm-gen): in-place norm + RoPE (kv is not read again),
+            # then an e4m3 cast + scatter with per-tensor scale 1.0.
+            from sglang.kernels.ops.attention.deepseek_v4_rope import (
+                fused_norm_rope_inplace_triton,
+            )
+
+            fused_norm_rope_inplace_triton(
                 kv,
                 kv_weight,
                 eps,
                 freqs_cis,
-                positions,
-                swa_loc,
-                self.swa_kv_pool.get_key_buffer(self._swa_local_layer_id(layer_id)),
+                positions=positions,
+            )
+            self.swa_kv_pool.set_key_buffer_fused(
+                self._swa_local_layer_id(layer_id), swa_loc, kv
+            )
+            return
+        window = self.request_window
+        kv_dtype = window.state.dtype if window is not None else self.swa_kv_pool.dtype
+        if kv_dtype == torch.bfloat16:
+            # The FlashMLA fused writer requires the packed FP8/uint8 layout.
+            # BF16 pages hold plain KV rows; normalize/rotate first, then use
+            # the dtype-aware store. Fused QKV projection slices need a copy
+            # to satisfy the in-place norm/RoPE and BF16 store stride checks.
+            kv = kv.contiguous()
+            fused_norm_rope_inplace(
+                kv, kv_weight, eps, freqs_cis, positions.to(torch.int64).contiguous()
+            )
+            self.set_swa_key_buffer_radix_fused(layer_id, swa_loc, kv)
+            return
+        elif self.kv_layout is KVLayout.V41_INT8:
+            fused_k_norm_rope_int8_flashmla(
+                kv=kv,
+                kv_weight=kv_weight,
+                eps=eps,
+                freqs_cis=freqs_cis,
+                positions=positions,
+                out_loc=swa_loc,
+                kvcache=self.get_swa_raw_buffer(layer_id),
+                page_size=self.swa_page_size,
             )
             return
         fused_k_norm_rope_flashmla(
@@ -2422,7 +2129,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             kvcache=self.get_swa_raw_buffer(layer_id),
             page_size=self.swa_page_size,
             layout=self.kv_layout,
-            q=q,
         )
 
     def set_unified_key_buffer_radix_fused_norm_rope(
@@ -2438,12 +2144,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         """unified_kv counterpart of set_swa_key_buffer_radix_fused_norm_rope; rows
         with swa_loc < 0 (uncommitted verify tokens) are skipped by the scatter."""
         from sglang.kernels.ops.attention.dsv4 import fused_norm_rope_inplace
-        from sglang.kernels.ops.kvcache.dsv4_unified_kv_store import (
-            scatter_bf16_into_unified,
-        )
+        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import runtime
 
         fused_norm_rope_inplace(kv, kv_weight, eps, freqs_cis, positions)
-        scatter_bf16_into_unified(
+        runtime.scatter_bf16_into_unified(
             kv=kv,
             loc=swa_loc,
             unified_kv=self.get_unified_kv(layer_id),
@@ -2462,11 +2166,22 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         _, compress_layer_id, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
         if freqs_cis is not None:
-            assert compress_kv_pool.kv_layout.is_fp4, (
+            assert compress_kv_pool.kv_layout is KVLayout.V41_FP4, (
                 "in-kernel RoPE is for the fp4 cache; fp8 caches take the finished value"
             )
         return compress_kv_pool.set_key_buffer_fused(
             compress_layer_id, loc, cache_k, freqs_cis
+        )
+
+    def set_index_k_fused(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+    ) -> None:
+        compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
+        return self._indexer_pool(compress_ratio).set_index_fused(
+            compress_layer_id, loc, cache_k
         )
 
     def set_index_k_fp4(
@@ -2478,4 +2193,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         compress_ratio, compress_layer_id, _ = self.layer_mapping[layer_id]
         return self._indexer_pool(compress_ratio).set_index_fp4(
             compress_layer_id, loc, cache_k
+        )
+
+    def get_kv_size_bytes(self):
+        attention_pools = (
+            (self.unified_kv_pool,)
+            if self._unified_kv
+            else (self.swa_kv_pool, *self.kv_pools.values())
+        )
+        return sum(
+            pool.get_kv_size_bytes()
+            for pool in (*attention_pools, *self.index_pools.values())
+            if pool is not None
         )

@@ -8,12 +8,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
-    FUSED_GATE_RMSNORM,
     BitExactFusionGate,
+    can_use_fused_silu_mul,
+    fused_gate_rmsnorm_active,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
     fused_rope_rotate_half_bitexact,
     fused_silu_mul_bitexact,
+    mark_fused_gate_rmsnorm_site,
     modulate_scale_shift,
     residual_gate_add,
     tensors_equal,
@@ -52,13 +54,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
-from sglang.multimodal_gen.runtime.platforms import (
-    AttentionBackendEnum,
-    current_platform,
-)
+from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-
-_is_cuda = current_platform.is_cuda()
 
 logger = init_logger(__name__)
 
@@ -68,6 +65,35 @@ LLM_TOKEN_INDICATOR = 3
 _IDEOGRAM_ROPE = BitExactFusionGate("Ideogram fused RoPE")
 _IDEOGRAM_SWIGLU = BitExactFusionGate("Ideogram fused SiLU-mul")
 _IDEOGRAM_ZERO_SHIFTS: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+
+
+def _can_use_fused_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> bool:
+    # cos/sin are full-span (B, S, 1, D) rows broadcast over heads.
+    expected = (q.shape[0], q.shape[1], 1, q.shape[-1])
+    return (
+        q.dtype is torch.bfloat16
+        and k.dtype is torch.bfloat16
+        and q.is_cuda
+        and q.dim() == 4
+        and q.is_contiguous()
+        and k.shape == q.shape
+        and k.is_contiguous()
+        and k.device == q.device
+        and cos.dtype is torch.bfloat16
+        and sin.dtype is torch.bfloat16
+        and cos.device == q.device
+        and sin.device == q.device
+        and cos.shape == expected
+        and sin.shape == expected
+        and cos.is_contiguous()
+        and sin.is_contiguous()
+        and q.shape[-1] % 2 == 0
+    )
 
 
 def _ideogram_rope(
@@ -84,32 +110,59 @@ def _ideogram_rope(
     equals the eager ``round(round(q1*cos1) - round(q2*sin1))`` exactly), so
     it mounts by default with first-call self-verification.
     """
+    verified = _IDEOGRAM_ROPE.verified
     if (
-        q.is_cuda
-        and q.dtype is torch.bfloat16
-        and q.is_contiguous()
-        and k.is_contiguous()
+        not _IDEOGRAM_ROPE.disabled
+        and _can_use_fused_rope(q, k, cos, sin)
+        and (verified or _IDEOGRAM_ROPE.can_attempt_once())
     ):
-        return _IDEOGRAM_ROPE.run(
-            lambda: (
-                fused_rope_rotate_half_bitexact(q, cos, sin),
-                fused_rope_rotate_half_bitexact(k, cos, sin),
-            ),
-            lambda: qwen3_apply_rotary_pos_emb(q, k, cos, sin),
-            equal=tensors_equal,
-            logger=logger,
-        )
+        try:
+            cos_rows = cos.reshape(-1, cos.shape[-1])
+            sin_rows = sin.reshape(-1, sin.shape[-1])
+            q_fused = fused_rope_rotate_half_bitexact(q, cos_rows, sin_rows)
+            k_fused = fused_rope_rotate_half_bitexact(k, cos_rows, sin_rows)
+        except Exception as exc:
+            _IDEOGRAM_ROPE.on_exception(exc, logger=logger)
+        else:
+            if verified:
+                return q_fused, k_fused
+            return _IDEOGRAM_ROPE.accept_or_fallback(
+                (q_fused, k_fused),
+                qwen3_apply_rotary_pos_emb(q, k, cos, sin),
+                equal=tensors_equal,
+                logger=logger,
+                mismatch_msg=(
+                    "Ideogram fused RoPE fast path is not bit-exact on this "
+                    "platform; falling back to eager"
+                ),
+            )
     return qwen3_apply_rotary_pos_emb(q, k, cos, sin)
 
 
 def _ideogram_swiglu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``silu(a) * b`` in one kernel, bit-exact vs the eager pair."""
-    if _is_cuda and a.is_cuda and a.dtype is torch.bfloat16:
-        return _IDEOGRAM_SWIGLU.run(
-            lambda: fused_silu_mul_bitexact(a, b),
-            lambda: F.silu(a) * b,
-            logger=logger,
-        )
+    verified = _IDEOGRAM_SWIGLU.verified
+    if (
+        not _IDEOGRAM_SWIGLU.disabled
+        and can_use_fused_silu_mul(a, b)
+        and (verified or _IDEOGRAM_SWIGLU.can_attempt_once())
+    ):
+        try:
+            out = fused_silu_mul_bitexact(a, b)
+        except Exception as exc:
+            _IDEOGRAM_SWIGLU.on_exception(exc, logger=logger)
+        else:
+            if verified:
+                return out
+            return _IDEOGRAM_SWIGLU.accept_or_fallback(
+                out,
+                F.silu(a) * b,
+                logger=logger,
+                mismatch_msg=(
+                    "Ideogram fused SiLU-mul fast path is not bit-exact on "
+                    "this platform; falling back to eager"
+                ),
+            )
     return F.silu(a) * b
 
 
@@ -368,7 +421,7 @@ def _norm_scale(
     norm: Ideogram4RMSNorm,
     enable_fused: bool,
 ) -> torch.Tensor:
-    """``RMSNorm(x) * (1 + scale)``, fused at high quality."""
+    """``RMSNorm(x) * (1 + scale)``, fused at extra-high or high quality."""
     if enable_fused:
         y = fused_rmsnorm_scale(
             x,
@@ -402,7 +455,7 @@ def _gate_residual(
     norm: Ideogram4RMSNorm,
     enable_fused: bool,
 ) -> torch.Tensor:
-    """``residual + tanh(gate) * RMSNorm(x)``, fused at high quality."""
+    """``residual + tanh(gate) * RMSNorm(x)``, fused at extra-high or high."""
     if enable_fused:
         y = fused_rmsnorm_tanh_residual(
             x,
@@ -458,11 +511,11 @@ class Ideogram4TransformerBlock(nn.Module):
         self.ffn_norm1 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.attention_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.ffn_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
-        # high-tier fusion sites: each RMSNorm modulate/gate chain
+        # extra-high/high fusion sites: each RMSNorm modulate/gate chain
         # collapses into one Triton kernel (Z-Image bf16-native suite). Off by
         # default (bit-exact reference path); mounted per batch by the
         # denoising stage.
-        FUSED_GATE_RMSNORM.mark(
+        mark_fused_gate_rmsnorm_site(
             self, ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")
         )
         self.adaln_modulation = _linear(
@@ -479,7 +532,7 @@ class Ideogram4TransformerBlock(nn.Module):
             adaln_input
         ).chunk(4, dim=-1)
         enable_fused = (
-            FUSED_GATE_RMSNORM.is_enabled(self) and not torch.compiler.is_compiling()
+            fused_gate_rmsnorm_active(self) and not torch.compiler.is_compiling()
         )
         attn_out = self.attention(
             _norm_scale(x, scale_msa, self.attention_norm1, enable_fused),
@@ -586,7 +639,6 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
     _supported_attention_backends = {
         AttentionBackendEnum.FA,
         AttentionBackendEnum.TORCH_SDPA,
-        AttentionBackendEnum.AMX_ATTN,
     }
     param_names_mapping = Ideogram4DiTConfig().arch_config.param_names_mapping
     reverse_param_names_mapping = {}
@@ -687,51 +739,38 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         )
         self.rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
 
-    def project_llm_features(
-        self, llm_features: torch.Tensor, indicator: torch.Tensor
-    ) -> torch.Tensor:
-        """Masked LLM conditioning added to every token; constant within a request."""
-        param_dtype = self.embed_image_indicator.weight.dtype
-        llm_token_mask = (
-            (indicator.to(torch.long) == LLM_TOKEN_INDICATOR)
-            .to(param_dtype)
-            .unsqueeze(-1)
-        )
-        llm_features = llm_features.to(param_dtype) * llm_token_mask
-        llm_features = self.llm_cond_proj(self.llm_cond_norm(llm_features))
-        return llm_features * llm_token_mask
-
     def forward(
         self,
         *,
+        llm_features: torch.Tensor,
         x: torch.Tensor,
         t: torch.Tensor,
         position_ids: torch.Tensor,
         segment_ids: torch.Tensor,
         indicator: torch.Tensor,
-        llm_features: torch.Tensor | None = None,
-        llm_cond: torch.Tensor | None = None,
         attn_mask: torch.Tensor | None = None,
         attn_mask_meta: dict | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        # llm_cond: project_llm_features output, which callers may compute once
-        if llm_cond is None:
-            llm_cond = self.project_llm_features(llm_features, indicator)
         param_dtype = self.embed_image_indicator.weight.dtype
         x = x.to(param_dtype)
         t = t.to(param_dtype)
+        llm_features = llm_features.to(param_dtype)
         indicator = indicator.to(torch.long)
+        llm_token_mask = (indicator == LLM_TOKEN_INDICATOR).to(x.dtype).unsqueeze(-1)
         output_image_mask = (
             (indicator == OUTPUT_IMAGE_INDICATOR).to(x.dtype).unsqueeze(-1)
         )
+        llm_features = llm_features * llm_token_mask
         x = x * output_image_mask
         x = self.input_proj(x) * output_image_mask
         t_cond = self.t_embedding(t)
         if t.dim() == 1:
             t_cond = t_cond.unsqueeze(1)
         adaln_input = F.silu(self.adaln_proj(t_cond))
-        h = x + llm_cond
+        llm_features = self.llm_cond_proj(self.llm_cond_norm(llm_features))
+        llm_features = llm_features * llm_token_mask
+        h = x + llm_features
         h = h + self.embed_image_indicator(
             (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long)
         )

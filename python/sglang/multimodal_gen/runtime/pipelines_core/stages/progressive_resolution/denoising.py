@@ -121,8 +121,7 @@ def find_transition_steps(
     for stage, threshold in stage_sigmas.items():
         if stage == 1:
             continue
-        # A threshold never reached still needs a full-res step to upsample into.
-        found = n_steps - 1
+        found = n_steps
         for step_index in range(n_steps):
             if sigmas_list[step_index] <= threshold:
                 found = step_index
@@ -304,10 +303,7 @@ class ProgressiveDenoisingStage(DenoisingStage):
         return None if (preset is None or preset == "none") else preset
 
     def _refresh_cache_dit_context(
-        self,
-        n_remaining: int,
-        scm_preset: str | None,
-        ctx: DenoisingContext | None = None,
+        self, n_remaining: int, scm_preset: str | None
     ) -> None:
         """Refresh cache-dit activations and step counter at a stage transition.
 
@@ -619,7 +615,7 @@ class ProgressiveDenoisingStage(DenoisingStage):
                 if self._cache_dit_enabled:
                     n_remaining = n_steps - stage_end
                     self._refresh_cache_dit_context(
-                        n_remaining, self._effective_scm_preset(), ctx
+                        n_remaining, self._effective_scm_preset()
                     )
                     logger.info(
                         "cache-dit context refreshed at stage transition "

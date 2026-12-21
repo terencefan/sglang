@@ -12,7 +12,6 @@ The ImageUpscaler wrapper and integration code are original work.
 import math
 import os
 import time
-from collections import OrderedDict
 from hashlib import sha256
 from typing import Optional
 from urllib.parse import unquote, urlparse
@@ -23,10 +22,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.postprocess.bounded_cache import (
-    cache_get,
-    cache_put,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -47,11 +42,8 @@ _REALESRGAN_TILE_SIZE = 256
 _REALESRGAN_TILE_PAD = 32
 
 # Module-level cache: model_path -> UpscalerModel instance
-_MODEL_CACHE: "OrderedDict[str, UpscalerModel]" = OrderedDict()
-_RESOLVED_MODEL_PATH_CACHE: "OrderedDict[str, str]" = OrderedDict()
-# Arbitrary; paths are client-chosen, so both caches must be bounded.
-_MAX_CACHED_MODELS = 4
-_MAX_CACHED_RESOLVED_PATHS = 256
+_MODEL_CACHE: dict[str, "UpscalerModel"] = {}
+_RESOLVED_MODEL_PATH_CACHE: dict[str, str] = {}
 
 
 def _default_model_path_for_scale(scale: int) -> str:
@@ -85,7 +77,12 @@ class SRVGGNetCompact(nn.Module):
         act_type: str = "prelu",
     ):
         super().__init__()
+        self.num_in_ch = num_in_ch
+        self.num_out_ch = num_out_ch
+        self.num_feat = num_feat
+        self.num_conv = num_conv
         self.upscale = upscale
+        self.act_type = act_type
 
         self.body = nn.ModuleList()
         # first conv
@@ -305,6 +302,9 @@ class UpscalerModel:
     def dtype(self) -> torch.dtype:
         return next(self.net.parameters()).dtype
 
+    def _copy_input_to_device(self, frames: np.ndarray) -> torch.Tensor:
+        return torch.from_numpy(frames).to(self.device)
+
     def _preprocess_input_tensor(self, imgs_t: torch.Tensor) -> torch.Tensor:
         imgs_t = imgs_t.permute(0, 3, 1, 2).to(dtype=self.dtype).mul_(1.0 / 255.0)
         if self.device.type == "cuda":
@@ -315,6 +315,10 @@ class UpscalerModel:
     def _postprocess_output_tensor(out: torch.Tensor) -> torch.Tensor:
         out = out.permute(0, 2, 3, 1).clamp(0.0, 1.0).mul_(255.0)
         return out.to(torch.uint8).contiguous()
+
+    @staticmethod
+    def _copy_output_to_host(out: torch.Tensor) -> np.ndarray:
+        return out.cpu().numpy()
 
     def _start_cuda_timer(self):
         if self.device.type != "cuda":
@@ -459,7 +463,7 @@ class UpscalerModel:
 
         start_time = time.perf_counter()
         h2d_timer = self._start_cuda_timer()
-        imgs_t = torch.from_numpy(imgs).to(self.device)
+        imgs_t = self._copy_input_to_device(imgs)
         self._stop_cuda_timer(h2d_timer)
         h2d_wall_duration_s = time.perf_counter() - start_time
 
@@ -497,7 +501,7 @@ class UpscalerModel:
 
         start_time = time.perf_counter()
         output_d2h_timer = self._start_cuda_timer()
-        out_np = out.cpu().numpy()
+        out_np = self._copy_output_to_host(out)
         self._stop_cuda_timer(output_d2h_timer)
         output_d2h_wall_duration_s = time.perf_counter() - start_time
 
@@ -576,9 +580,8 @@ class ImageUpscaler:
         # Resolve: local .pth pass-through, or HF repo → download single file
         resolved_path = _resolve_model_path(model_path)
 
-        cached_model = cache_get(_MODEL_CACHE, resolved_path)
-        if cached_model is not None:
-            return cached_model
+        if resolved_path in _MODEL_CACHE:
+            return _MODEL_CACHE[resolved_path]
 
         logger.info("Loading Real-ESRGAN weights from %s", resolved_path)
         try:
@@ -623,7 +626,7 @@ class ImageUpscaler:
             native_scale = net.scale
 
         model = UpscalerModel(net=net, scale=native_scale)
-        cache_put(_MODEL_CACHE, resolved_path, model, max_size=_MAX_CACHED_MODELS)
+        _MODEL_CACHE[resolved_path] = model
         logger.info(
             "Real-ESRGAN model loaded on device: %s (native_scale=%dx, outscale=%s)",
             device,
@@ -697,17 +700,12 @@ def _resolve_model_path(model_path: str) -> str:
     - A HuggingFace ``repo_id:filename`` → downloads *filename* from *repo_id*,
       allowing users to specify custom weight files hosted on HF.
     """
-    cached_path = cache_get(_RESOLVED_MODEL_PATH_CACHE, model_path)
+    cached_path = _RESOLVED_MODEL_PATH_CACHE.get(model_path)
     if cached_path is not None:
         return cached_path
 
     if os.path.isfile(model_path):
-        cache_put(
-            _RESOLVED_MODEL_PATH_CACHE,
-            model_path,
-            model_path,
-            max_size=_MAX_CACHED_RESOLVED_PATHS,
-        )
+        _RESOLVED_MODEL_PATH_CACHE[model_path] = model_path
         return model_path
 
     parsed_url = urlparse(model_path)
@@ -726,12 +724,7 @@ def _resolve_model_path(model_path: str) -> str:
             logger.info("Downloading Real-ESRGAN weights from URL %s", model_path)
             torch.hub.download_url_to_file(model_path, tmp_path, progress=False)
             os.replace(tmp_path, local_path)
-        cache_put(
-            _RESOLVED_MODEL_PATH_CACHE,
-            model_path,
-            local_path,
-            max_size=_MAX_CACHED_RESOLVED_PATHS,
-        )
+        _RESOLVED_MODEL_PATH_CACHE[model_path] = local_path
         return local_path
 
     # Parse optional "repo_id:filename" syntax; fall back to default filename.
@@ -767,12 +760,7 @@ def _resolve_model_path(model_path: str) -> str:
             f"'repo_id:filename' format (e.g. 'my-org/my-esrgan:weights.pth'). "
             f"Original error: {e}"
         ) from e
-    cache_put(
-        _RESOLVED_MODEL_PATH_CACHE,
-        model_path,
-        local_path,
-        max_size=_MAX_CACHED_RESOLVED_PATHS,
-    )
+    _RESOLVED_MODEL_PATH_CACHE[model_path] = local_path
     return local_path
 
 

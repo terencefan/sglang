@@ -24,7 +24,6 @@ import torch.nn as nn
 
 from sglang.srt.configs.qwen3_vl import Qwen3VLMoeConfig, Qwen3VLMoeTextConfig
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.hf_transformers import get_processor
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -35,6 +34,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeModel
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils.hf_transformers_utils import get_processor
 
 logger = logging.getLogger(__name__)
 
@@ -157,13 +157,14 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         else:
-            hidden_states = residual_batch.final_norm(
-                hidden_states,
-                forward_batch,
-                self.norm,
-                post_residual_addition=last_deepstack,
-                skip_empty=True,
-            )
+            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
+            if hidden_states.shape[0] != 0:
+                hidden_states = residual_batch.norm(
+                    hidden_states,
+                    forward_batch,
+                    self.norm,
+                    post_residual_addition=last_deepstack,
+                )
 
         if len(aux_hidden_states) == 0:
             return hidden_states

@@ -64,8 +64,11 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
-from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
+from sglang.srt.arg_groups.overrides import (
+    declare_resolution,
+    resolution_result,
+    resolving_view,
+)
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed import bootstrap
@@ -74,14 +77,10 @@ from sglang.srt.distributed.parallel_state import (
     destroy_model_parallel,
 )
 from sglang.srt.entrypoints.engine import _set_envs_and_config
-from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
-from sglang.srt.hf_transformers import get_tokenizer
-from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gather
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
-from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler_components.dp_attn import prepare_mlp_sync_batch_raw
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
@@ -100,7 +99,6 @@ from sglang.srt.runtime_context import (
     publish,
     spawn_world_rank,
 )
-from sglang.srt.sampling.sampler_params import SamplerParamsPool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -109,21 +107,12 @@ from sglang.srt.utils import (
     get_bool_env_var,
     kill_process_tree,
     maybe_reindex_device_id,
+    require_mlp_sync,
+    require_mlp_tp_gather,
     set_gpu_proc_affinity,
     suppress_other_loggers,
 )
-
-
-def _init_process_global_configs() -> None:
-    """Process-global config both benchmark modes need before the model loads.
-
-    The Mamba SSU backend is not here: `load_model` installs it for the models
-    that have one.
-    """
-    initialize_moe_config()
-    initialize_fp8_gemm_config()
-    initialize_bf16_gemm_config()
-    initialize_fp4_gemm_config()
+from sglang.srt.utils.hf_transformers_utils import get_tokenizer
 
 
 def start_profile(
@@ -408,7 +397,7 @@ def prepare_inputs_for_correctness_test(bench_args, tokenizer, custom_prompts):
     input_ids = [tokenizer.encode(p) for p in prompts]
     sampling_params = SamplingParams(
         temperature=0,
-        max_new_tokens=bench_args.output_len[0],
+        max_new_tokens=BenchArgs.output_len,
     )
 
     reqs = []
@@ -424,7 +413,7 @@ def prepare_inputs_for_correctness_test(bench_args, tokenizer, custom_prompts):
         )
         req.full_untruncated_fill_ids = req.origin_input_ids
         req.logprob_start_len = -1
-        req.extend_end = len(req.origin_input_ids)
+        req.set_extend_range(len(req.prefix_indices), len(req.origin_input_ids))
         reqs.append(req)
 
     return input_ids, reqs
@@ -437,15 +426,19 @@ def prepare_extend_inputs_for_correctness_test(
         req: Req = reqs[i]
         req.full_untruncated_fill_ids.extend(input_ids[i][bench_args.cut_len :])
         if model_runner is not None:
-            # The cut prefix is already in the request's row from the first extend.
-            req.prefix_len = bench_args.cut_len
+            # Use req.kv.req_pool_idx instead of i to handle slot 0 padding correctly
+            req.prefix_indices = model_runner.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, : bench_args.cut_len
+            ].to(req.prefix_indices.dtype)
             req.logprob_start_len = -1
-        req.extend_end = len(req.full_untruncated_fill_ids)
+        req.set_extend_range(
+            len(req.prefix_indices), len(req.full_untruncated_fill_ids)
+        )
     return reqs
 
 
 def prepare_synthetic_inputs_for_latency_test(
-    batch_size, input_len, custom_inputs=None, output_len=BenchArgs.output_len[0]
+    batch_size, input_len, custom_inputs=None
 ):
     input_ids = (
         custom_inputs
@@ -454,7 +447,7 @@ def prepare_synthetic_inputs_for_latency_test(
     )
     sampling_params = SamplingParams(
         temperature=0,
-        max_new_tokens=output_len,
+        max_new_tokens=BenchArgs.output_len,
     )
 
     reqs = []
@@ -467,7 +460,7 @@ def prepare_synthetic_inputs_for_latency_test(
         )
         req.full_untruncated_fill_ids = req.origin_input_ids
         req.logprob_start_len = -1
-        req.extend_end = len(req.origin_input_ids)
+        req.set_extend_range(len(req.prefix_indices), len(req.origin_input_ids))
         reqs.append(req)
 
     return reqs
@@ -480,13 +473,13 @@ class TreeCacheNamespace(SimpleNamespace):
     def supports_mamba(self) -> bool:
         return False
 
-    def supports_prefix_sharing(self) -> bool:
-        return True
+    def is_chunk_cache(self) -> bool:
+        return False
+
+    def is_tree_cache(self) -> bool:
+        return not self.is_chunk_cache()
 
     def evict(self, params: EvictParams):
-        pass
-
-    def maybe_hand_to_session(self, req):
         pass
 
 
@@ -496,7 +489,6 @@ def extend(reqs, model_runner):
     dummy_tree_cache = TreeCacheNamespace(
         page_size=get_schedule().page_size,
         device=model_runner.device,
-        req_to_token_pool=model_runner.req_to_token_pool,
         token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
     )
 
@@ -510,18 +502,11 @@ def extend(reqs, model_runner):
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
     batch.prepare_for_extend()
-    sampler_params_pool = SamplerParamsPool(
-        num_rows=model_runner.req_to_token_pool.req_to_token.shape[0],
-        device=model_runner.req_to_token_pool.device,
-    )
-    sampler_params_pool.write(reqs)
-    batch.sampling_info.set_sampler_params(
-        sampler_params_pool.gather(batch.req_pool_indices, batch.req_pool_indices_cpu)
-    )
-    batch.sampling_info.set_plugin_state(reqs)
-    batch.sampling_info.set_seeds_and_mask_rows(reqs)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
-    if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
+    if (
+        batch.input_ids is None
+        and getattr(batch, "prefill_input_ids_cpu", None) is not None
+    ):
         batch.input_ids = batch.prefill_input_ids_cpu.to(
             batch.device, non_blocking=True
         )
@@ -662,7 +647,7 @@ def _read_prompts_from_file(prompt_file, rank_print):
 
 
 def _get_torch_profiler_output_dir():
-    return envs.SGLANG_TORCH_PROFILER_DIR.get()
+    return os.environ.get("SGLANG_TORCH_PROFILER_DIR", "/tmp")
 
 
 def _create_torch_profiler_filename(
@@ -701,7 +686,6 @@ def correctness_test(
             gpu_id=gpu_id,
         ),
     )
-    _init_process_global_configs()
 
     # Configure the logger
     configure_logger(server_args, prefix=f" TP{tp_rank}")
@@ -723,11 +707,7 @@ def correctness_test(
         rank_print(f"prefill logits (first half): {next_token_logits} \n")
 
         # Prepare extend inputs
-        torch_runner = (
-            model_runner.torch_runner
-            if isinstance(model_runner, _TorchBenchRunner)
-            else None
-        )
+        torch_runner = getattr(model_runner, "torch_runner", None)
         reqs = prepare_extend_inputs_for_correctness_test(
             bench_args, input_ids, reqs, torch_runner
         )
@@ -918,7 +898,9 @@ def latency_test(
             gpu_id=gpu_id,
         ),
     )
-    _init_process_global_configs()
+    initialize_moe_config()
+    initialize_fp8_gemm_config()
+    initialize_fp4_gemm_config()
 
     if get_bool_env_var("SGLANG_SET_CPU_AFFINITY"):
         set_gpu_proc_affinity(tp_rank)
@@ -931,12 +913,8 @@ def latency_test(
     model_runner, tokenizer = load_model(server_args, port_args, gpu_id, tp_rank)
 
     # Prepare inputs for warm up
-    # Shorter decoding to speed up the warmup.
-    warmup_output_len = min(32, bench_args.output_len[0])
     reqs = prepare_synthetic_inputs_for_latency_test(
-        bench_args.batch_size[0],
-        bench_args.input_len[0],
-        output_len=warmup_output_len,
+        bench_args.batch_size[0], bench_args.input_len[0]
     )
 
     # Warm up
@@ -948,7 +926,7 @@ def latency_test(
         reqs,
         bench_args.batch_size[0],
         bench_args.input_len[0],
-        warmup_output_len,
+        min(32, bench_args.output_len[0]),  # shorter decoding to speed up the warmup
         log_decode_step=0,
         profile=False,
         profile_record_shapes=False,
@@ -991,9 +969,7 @@ def latency_test(
                     [bs_aligned_inputs[-1]] * (bs - custom_input_len)
                 )
 
-        reqs = prepare_synthetic_inputs_for_latency_test(
-            bs, il, bs_aligned_inputs, output_len=ol
-        )
+        reqs = prepare_synthetic_inputs_for_latency_test(bs, il, bs_aligned_inputs)
         ret = latency_test_run_once(
             bench_args.run_name,
             model_runner,
@@ -1098,6 +1074,8 @@ def main(server_args, bench_args):
 
         for proc in workers:
             proc.join()
+
+        proc.terminate()
 
 
 def cli_main():
